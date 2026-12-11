@@ -33,3 +33,16 @@ Missed items now included:
 - Operations: structured logs, metrics, error tracking hooks, uptime/health endpoints, queue dashboard, cron manager, email deliverability (SMTP/API, DKIM guidance), data retention + GDPR erase/export.
 - Ecosystem: plugin/theme registry with signing + reviews, licensing for paid extensions, telemetry strictly opt-in, marketplace update channel.
 - Headless: API-first, preview tokens, webhook events for every content change, GraphQL schema.
+
+## Spec review round 2 (2026-12-12)
+Compared against WordPress, Drupal, Strapi, Ghost and corporate CMS checklists. Added:
+- Editorial: content calendar, editorial workflow states, translation management workflow, content locking, scheduled publishing, bulk edit, duplicate/clone, trash/restore.
+- Media/DAM: folders/tags, focal point, alt-text enforcement, video embeds + transcoding hooks, file versioning, usage tracking (where used).
+- Commerce/membership readiness: payment hooks (Stripe), memberships/subscriptions extension points, paywall, donations — core hooks, not core bloat.
+- Integrations: CRM/email (HubSpot, Mailchimp), Zapier/webhooks with retry + dead-letter, ActivityPub/fediverse, social auto-post hooks, Algolia/Elasticsearch search drivers, faceted search.
+- Enterprise identity: SAML SSO, SCIM provisioning, IP allowlist, session management/revoke, audit export to SIEM, secrets management, encryption at rest for sensitive fields.
+- Config/devops: config-as-code export/import (staging↔production sync), feature flags, environment indicators, disaster-recovery runbook, point-in-time restore, blue-green deploy guidance.
+- AI (optional, opt-in): content assist, alt-text generation, translation assist, semantic search embeddings — provider-agnostic, off by default.
+- Compliance: cookie consent built-in, accessibility checker in editor, privacy dashboard, data-retention policies, SOC2-ready audit trails.
+- API completeness: API versioning policy, rate-limit headers, GraphQL subscriptions, preview tokens, signed webhooks, OpenAPI spec generated from code.
+- Developer experience: `rustywp new plugin/theme/site` generators, test factories/fixtures, local dev server with hot reload, error pages with helpful diagnostics (dev only), profiler/query monitor.
