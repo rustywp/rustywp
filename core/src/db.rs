@@ -11,6 +11,25 @@ pub struct AppState {
     pub uploads: PathBuf,
 }
 
+impl AppState {
+    /// Lock the DB, recovering from mutex poisoning instead of cascading
+    /// one handler panic into a permanent outage.
+    pub fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Sanitize author-supplied HTML (stored-XSS defence). Allowlist of safe
+/// formatting tags; scripts, event handlers and javascript: URLs are stripped.
+pub fn sanitize_html(html: &str) -> String {
+    ammonia::Builder::default()
+        .add_tags(["h1","h2","h3","h4","pre","code","blockquote","figure","figcaption"])
+        .add_tag_attributes("a", ["href","title"])
+        .add_tag_attributes("img", ["src","alt","title","width","height"])
+        .url_schemes(["http","https","mailto"].into_iter().collect())
+        .clean(html).to_string()
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct Post {
     pub id: i64,
@@ -63,7 +82,12 @@ pub fn slugify(s: &str) -> String {
 }
 
 /// Make `base` unique in posts.slug by appending -2, -3, ... (excluding `exclude_id`).
+/// Slugs that would shadow real routes (/{slug} is the catch-all).
+const RESERVED_SLUGS: &[&str] = &["admin","up","uploads","wp-json","admin.js","favicon.ico"];
+
 pub fn unique_slug(c: &Connection, base: &str, exclude_id: i64) -> String {
+    let base = if RESERVED_SLUGS.contains(&base) { &format!("{base}-page") } else { base };
+    let base: &str = base;
     let mut slug = base.to_string();
     let mut n = 2;
     loop {
@@ -109,7 +133,9 @@ pub fn migrate(c: &Connection) {
            id INTEGER PRIMARY KEY, filename TEXT NOT NULL, original_name TEXT NOT NULL,
            mime TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0,
            uploaded_by INTEGER, created_at TEXT NOT NULL DEFAULT (datetime('now')));
-         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS login_attempts(
+           username TEXT NOT NULL, attempted_at TEXT NOT NULL DEFAULT (datetime('now')));",
     ).expect("migrate");
     // Upgrade path for the chunk-0 skeleton DB (posts without author/timestamps).
     for col in ["author_id INTEGER", "created_at TEXT", "updated_at TEXT"] {
@@ -135,7 +161,7 @@ pub fn seed(c: &Connection) {
     // First admin: env override, else documented dev default. Only when no users exist.
     let count: i64 = c.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0)).unwrap_or(0);
     if count == 0 {
-        let user = std::env::var("RUSTYWP_ADMIN_USER").unwrap_or_else(|_| "admin".into());
+        let user = std::env::var("RUSTYWP_ADMIN_USER").unwrap_or_else(|_| "admin".into()).trim().to_ascii_lowercase();
         let pass = std::env::var("RUSTYWP_ADMIN_PASS").unwrap_or_else(|_| "rusty-admin".into());
         let hash = crate::auth::hash_password(&pass).expect("hash admin password");
         c.execute("INSERT INTO users(username,email,password_hash,role) VALUES(?1,'',?2,'admin')",
@@ -181,7 +207,17 @@ pub fn list_posts(c: &Connection, published_only: bool) -> Vec<Post> {
 }
 
 pub fn get_post(c: &Connection, id: i64) -> Option<Post> {
-    list_posts(c, false).into_iter().find(|p| p.id == id)
+    let mut p = c.query_row(
+        "SELECT id,slug,title,content,kind,status,author_id FROM posts WHERE id=?1",
+        [id], |r| Ok(Post {
+            id: r.get(0)?, slug: r.get(1)?, title: r.get(2)?, content: r.get(3)?,
+            kind: r.get(4)?, status: r.get(5)?, author_id: r.get(6)?,
+            categories: vec![], tags: vec![],
+        })).ok()?;
+    let (cats, tags) = post_terms(c, p.id);
+    p.categories = cats;
+    p.tags = tags;
+    Some(p)
 }
 
 /// Replace a post's categories/tags from comma-separated names (created if new).
@@ -192,7 +228,10 @@ pub fn assign_terms(c: &Connection, post_id: i64, categories_csv: &str, tags_csv
 
 fn assign(c: &Connection, post_id: i64, table: &str, join: &str, fk: &str, csv: &str) {
     c.execute(&format!("DELETE FROM {join} WHERE post_id=?1"), [post_id]).ok();
-    for name in csv.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    let mut seen = std::collections::HashSet::new();
+    // Cap count/length so a giant CSV cannot flood the terms tables.
+    for name in csv.split(',').map(|s| s.trim()).filter(|s| !s.is_empty() && s.chars().count() <= 100)
+        .filter(|s| seen.insert(slugify(s))).take(50) {
         let slug = slugify(name);
         c.execute(&format!("INSERT OR IGNORE INTO {table}(slug,name) VALUES(?1,?2)"),
                   rusqlite::params![slug, name]).ok();

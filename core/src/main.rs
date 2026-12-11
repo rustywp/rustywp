@@ -3,6 +3,8 @@
 //! This is the target the WP2Rust converter converts INTO.
 //! Modules: db (schema/state), auth (argon2 + sessions), admin (UI).
 mod admin;
+#[cfg(test)]
+mod tests;
 mod auth;
 mod db;
 
@@ -44,42 +46,63 @@ fn meta_line(p: &Post) -> String {
 
 async fn home(State(state): State<AppState>) -> Html<String> {
     let (title, posts) = {
-        let c = state.db.lock().unwrap();
+        let c = state.db();
         (db::site_title(&c),
          db::list_posts(&c, true).into_iter().filter(|p| p.kind == "post").collect::<Vec<_>>())
     };
     let items: String = posts.iter().map(|p| format!(
         r#"<article><h2><a href="/{}">{}</a></h2>{}<div>{}</div></article>"#,
-        esc(&p.slug), esc(&p.title), meta_line(p), p.content)).collect();
+        esc(&p.slug), esc(&p.title), meta_line(p), db::sanitize_html(&p.content))).collect();
     page(&title, &format!("<h1>{}</h1>{items}", esc(&title)))
 }
 
 async fn single(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
     let (title, post) = {
-        let c = state.db.lock().unwrap();
+        let c = state.db();
         (db::site_title(&c),
          db::list_posts(&c, true).into_iter().find(|p| p.slug == slug))
     };
     match post {
         Some(p) => page(&format!("{} · {title}", p.title), &format!(
             r#"<p><a href="/">← {}</a></p><h1>{}</h1>{}<div>{}</div>"#,
-            esc(&title), esc(&p.title), meta_line(&p), p.content)).into_response(),
+            esc(&title), esc(&p.title), meta_line(&p), db::sanitize_html(&p.content))).into_response(),
         None => (StatusCode::NOT_FOUND, page("Not found",
             "<h1>404 🦀</h1><p>Rusty sniffed twice. Nothing here.</p>")).into_response(),
     }
 }
 
 async fn api_posts(State(state): State<AppState>) -> Json<Vec<Post>> {
-    let c = state.db.lock().unwrap();
+    let c = state.db();
     Json(db::list_posts(&c, true).into_iter().filter(|p| p.kind == "post").collect())
 }
 
 async fn api_pages(State(state): State<AppState>) -> Json<Vec<Post>> {
-    let c = state.db.lock().unwrap();
+    let c = state.db();
     Json(db::list_posts(&c, true).into_iter().filter(|p| p.kind == "page").collect())
 }
 
 async fn health() -> &'static str { "ok" }
+
+/// Confirm-before-delete without inline script (keeps CSP script-src 'self').
+async fn admin_js() -> Response {
+    ([(header::CONTENT_TYPE, "text/javascript")],
+     "document.addEventListener('submit',function(e){var f=e.target;if(f.dataset&&f.dataset.confirm&&!confirm(f.dataset.confirm)){e.preventDefault();}});")
+        .into_response()
+}
+
+async fn security_headers(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let mut r = next.run(req).await;
+    let h = r.headers_mut();
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    h.insert(header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
+    h.insert(header::REFERRER_POLICY, "same-origin".parse().unwrap());
+    // Only set CSP if the handler did not (uploads use the stricter sandbox).
+    h.entry(header::CONTENT_SECURITY_POLICY).or_insert_with(|| {
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;          font-src https://fonts.gstatic.com; img-src 'self' https: data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            .parse().unwrap()
+    });
+    r
+}
 
 /// Serve an uploaded file. Stored filenames are server-generated; reject
 /// anything with path separators or parent refs outright.
@@ -87,7 +110,13 @@ async fn serve_upload(State(state): State<AppState>, Path(name): Path<String>) -
     if name.contains('/') || name.contains('\\') || name.contains("..") {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match std::fs::read(state.uploads.join(&name)) {
+    // Canonical containment: symlinks inside uploads cannot escape it.
+    let base = match std::fs::canonicalize(&state.uploads) { Ok(b) => b, Err(_) => return StatusCode::NOT_FOUND.into_response() };
+    let path = match std::fs::canonicalize(base.join(&name)) {
+        Ok(p) if p.parent() == Some(base.as_path()) => p,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    match std::fs::read(&path) {
         Ok(bytes) => {
             let mime = match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
                 "png" => "image/png", "jpg" | "jpeg" => "image/jpeg",
@@ -95,7 +124,9 @@ async fn serve_upload(State(state): State<AppState>, Path(name): Path<String>) -
                 "svg" => "image/svg+xml", "pdf" => "application/pdf",
                 _ => "text/plain; charset=utf-8",
             };
-            ([(header::CONTENT_TYPE, mime)], bytes).into_response()
+            ([(header::CONTENT_TYPE, mime),
+              (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+              (header::CONTENT_SECURITY_POLICY, "sandbox")], bytes).into_response()
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
@@ -105,6 +136,7 @@ fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(home))
         .route("/up", get(health))
+        .route("/admin.js", get(admin_js))
         .route("/wp-json/wp/v2/posts", get(api_posts))
         .route("/wp-json/wp/v2/pages", get(api_pages))
         .route("/uploads/{name}", get(serve_upload))
@@ -126,6 +158,7 @@ fn router(state: AppState) -> Router {
         // Public slug route last so it never shadows /admin, /uploads, etc.
         .route("/{slug}", get(single))
         .layer(DefaultBodyLimit::max(12 * 1024 * 1024))
+        .layer(axum::middleware::from_fn(security_headers))
         .with_state(state)
 }
 

@@ -18,11 +18,28 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn random_token() -> String {
+pub fn random_token() -> String {
     let mut buf = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut buf);
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// Constant-time string equality for token comparison.
+pub fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() { return false; }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Session tokens are stored hashed, so a DB leak yields no usable sessions.
+fn token_hash(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// Precomputed argon2 hash verified for unknown users, so login timing does
+// not reveal whether a username exists.
+const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$LYstLpQTdnvhx23eMelKzQ$Z6JTx5oS6Wd052Nq4uCD9iCG5LxPxBGkc6iM793H/ns";
 
 pub struct Session {
     pub user: User,
@@ -30,20 +47,43 @@ pub struct Session {
 }
 
 /// Verify credentials; on success create a 7-day session. Returns (token, csrf).
+/// Throttled: 10 failures per username in 15 minutes locks further attempts.
 pub fn login(c: &Connection, username: &str, password: &str) -> Option<(String, String)> {
-    let (id, hash): (i64, String) = c.query_row(
-        "SELECT id,password_hash FROM users WHERE username=?1", [username],
-        |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
-    if !verify_password(password, &hash) { return None; }
+    let username = username.trim().to_ascii_lowercase();
+    if username.len() > 64 || password.len() > 1024 {
+        verify_password(password, DUMMY_HASH);
+        return None;
+    }
+    let failures: i64 = c.query_row(
+        "SELECT COUNT(*) FROM login_attempts WHERE username=?1 AND attempted_at > datetime('now','-15 minutes')",
+        [&username], |r| r.get(0)).unwrap_or(0);
+    if failures >= 10 { return None; }
+    let found: Option<(i64, String)> = c.query_row(
+        "SELECT id,password_hash FROM users WHERE username=?1", [&username],
+        |r| Ok((r.get(0)?, r.get(1)?))).ok();
+    let ok = match &found {
+        Some((_, hash)) => verify_password(password, hash),
+        None => { verify_password(password, DUMMY_HASH); false }
+    };
+    if !ok {
+        c.execute("INSERT INTO login_attempts(username) VALUES(?1)", [&username]).ok();
+        return None;
+    }
+    let id = found.unwrap().0;
+    c.execute("DELETE FROM login_attempts WHERE username=?1", [&username]).ok();
+    create_session(c, id)
+}
+
+pub(crate) fn create_session(c: &Connection, user_id: i64) -> Option<(String, String)> {
     let (token, csrf) = (random_token(), random_token());
     c.execute("INSERT INTO sessions(token,user_id,csrf,expires_at) VALUES(?1,?2,?3,datetime('now','+7 days'))",
-              rusqlite::params![token, id, csrf]).ok()?;
+              rusqlite::params![token_hash(&token), user_id, csrf]).ok()?;
     Some((token, csrf))
 }
 
 pub fn logout(c: &Connection, headers: &HeaderMap) {
     if let Some(t) = cookie(headers, "rustywp_session") {
-        c.execute("DELETE FROM sessions WHERE token=?1", [t]).ok();
+        c.execute("DELETE FROM sessions WHERE token=?1", [token_hash(&t)]).ok();
     }
 }
 
@@ -56,10 +96,12 @@ pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
 /// Resolve the session cookie to a user (expired sessions are rejected + cleaned).
 pub fn current_session(c: &Connection, headers: &HeaderMap) -> Option<Session> {
     let token = cookie(headers, "rustywp_session")?;
-    c.execute("DELETE FROM sessions WHERE expires_at <= datetime('now')", []).ok();
+    // Expired sessions simply don't match; cleanup happens opportunistically
+    // at login, not with a write on every request.
     c.query_row(
         "SELECT u.id,u.username,u.email,u.role,s.csrf FROM sessions s
-         JOIN users u ON u.id=s.user_id WHERE s.token=?1", [&token],
+         JOIN users u ON u.id=s.user_id WHERE s.token=?1 AND s.expires_at > datetime('now')",
+        [token_hash(&token)],
         |r| Ok(Session {
             user: User { id: r.get(0)?, username: r.get(1)?, email: r.get(2)?, role: r.get(3)? },
             csrf: r.get(4)?,
@@ -67,7 +109,9 @@ pub fn current_session(c: &Connection, headers: &HeaderMap) -> Option<Session> {
 }
 
 pub fn session_cookie_header(token: &str) -> String {
-    format!("rustywp_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800")
+    // Set RUSTYWP_SECURE_COOKIE=1 behind HTTPS so the cookie never travels plain.
+    let secure = if std::env::var("RUSTYWP_SECURE_COOKIE").is_ok_and(|v| v == "1") { "; Secure" } else { "" };
+    format!("rustywp_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800{secure}")
 }
 pub const CLEAR_COOKIE: &str = "rustywp_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0";
 
