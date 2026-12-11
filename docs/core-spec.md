@@ -46,3 +46,14 @@ Compared against WordPress, Drupal, Strapi, Ghost and corporate CMS checklists. 
 - Compliance: cookie consent built-in, accessibility checker in editor, privacy dashboard, data-retention policies, SOC2-ready audit trails.
 - API completeness: API versioning policy, rate-limit headers, GraphQL subscriptions, preview tokens, signed webhooks, OpenAPI spec generated from code.
 - Developer experience: `rustywp new plugin/theme/site` generators, test factories/fixtures, local dev server with hot reload, error pages with helpful diagnostics (dev only), profiler/query monitor.
+
+## Spec review round 3 — AI + final gaps (2026-12-12)
+AI platform (all opt-in, provider-agnostic: OpenAI/Anthropic/local models):
+- MCP server: AI agents can read/write content, manage media, run migrations with scoped permissions + full audit log.
+- Agent skills: SKILL.md + AGENTS.md + llms.txt; AI can scaffold plugins/themes, tests run in sandbox before install.
+- Site AI: semantic search + RAG chat over site content, auto-tagging, summarization, related content, AI spam/moderation, alt-text + image generation hooks, translation with SEO (hreflang), accessibility fixes.
+- AI safety: prompt-injection guards on plugin/agent inputs, cost budgets per site/user, model/provider abstraction, content provenance (C2PA) hooks, AI-crawler controls (robots/llms.txt policy).
+- Personalization: AI A/B testing, recommendation blocks, smart forms.
+Final non-AI gaps:
+- Events calendar, maps, directory/listing, booking and LMS extension points; forums/community hooks; push notifications + PWA offline; email template builder; conditional-logic forms; breadcrumbs, TOC, related posts, code syntax highlighting, math rendering; hreflang/canonical/pagination SEO completeness; print styles.
+Verdict: three review rounds complete. Remaining items are extension territory, not core. Spec frozen for build; changes via RFC in repo.
