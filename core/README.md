@@ -29,3 +29,12 @@ Tests: `cargo test` (slugify, schema/seed/terms, roles, argon2, session flow).
 ## Next chunks
 WXR importer → menus/search/comments → theme system → WASM plugin SDK →
 docs + AI skills. Full spec: `../docs/core-spec.md`.
+
+## Tests & security
+`cargo test` — 46 tests (in-process router integration + unit): auth/CSRF,
+role matrix, CRUD edges, terms, media, settings, REST, XSS, SQL injection.
+Content HTML is sanitized (ammonia allowlist) on save and render; session
+tokens are SHA-256-hashed at rest; login is throttled (10 failures/15 min)
+and CSRF-protected; uploads are extension-allowlisted, size-capped while
+streaming, served with `Content-Security-Policy: sandbox` + `nosniff`.
+Set `RUSTYWP_SECURE_COOKIE=1` behind HTTPS.
