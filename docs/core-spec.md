@@ -21,3 +21,15 @@ AI-agent: AGENTS.md + SKILL.md in repo, llms.txt on docs, typed APIs, examples r
 
 ## Quality gates
 Tests per module, parity tests for converter, security review, load test target, docs for every public API.
+
+## Spec review additions (2026-12-12)
+Missed items now included:
+- Installer/onboarding wizard, one-click updates with rollback, backup + restore (tested), health/site diagnostics page.
+- Security: CSP + security headers, rate limiting, login lockout, API keys + OAuth2 for apps, webhook signing, file-upload scanning, dependency/audit updates.
+- Performance: page/object cache, CDN headers, image CDN/responsive srcset, lazy load, critical CSS hooks, database indexing + query monitor.
+- SEO/marketing: schema.org, Open Graph, XML sitemaps, redirects manager, analytics (privacy-first, optional), A/B testing hooks.
+- Content depth: custom fields (ACF-like) + relationships, reusable blocks/patterns, shortcode compatibility layer, oEmbed, RSS/Atom, content versioning API.
+- Accessibility: WCAG 2.2 AA admin + default theme, keyboard navigation, RTL + full i18n, dark mode admin.
+- Operations: structured logs, metrics, error tracking hooks, uptime/health endpoints, queue dashboard, cron manager, email deliverability (SMTP/API, DKIM guidance), data retention + GDPR erase/export.
+- Ecosystem: plugin/theme registry with signing + reviews, licensing for paid extensions, telemetry strictly opt-in, marketplace update channel.
+- Headless: API-first, preview tokens, webhook events for every content change, GraphQL schema.
