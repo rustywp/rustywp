@@ -1,0 +1,12 @@
+{% include "header.html" %}
+<article class="prose page">
+  <h1>{{ post.title }}</h1>
+  <div class="content">{{ post.content }}</div>
+  {% if post.fields %}
+  <dl class="fields">
+    {% for field in post.fields %}<dt>{{ field.key }}</dt><dd>{{ field.value }}</dd>{% endfor %}
+  </dl>
+  {% endif %}
+</article>
+{% include "comments.html" %}
+{% include "footer.html" %}

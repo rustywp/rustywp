@@ -1,14 +1,17 @@
 //! RustyWP core CMS — chunk 1: users/roles, admin, posts/pages CRUD,
 //! categories/tags, media, settings. Chunk 2: menus, search, comments,
 //! revisions, scheduled publishing, custom post types, custom fields.
+//! Chunk 3: theme system (hierarchy, child themes, customizer, zip install).
 //! Single binary, SQLite.
 //! This is the target the WP2Rust converter converts INTO.
-//! Modules: db (schema/state), auth (argon2 + sessions), admin (UI).
+//! Modules: db (schema/state), auth (argon2 + sessions), admin (UI),
+//! theme (minijinja templates, autoescaping on).
 mod admin;
 #[cfg(test)]
 mod tests;
 mod auth;
 mod db;
+mod theme;
 
 use axum::{
     extract::{DefaultBodyLimit, Form, Path, Query, State},
@@ -18,142 +21,53 @@ use axum::{
     Json, Router,
 };
 use serde::Deserialize;
-use db::{esc, AppState, Post};
+use db::{AppState, Post};
+use minijinja::context;
 use rusqlite::Connection;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-const PUBLIC_CSS: &str = r#"
-body{font-family:Nunito,system-ui,sans-serif;background:#FFFBF7;color:#2B211F;max-width:760px;margin:40px auto;padding:0 20px;line-height:1.6}
-h1,h2,h3{font-family:'Baloo 2',Nunito,sans-serif}a{color:#FF6B4A}
-.meta{color:#8a7468;font-size:14px}article{border-bottom:1px solid #f0e2da;padding:18px 0}
-header.site{border-bottom:2px solid #FFC9B3;padding-bottom:14px;margin-bottom:10px}
-header.site .brand{font-family:'Baloo 2',sans-serif;font-size:26px;font-weight:800;color:#2B211F;text-decoration:none}
-nav.menu{display:flex;gap:18px;flex-wrap:wrap;margin:10px 0}
-nav.menu a{font-weight:700;text-decoration:none}
-form.search{display:flex;gap:8px;margin:10px 0}
-form.search input{flex:1;padding:9px 12px;border:1px solid #e8d5cb;border-radius:999px;font-family:inherit}
-button,.btn{background:#FF6B4A;color:#fff;border:0;border-radius:999px;padding:9px 18px;font-weight:800;cursor:pointer;font-family:inherit}
-.comment{border:1px solid #f0e2da;background:#fff;border-radius:14px;padding:14px 18px;margin:12px 0}
-.comment-form input,.comment-form textarea{width:100%;padding:10px 12px;border:1px solid #e8d5cb;border-radius:10px;margin:5px 0 12px;font-family:inherit;box-sizing:border-box}
-.comment-form label{font-weight:800;font-size:14px}
-.hp{position:absolute;left:-9999px;top:-9999px;height:0;overflow:hidden}
-dl.fields{display:grid;grid-template-columns:max-content 1fr;gap:4px 16px;background:#fff;border:1px solid #f0e2da;border-radius:14px;padding:14px 18px}
-dl.fields dt{font-weight:800}dl.fields dd{margin:0}
-.err{background:#fdecea;border:1px solid #f2b8b0;padding:12px;border-radius:12px}
-.ok{background:#e6fbf5;border:1px solid #99e5d3;padding:12px;border-radius:12px}
-"#;
-
-fn header_html(site_title: &str, menu: &[(String, String)]) -> String {
-    let items: String = menu.iter().map(|(label, url)| format!(
-        r#"<a href="{}">{}</a>"#, esc(url), esc(label))).collect();
-    let nav = if items.is_empty() { String::new() }
-              else { format!(r#"<nav class="menu">{items}</nav>"#) };
-    format!(r#"<header class="site"><a class="brand" href="/">{}</a>{nav}
-        <form class="search" method="get" action="/search" role="search">
-          <input type="search" name="q" placeholder="Search…" aria-label="Search">
-          <button type="submit">Search</button></form></header>"#, esc(site_title))
-}
-
-fn page(site_title: &str, menu: &[(String, String)], title: &str, body: &str) -> Html<String> {
-    Html(format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>{}</title>
-        <link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;800&family=Nunito:wght@400;700&display=swap" rel="stylesheet">
-        <style>{PUBLIC_CSS}</style></head><body>{}{body}
-        <footer class="meta"><p>Powered by RustyWP 🦀 · <a href="/admin">Admin</a></p></footer>
-        </body></html>"#, esc(title), header_html(site_title, menu)))
-}
-
-fn site_chrome(state: &AppState) -> (String, Vec<(String, String)>) {
-    let c = state.db();
-    (db::site_title(&c), db::public_menu_items(&c))
-}
-
 fn not_found(state: &AppState) -> Response {
-    let (title, menu) = site_chrome(state);
-    (StatusCode::NOT_FOUND, page(&title, &menu, "Not found",
-        "<h1>404 🦀</h1><p>Rusty sniffed twice. Nothing here.</p>")).into_response()
+    (StatusCode::NOT_FOUND, Html(theme::render(state, &theme::candidates_404(),
+        context! { page_title => "Not found" }))).into_response()
 }
 
-/// Public custom fields (underscore-prefixed keys stay private).
-fn fields_html(p: &Post) -> String {
-    let rows: String = p.meta.iter().filter(|(k, _)| !k.starts_with('_'))
-        .map(|(k, v)| format!("<dt>{}</dt><dd>{}</dd>", esc(k), esc(v))).collect();
-    if rows.is_empty() { String::new() }
-    else { format!(r#"<dl class="fields">{rows}</dl>"#) }
-}
-
-fn excerpt(content: &str) -> String {
-    // Strip tags for a plain-text snippet, then escape on render.
-    let mut out = String::new();
-    let mut in_tag = false;
-    for ch in content.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => { in_tag = false; out.push(' '); }
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
+/// Theme assets: /theme-assets/style.css and /theme-assets/assets/{file}.
+async fn theme_assets(State(state): State<AppState>, Path(rel): Path<String>) -> Response {
+    match theme::theme_asset(&state, &rel) {
+        Some((mime, bytes)) => ([(header::CONTENT_TYPE, mime),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_SECURITY_POLICY, "sandbox")], bytes).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
-    let text = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    let short: String = text.chars().take(200).collect();
-    if text.chars().count() > 200 { format!("{short}…") } else { short }
-}
-
-fn article_list(posts: &[Post]) -> String {
-    posts.iter().map(|p| format!(
-        r#"<article><h2><a href="/{}">{}</a></h2>{}<div>{}</div></article>"#,
-        esc(&p.slug), esc(&p.title), meta_line(p), db::sanitize_html(&p.content))).collect()
-}
-
-fn meta_line(p: &Post) -> String {
-    let mut parts = vec![];
-    if !p.categories.is_empty() { parts.push(format!("in {}", esc(&p.categories.join(", ")))); }
-    if !p.tags.is_empty() { parts.push(format!("tagged {}", esc(&p.tags.join(", ")))); }
-    if parts.is_empty() { String::new() } else { format!(r#"<p class="meta">{}</p>"#, parts.join(" · ")) }
 }
 
 async fn home(State(state): State<AppState>) -> Html<String> {
-    let (title, menu) = site_chrome(&state);
-    let posts: Vec<Post> = {
+    let posts: Vec<minijinja::Value> = {
         let c = state.db();
-        db::list_posts(&c, true).into_iter().filter(|p| p.kind == "post").collect()
+        db::list_posts(&c, true).into_iter()
+            .filter(|p| p.kind == "post").map(|p| theme::post_value(&p)).collect()
     };
-    let items = if posts.is_empty() {
-        "<p>No posts yet. Rusty is carrying the first one home.</p>".to_string()
-    } else { article_list(&posts) };
-    page(&title, &menu, &title, &format!("<h1>{}</h1>{items}", esc(&title)))
+    let title = { let c = state.db(); db::site_title(&c) };
+    Html(theme::render(&state, &theme::candidates_home(),
+        context! { page_title => title, posts => posts }))
 }
 
 fn render_single(state: &AppState, p: &Post, notice: Option<&str>) -> Response {
-    let (title, menu) = site_chrome(state);
-    let comments = { let c = state.db(); db::approved_comments(&c, p.id) };
-    let comment_html: String = comments.iter().map(|cm| format!(
-        r#"<div class="comment"><p><strong>{}</strong> <span class="meta">{}</span></p><p>{}</p></div>"#,
-        esc(&cm.author_name), esc(&cm.created_at),
-        esc(&cm.body).replace('\n', "<br>"))).collect();
+    let comments: Vec<minijinja::Value> = {
+        let c = state.db();
+        db::approved_comments(&c, p.id).iter().map(theme::comment_value).collect()
+    };
     // Comment CSRF: double-submit cookie (anonymous form, no session).
     let token = auth::random_token();
-    let notice_html = notice.map(|n| format!(r#"<p class="ok">{}</p>"#, esc(n))).unwrap_or_default();
-    let body = format!(
-        r#"<p><a href="/">← {}</a></p><h1>{}</h1>{}<div>{}</div>{}
-           <section id="comments"><h2>Comments ({})</h2>{comment_html}{notice_html}
-           <form class="comment-form" method="post" action="/{}/comments">
-             <input type="hidden" name="csrf" value="{token}">
-             <p class="hp" aria-hidden="true"><label>Website
-               <input name="website" tabindex="-1" autocomplete="off"></label></p>
-             <label>Name</label><input name="author_name" required maxlength="100">
-             <label>Email <span class="meta">(never shown)</span></label>
-             <input name="author_email" type="email" required maxlength="254">
-             <label>Comment</label><textarea name="body" rows="4" required maxlength="5000"></textarea>
-             <button type="submit">Post comment</button>
-             <p class="meta">Comments appear after moderation.</p>
-           </form></section>"#,
-        esc(&title), esc(&p.title), meta_line(p), db::sanitize_html(&p.content),
-        fields_html(p), comments.len(), esc(&p.slug));
-    let mut r = page(&title, &menu, &format!("{} · {title}", p.title), &body).into_response();
+    let html = theme::render(state, &theme::candidates_single(&p.kind), context! {
+        page_title => p.title.clone(),
+        post => theme::post_value(p),
+        comments => comments,
+        comment_csrf => token.clone(),
+        notice => notice.unwrap_or(""),
+    });
+    let mut r = Html(html).into_response();
     r.headers_mut().insert(header::SET_COOKIE,
         format!("rustywp_comment_csrf={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600")
             .parse().unwrap());
@@ -180,46 +94,42 @@ struct NoticeQuery { commented: Option<String> }
 struct SearchQuery { q: Option<String> }
 
 async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> Response {
-    let (title, menu) = site_chrome(&state);
     let raw = q.q.unwrap_or_default();
     let query: String = raw.trim().chars().take(200).collect();
-    if query.is_empty() {
-        return page(&title, &menu, &format!("Search · {title}"),
-            "<h1>Search</h1><p>Type something in the search box above. Rusty will sniff it out.</p>")
-            .into_response();
-    }
-    let results = { let c = state.db(); db::search_posts(&c, &query) };
-    let items: String = results.iter().map(|p| format!(
-        r#"<article><h2><a href="/{}">{}</a></h2>
-           <p class="meta">{}</p><p>{}</p></article>"#,
-        esc(&p.slug), esc(&p.title), esc(&p.kind), esc(&excerpt(&p.content)))).collect();
-    let body = if results.is_empty() {
-        format!(r#"<h1>Search</h1><p>No results for “{}”. Rusty sniffed twice.</p>"#, esc(&query))
+    let results: Vec<minijinja::Value> = if query.is_empty() {
+        vec![]
     } else {
-        format!("<h1>Search results for “{}”</h1><p class=\"meta\">{} found</p>{items}",
-                esc(&query), results.len())
+        let c = state.db();
+        db::search_posts(&c, &query).iter().map(theme::post_value).collect()
     };
-    page(&title, &menu, &format!("Search: {query} · {title}"), &body).into_response()
+    let page_title = if query.is_empty() { "Search".to_string() }
+                     else { format!("Search: {query}") };
+    Html(theme::render(&state, &theme::candidates_search(), context! {
+        page_title => page_title,
+        query => query,
+        posts => results,
+    })).into_response()
 }
 
 // ---------- custom post type archive / single ----------
 async fn type_archive(State(state): State<AppState>, Path(kind): Path<String>) -> Response {
-    let (title, menu) = site_chrome(&state);
-    // NB: never call not_found()/site_chrome() while holding the DB lock —
-    // they lock it again for the header menu and would deadlock.
+    // NB: never call not_found()/theme::render() while holding the DB lock —
+    // they lock it again for the site context and would deadlock.
     let found = {
         let c = state.db();
         if db::kind_exists(&c, &kind) && kind != "post" && kind != "page" {
             Some((db::kind_label(&c, &kind),
-                  db::list_posts(&c, true).into_iter().filter(|p| p.kind == kind).collect::<Vec<_>>()))
+                  db::list_posts(&c, true).into_iter()
+                      .filter(|p| p.kind == kind)
+                      .map(|p| theme::post_value(&p)).collect::<Vec<_>>()))
         } else { None }
     };
     let Some((label, posts)) = found else { return not_found(&state) };
-    let items = if posts.is_empty() {
-        "<p>Nothing here yet.</p>".to_string()
-    } else { article_list(&posts) };
-    page(&title, &menu, &format!("{label} · {title}"),
-         &format!("<h1>{}</h1>{items}", esc(&label))).into_response()
+    Html(theme::render(&state, &theme::candidates_archive(&kind), context! {
+        page_title => label.clone(),
+        archive_label => label,
+        posts => posts,
+    })).into_response()
 }
 
 async fn type_single(State(state): State<AppState>,
@@ -392,6 +302,11 @@ fn router(state: AppState) -> Router {
         .route("/admin/comments/{id}/delete", post(admin::delete_comment))
         .route("/admin/types", get(admin::types_page).post(admin::create_type))
         .route("/admin/types/{id}/delete", post(admin::delete_type))
+        .route("/admin/themes", get(admin::themes_page))
+        .route("/admin/themes/upload", post(admin::upload_theme))
+        .route("/admin/themes/{slug}/activate", post(admin::activate_theme))
+        .route("/admin/customizer", get(admin::customizer_page).post(admin::save_customizer))
+        .route("/theme-assets/{*rel}", get(theme_assets))
         // Public slug routes last so they never shadow /admin, /search, etc.
         .route("/{slug}/comments", post(submit_comment))
         .route("/{slug}", get(single))
@@ -405,10 +320,12 @@ async fn main() {
     let db_path = std::env::var("RUSTYWP_DB").unwrap_or_else(|_| "rustywp.db".into());
     let uploads = PathBuf::from(std::env::var("RUSTYWP_UPLOADS").unwrap_or_else(|_| "uploads".into()));
     std::fs::create_dir_all(&uploads).ok();
+    let themes = PathBuf::from(std::env::var("RUSTYWP_THEMES").unwrap_or_else(|_| "themes".into()));
+    std::fs::create_dir_all(&themes).ok();
     let conn = Connection::open(&db_path).expect("open db");
     db::migrate(&conn);
     db::seed(&conn);
-    let state = AppState { db: Arc::new(Mutex::new(conn)), uploads };
+    let state = AppState { db: Arc::new(Mutex::new(conn)), uploads, themes };
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
     println!("RustyWP core on http://127.0.0.1:{port}  (admin: /admin)");
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await.unwrap();

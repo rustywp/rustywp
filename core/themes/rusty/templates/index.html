@@ -1,0 +1,15 @@
+{% include "header.html" %}
+<h1>{{ page_title }}</h1>
+{% if posts %}
+<section class="post-grid">
+  {% for post in posts %}{% include "post-card.html" %}{% endfor %}
+</section>
+{% elif post %}
+<article class="prose">
+  <h2>{{ post.title }}</h2>
+  {{ post.content }}
+</article>
+{% else %}
+<p class="empty">Nothing here yet. Rusty sniffed twice. 🦀</p>
+{% endif %}
+{% include "footer.html" %}

@@ -1,0 +1,15 @@
+{% include "header.html" %}
+<h1>Search</h1>
+{% if query %}
+  {% if posts %}
+  <p class="meta">{{ posts | length }} result(s) for “{{ query }}”</p>
+  <section class="post-grid" aria-label="Search results">
+    {% for post in posts %}{% include "post-card.html" %}{% endfor %}
+  </section>
+  {% else %}
+  <p class="empty">No results for “{{ query }}”. Rusty sniffed twice. 🦀</p>
+  {% endif %}
+{% else %}
+<p class="empty">Type something in the search box above. Rusty will sniff it out.</p>
+{% endif %}
+{% include "footer.html" %}

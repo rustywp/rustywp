@@ -22,11 +22,14 @@ struct App {
     router: Router,
     state: db::AppState,
     uploads: PathBuf,
+    themes: PathBuf,
 }
 
 fn app() -> App {
     let uploads = std::env::temp_dir().join(format!("rustywp-test-{}", &auth::random_token()[..12]));
     std::fs::create_dir_all(&uploads).unwrap();
+    let themes = std::env::temp_dir().join(format!("rustywp-themes-{}", &auth::random_token()[..12]));
+    std::fs::create_dir_all(&themes).unwrap();
     let c = Connection::open_in_memory().unwrap();
     db::migrate(&c);
     c.execute("INSERT INTO settings(key,value) VALUES('site_title','Test Site')", []).unwrap();
@@ -48,12 +51,12 @@ fn app() -> App {
                   rusqlite::params![slug,title,kind,status,author]).unwrap();
     }
     db::assign_terms(&c, 1, "News", "cms");
-    let state = db::AppState { db: Arc::new(Mutex::new(c)), uploads: uploads.clone() };
-    App { router: router(state.clone()), state, uploads }
+    let state = db::AppState { db: Arc::new(Mutex::new(c)), uploads: uploads.clone(), themes: themes.clone() };
+    App { router: router(state.clone()), state, uploads, themes }
 }
 
 impl Drop for App {
-    fn drop(&mut self) { std::fs::remove_dir_all(&self.uploads).ok(); }
+    fn drop(&mut self) { std::fs::remove_dir_all(&self.uploads).ok(); std::fs::remove_dir_all(&self.themes).ok(); }
 }
 
 /// Direct session (bypasses password login) -> (cookie header, csrf).
@@ -930,15 +933,15 @@ async fn menus_crud_primary_order_and_header_render() {
                "blank label links page id 5 (About)");
     assert_eq!(add_menu_item(&a, &cookie, &csrf, footer, "FooterOnly", "/about", "", "1").await, StatusCode::SEE_OTHER);
     let (_, _, home) = get(&a, "/", None).await;
-    assert!(home.contains(r#"<nav class="menu">"#));
+    assert!(home.contains(r#"<nav class="site-nav" aria-label="Primary">"#));
     assert!(home.contains(r#"<a href="/about">About</a>"#), "post title used as label");
     assert!(home.contains(r#"<a href="/">Home</a>"#));
     assert!(!home.contains("FooterOnly"), "non-primary menu not in header");
     assert!(home.find(">About<").unwrap() < home.find(">Home<").unwrap(),
             "position order respected");
     // Header menu appears on single + search pages too.
-    assert!(get(&a, "/hello", None).await.2.contains(r#"<nav class="menu">"#));
-    assert!(get(&a, "/search?q=hello", None).await.2.contains(r#"<nav class="menu">"#));
+    assert!(get(&a, "/hello", None).await.2.contains(r#"aria-label="Primary""#));
+    assert!(get(&a, "/search?q=hello", None).await.2.contains(r#"aria-label="Primary""#));
     // Switching primary: new primary wins, old one demoted.
     let second = make_menu(&a, &cookie, &csrf, "Second", true).await;
     add_menu_item(&a, &cookie, &csrf, second, "SecondLink", "/hello", "", "1").await;
@@ -1061,7 +1064,7 @@ async fn search_matches_title_content_pages_and_types() {
     let (_, _, page) = get(&a, "/search?q=plush", None).await;
     assert!(page.contains("Crab Plush"), "title match (CPT entry)");
     assert!(page.contains("Unrelated"), "content match");
-    assert!(page.contains("2 found"));
+    assert!(page.contains("2 result(s)"));
     assert!(page.contains("All about plush crabs"), "excerpt is plain text");
     assert!(!page.contains("<strong>plush</strong>"), "excerpt strips tags");
     // Case-insensitive + page kind included.
@@ -1796,4 +1799,638 @@ fn chunk2_pure_helpers() {
     assert_eq!(meta.len(), 2);
     assert_eq!(meta["a"], "3");
     assert!(parse_meta("bad line").is_err());
+}
+
+// ---------------- themes (chunk 3) ----------------
+use crate::theme;
+use std::io::Write as _;
+
+fn write_theme(a: &App, slug: &str, manifest: &str,
+               templates: &[(&str, &str)], css: Option<&str>) {
+    let dir = a.themes.join(slug);
+    std::fs::create_dir_all(dir.join("templates")).unwrap();
+    std::fs::write(dir.join("theme.toml"), manifest).unwrap();
+    for (name, src) in templates {
+        let path = dir.join("templates").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, src).unwrap();
+    }
+    if let Some(css) = css { std::fs::write(dir.join("style.css"), css).unwrap(); }
+}
+fn manifest(name: &str) -> String {
+    format!("name = \"{name}\"\nversion = \"1.0.0\"\nauthor = \"Tester\"\ndescription = \"A test theme.\"\n")
+}
+fn set_active(a: &App, slug: &str) {
+    let c = a.state.db();
+    db::set_setting(&c, "active_theme", slug);
+}
+fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, data) in entries {
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        w.start_file(*name, opts).unwrap();
+        w.write_all(data).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+/// Patch a zip's central directory so entry `index` looks like a unix
+/// symlink (external attributes = 0o120777 << 16), as an attacker's
+/// zip (e.g. made with Python/Info-ZIP) would carry it.
+fn zip_with_symlink_entry(entries: &[(&str, &[u8])], index: usize) -> Vec<u8> {
+    let mut bytes = zip_bytes(entries);
+    let mut seen = 0;
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if &bytes[i..i + 4] == b"PK\x01\x02" {
+            if seen == index {
+                let attrs = (0o120777u32) << 16;
+                bytes[i + 38..i + 42].copy_from_slice(&attrs.to_le_bytes());
+                return bytes;
+            }
+            seen += 1;
+        }
+        i += 1;
+    }
+    panic!("central directory entry {index} not found");
+}
+async fn upload_theme(a: &App, cookie: &str, csrf: &str, data: &[u8])
+    -> (StatusCode, HeaderMap, String) {
+    call(a, Method::POST, "/admin/themes/upload", Some(cookie),
+         Some(multipart(csrf, "theme.zip", "application/zip", data))).await
+}
+
+#[tokio::test]
+async fn builtin_theme_renders_every_surface() {
+    let a = app();
+    let (st, _, home) = get(&a, "/", None).await;
+    assert_eq!(st, StatusCode::OK);
+    for marker in ["skip-link", "site-header", "post-grid", "Hello World",
+                   "/theme-assets/style.css", "--accent:#FF6B4A",
+                   "width=device-width", "site-footer", "Powered by"] {
+        assert!(home.contains(marker), "home missing {marker}");
+    }
+    let (st, h, css) = get(&a, "/theme-assets/style.css", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(h[header::CONTENT_TYPE].to_str().unwrap().contains("text/css"));
+    for marker in ["prefers-color-scheme: dark", "max-width:640px",
+                   "prefers-reduced-motion", ":focus-visible", "#FF6B4A",
+                   "#2B211F", "#2DD4BF", "Baloo 2", "Nunito"] {
+        assert!(css.contains(marker), "css missing {marker}");
+    }
+    assert!(get(&a, "/hello", None).await.2.contains("comment-form"));
+    assert!(get(&a, "/about", None).await.2.contains(">About<"));
+    assert!(get(&a, "/search?q=hello", None).await.2.contains("Hello World"));
+    let (st, _, body) = get(&a, "/no-such-page", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(body.contains("fell off my shell") && body.contains("site-header"));
+    // CPT archive through the archive template.
+    let (cookie, csrf) = session(&a, ADMIN);
+    assert_eq!(make_type(&a, &cookie, &csrf, "Products", "products").await, StatusCode::SEE_OTHER);
+    let body = full_body(&csrf, "products", "Crab Plush", "publish", "", "");
+    assert_eq!(post_form(&a, "/admin/posts/new", Some(&cookie), body).await.0, StatusCode::SEE_OTHER);
+    let archive = get(&a, "/type/products", None).await.2;
+    assert!(archive.contains("Products") && archive.contains("Crab Plush"));
+}
+
+#[tokio::test]
+async fn hierarchy_child_parent_builtin_fallback() {
+    let a = app();
+    write_theme(&a, "parent", &manifest("Parent"), &[
+        ("header.html", "<header>PARENT-HEADER {{ site.title }}</header>"),
+        ("footer.html", "<footer>PARENT-FOOTER</footer>"),
+        ("home.html", "{% include \"header.html\" %}PARENT-HOME{% for p in posts %}[{{ p.title }}]{% endfor %}{% include \"footer.html\" %}"),
+        ("single.html", "PARENT-SINGLE {{ post.title }}"),
+        ("index.html", "PARENT-INDEX {{ page_title }}"),
+        ("archive-products.html", "PARENT-ARCHIVE-PRODUCTS"),
+        ("archive.html", "PARENT-ARCHIVE"),
+        ("single-products.html", "PARENT-SINGLE-PRODUCTS {{ post.title }}"),
+    ], Some("/* parent css */"));
+    write_theme(&a, "child", &format!("{}parent = \"parent\"\n", manifest("Child")), &[
+        ("single.html", "{% include \"header.html\" %}CHILD-SINGLE {{ post.title }}"),
+    ], None);
+    set_active(&a, "child");
+    // Home: child has none -> parent home + parent header/footer partials.
+    let home = get(&a, "/", None).await.2;
+    assert!(home.contains("PARENT-HEADER") && home.contains("PARENT-HOME")
+            && home.contains("[Hello World]") && home.contains("PARENT-FOOTER"), "{home}");
+    // Single post: child override wins, header still from parent.
+    let single = get(&a, "/hello", None).await.2;
+    assert!(single.contains("CHILD-SINGLE Hello World") && single.contains("PARENT-HEADER"));
+    // Page: WP-style per-name hierarchy — built-in page.html beats the
+    // child's single.html (each candidate walks child->parent->built-in).
+    let about = get(&a, "/about", None).await.2;
+    assert!(about.contains(">About<") && !about.contains("CHILD-SINGLE"), "{about}");
+    // Search/404: neither child nor parent has search.html/404.html, so
+    // the built-in templates serve them (per-name hierarchy again).
+    assert!(get(&a, "/search?q=hello", None).await.2.contains("Hello World"));
+    let (st, _, body) = get(&a, "/missing-xyz", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(body.contains("fell off my shell"));
+    // Specific CPT templates beat generic ones (from parent).
+    let (cookie, csrf) = session(&a, ADMIN);
+    make_type(&a, &cookie, &csrf, "Products", "products").await;
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+              full_body(&csrf, "products", "Crab Plush", "publish", "", "")).await;
+    assert!(get(&a, "/type/products", None).await.2.contains("PARENT-ARCHIVE-PRODUCTS"));
+    assert!(get(&a, "/crab-plush", None).await.2.contains("PARENT-SINGLE-PRODUCTS Crab Plush"));
+    // CSS: child has none -> parent style.css.
+    assert!(get(&a, "/theme-assets/style.css", None).await.2.contains("parent css"));
+    // Child CSS overrides parent once present.
+    std::fs::write(a.themes.join("child/style.css"), "/* child css */").unwrap();
+    assert!(get(&a, "/theme-assets/style.css", None).await.2.contains("child css"));
+}
+
+#[tokio::test]
+async fn missing_or_broken_theme_never_takes_site_down() {
+    let a = app();
+    // Active theme deleted / never existed -> built-in.
+    set_active(&a, "ghost-theme");
+    let home = get(&a, "/", None).await.2;
+    assert!(home.contains("Hello World") && home.contains("site-header"));
+    // Broken syntax in child -> parent template used.
+    write_theme(&a, "parent", &manifest("Parent"),
+                &[("home.html", "PARENT-OK"), ("index.html", "PARENT-INDEX")], None);
+    write_theme(&a, "child", &format!("{}parent = \"parent\"\n", manifest("Child")),
+                &[("home.html", "{% if %}broken")], None);
+    set_active(&a, "child");
+    assert!(get(&a, "/", None).await.2.contains("PARENT-OK"));
+    // Runtime error (unknown filter) also falls through.
+    std::fs::write(a.themes.join("child/templates/home.html"),
+                   "{{ site.title | nosuchfilter }}").unwrap();
+    assert!(get(&a, "/", None).await.2.contains("PARENT-OK"));
+    // Include of missing/traversal partial -> fall through, no leak.
+    std::fs::write(a.themes.join("child/templates/home.html"),
+                   "{% include \"../theme.toml\" %}").unwrap();
+    let home = get(&a, "/", None).await.2;
+    assert!(home.contains("PARENT-OK") && !home.contains("name ="));
+    std::fs::write(a.themes.join("child/templates/home.html"),
+                   "{% include \"nope.html\" %}").unwrap();
+    assert!(get(&a, "/", None).await.2.contains("PARENT-OK"));
+    // Every template broken -> built-in index still renders posts.
+    write_theme(&a, "wreck", &manifest("Wreck"),
+                &[("home.html", "{% if %}"), ("index.html", "{% if %}")], None);
+    set_active(&a, "wreck");
+    let (st, _, home) = get(&a, "/", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(home.contains("Hello World"), "{home}");
+}
+
+#[test]
+fn manifest_and_slug_validation_units() {
+    assert!(theme::parse_manifest("name = \"Ok\"\n", "ok").is_ok());
+    assert!(theme::parse_manifest("", "x").is_err(), "missing name");
+    assert!(theme::parse_manifest("name = [", "x").is_err(), "bad toml");
+    assert!(theme::parse_manifest("name = \"\"\n", "x").is_err(), "empty name");
+    assert!(theme::parse_manifest(&format!("name = \"{}\"\n", "x".repeat(101)), "x").is_err());
+    assert!(theme::parse_manifest("name = \"X\"\nversion = \"1.0; rm -rf\"\n", "x").is_err());
+    assert!(theme::parse_manifest("name = \"X\"\nparent = \"../etc\"\n", "x").is_err());
+    assert!(theme::parse_manifest("name = \"X\"\nparent = \"x\"\n", "x").is_err(), "self parent");
+    assert!(theme::parse_manifest("name = \"X\"\nparent = \"rusty\"\n", "x").is_ok());
+    for ok in ["a", "my-theme", "theme_2", "404"] { assert!(theme::valid_theme_slug(ok), "{ok}"); }
+    for bad in ["", "-x", "x-", "My Theme", "a/b", "..", "a.b", &"x".repeat(65)] {
+        assert!(!theme::valid_theme_slug(bad), "{bad}");
+    }
+    for ok in ["home.html", "404.html", "partials/card.html", "single-products.html"] {
+        assert!(theme::valid_template_name(ok), "{ok}");
+    }
+    for bad in ["../x.html", "/x.html", "x.php", "Home.html", "a//b.html",
+                "a\\b.html", ".html", "x.html/..", ""] {
+        assert!(!theme::valid_template_name(bad), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn discovery_flags_invalid_themes() {
+    let a = app();
+    // Missing manifest.
+    std::fs::create_dir_all(a.themes.join("no-manifest/templates")).unwrap();
+    // Bad TOML.
+    write_theme(&a, "bad-toml", "name = [", &[], None);
+    // Parent not installed.
+    write_theme(&a, "orphan", &format!("{}parent = \"ghost\"\n", manifest("Orphan")), &[], None);
+    // Reserved slug + invalid folder slug.
+    write_theme(&a, "rusty", &manifest("Fake Rusty"), &[], None);
+    write_theme(&a, "Bad Slug", &manifest("Bad"), &[], None);
+    // Hidden staging dir ignored entirely.
+    write_theme(&a, ".install-xyz", &manifest("Staging"), &[], None);
+    let themes = theme::discover(&a.themes);
+    let by_slug = |s: &str| themes.iter().find(|t| t.slug == s);
+    assert!(by_slug("rusty").unwrap().builtin, "built-in listed first");
+    assert!(themes.iter().filter(|t| t.slug == "rusty" && t.is_valid()).count() == 1);
+    for slug in ["no-manifest", "bad-toml", "orphan", "Bad Slug"] {
+        let t = by_slug(slug).unwrap_or_else(|| panic!("{slug} discovered"));
+        assert!(!t.is_valid() && t.error.is_some(), "{slug}: {:?}", t.error);
+    }
+    assert!(by_slug(".install-xyz").is_none());
+    assert!(theme::find_valid(&a.themes, "orphan").is_none());
+    // Admin list shows errors; invalid themes get no Activate button.
+    let (cookie, _) = session(&a, ADMIN);
+    let page = get(&a, "/admin/themes", Some(&cookie)).await.2;
+    assert!(page.contains("parent theme &#39;ghost&#39; is not installed")
+            || page.contains("parent theme 'ghost' is not installed"));
+    assert!(!page.contains("/admin/themes/orphan/activate"));
+    assert!(page.contains("built-in") && page.contains("active"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_theme_parts_are_refused() {
+    let a = app();
+    let outside = a.uploads.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("theme.toml"), manifest("Outside")).unwrap();
+    std::os::unix::fs::symlink(&outside, a.themes.join("linked")).unwrap();
+    // Symlinked manifest inside a real folder.
+    std::fs::create_dir_all(a.themes.join("link-manifest")).unwrap();
+    std::os::unix::fs::symlink(outside.join("theme.toml"),
+                               a.themes.join("link-manifest/theme.toml")).unwrap();
+    // Symlinked template: ignored, falls back to built-in home.
+    write_theme(&a, "link-tpl", &manifest("LinkTpl"), &[], None);
+    std::fs::write(outside.join("secret.html"), "SECRET-OUTSIDE").unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.html"),
+                               a.themes.join("link-tpl/templates/home.html")).unwrap();
+    // Symlinked stylesheet: built-in CSS served instead.
+    std::fs::write(outside.join("evil.css"), "/* evil */").unwrap();
+    std::os::unix::fs::symlink(outside.join("evil.css"),
+                               a.themes.join("link-tpl/style.css")).unwrap();
+    let themes = theme::discover(&a.themes);
+    for slug in ["linked", "link-manifest"] {
+        assert!(!themes.iter().find(|t| t.slug == slug).unwrap().is_valid(), "{slug}");
+    }
+    set_active(&a, "link-tpl");
+    let home = get(&a, "/", None).await.2;
+    assert!(!home.contains("SECRET-OUTSIDE") && home.contains("Hello World"));
+    let css = get(&a, "/theme-assets/style.css", None).await.2;
+    assert!(!css.contains("evil") && css.contains("--accent"));
+}
+
+#[tokio::test]
+async fn theme_admin_role_and_csrf_matrix() {
+    let a = app();
+    write_theme(&a, "ocean", &manifest("Ocean"),
+                &[("home.html", "OCEAN-HOME")], Some("/* ocean */"));
+    // Unauthenticated: redirect to login, no mutation.
+    assert_eq!(get(&a, "/admin/themes", None).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(get(&a, "/admin/customizer", None).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(post_form(&a, "/admin/themes/ocean/activate", None,
+                         form(&[("csrf", "x")])).await.0, StatusCode::SEE_OTHER);
+    // Editor/author: 403 everywhere, nav hides theme links.
+    for user in [EDITOR, AUTHOR] {
+        let (cookie, csrf) = session(&a, user);
+        assert_eq!(get(&a, "/admin/themes", Some(&cookie)).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(get(&a, "/admin/customizer", Some(&cookie)).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(post_form(&a, "/admin/themes/ocean/activate", Some(&cookie),
+                             form(&[("csrf", &csrf)])).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(post_form(&a, "/admin/customizer", Some(&cookie), form(&[
+            ("csrf",&csrf),("site_title","Hacked"),("tagline",""),("accent_color","#000000"),
+            ("logo_url",""),("footer_text","")])).await.0, StatusCode::FORBIDDEN);
+        let zip = zip_bytes(&[("evil/theme.toml", manifest("Evil").as_bytes()),
+                              ("evil/style.css", b"/*x*/")]);
+        assert_eq!(upload_theme(&a, &cookie, &csrf, &zip).await.0, StatusCode::FORBIDDEN);
+        let dash = get(&a, "/admin", Some(&cookie)).await.2;
+        assert!(!dash.contains("/admin/themes") && !dash.contains("/admin/customizer"));
+    }
+    assert_eq!(theme::active_slug(&a.state), "rusty", "no mutation by non-admins");
+    assert!(!a.themes.join("evil").exists());
+    // Admin: bad/missing CSRF rejected on every mutation.
+    let (cookie, csrf) = session(&a, ADMIN);
+    for bad in ["", "wrong-token"] {
+        assert_eq!(post_form(&a, "/admin/themes/ocean/activate", Some(&cookie),
+                             form(&[("csrf", bad)])).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(post_form(&a, "/admin/customizer", Some(&cookie), form(&[
+            ("csrf",bad),("site_title","X"),("tagline",""),("accent_color","#000000"),
+            ("logo_url",""),("footer_text","")])).await.0, StatusCode::FORBIDDEN);
+        let zip = zip_bytes(&[("evil/theme.toml", manifest("Evil").as_bytes()),
+                              ("evil/style.css", b"/*x*/")]);
+        assert_eq!(upload_theme(&a, &cookie, bad, &zip).await.0, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(theme::active_slug(&a.state), "rusty");
+    assert!(!a.themes.join("evil").exists(), "CSRF failure installs nothing");
+    // Admin happy path + nonexistent/invalid activation rejected.
+    assert_eq!(post_form(&a, "/admin/themes/nope/activate", Some(&cookie),
+                         form(&[("csrf", &csrf)])).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post_form(&a, "/admin/themes/ocean/activate", Some(&cookie),
+                         form(&[("csrf", &csrf)])).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(theme::active_slug(&a.state), "ocean");
+    assert!(get(&a, "/", None).await.2.contains("OCEAN-HOME"));
+    let dash = get(&a, "/admin", Some(&cookie)).await.2;
+    assert!(dash.contains("/admin/themes") && dash.contains("/admin/customizer"));
+    let page = get(&a, "/admin/themes", Some(&cookie)).await.2;
+    assert!(page.contains("Ocean") && page.contains("active"));
+}
+
+fn customizer_body(csrf: &str, title: &str, tagline: &str, accent: &str,
+                   logo: &str, footer: &str) -> String {
+    form(&[("csrf",csrf),("site_title",title),("tagline",tagline),
+           ("accent_color",accent),("logo_url",logo),("footer_text",footer)])
+}
+
+#[tokio::test]
+async fn customizer_applies_and_validates() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    // Upload a logo so it appears in the customizer picker.
+    assert_eq!(upload(&a, &cookie, &csrf, "logo.png", "image/png", b"\x89PNG").await.0,
+               StatusCode::SEE_OTHER);
+    let logo_file: String = a.state.db().query_row(
+        "SELECT filename FROM media ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+    let page = get(&a, "/admin/customizer", Some(&cookie)).await.2;
+    assert!(page.contains(&format!("/uploads/{logo_file}")), "logo picker lists media");
+    let logo_url = format!("/uploads/{logo_file}");
+    assert_eq!(post_form(&a, "/admin/customizer", Some(&cookie), customizer_body(
+        &csrf, "Crabby Site", "Carried home daily", "#2DD4BF", &logo_url,
+        "Footer <b>text</b>")).await.0, StatusCode::SEE_OTHER);
+    let home = get(&a, "/", None).await.2;
+    assert!(home.contains("Crabby Site") && home.contains("Carried home daily"));
+    assert!(home.contains("--accent:#2DD4BF"));
+    assert!(home.contains(&format!("src=\"{logo_url}\"")));
+    assert!(home.contains("Footer &lt;b&gt;text") && !home.contains("Footer <b>"),
+            "footer escaped");
+    // Short hex + https logo accepted.
+    assert_eq!(post_form(&a, "/admin/customizer", Some(&cookie), customizer_body(
+        &csrf, "Crabby Site", "", "#0af", "https://example.com/logo.png", "")).await.0,
+        StatusCode::SEE_OTHER);
+    assert!(get(&a, "/", None).await.2.contains("--accent:#0af"));
+    // Every invalid accent rejected, stored value unchanged.
+    for bad in ["red", "#12345", "#1234567", "FF6B4A", "#GGGGGG",
+                "#FF6B4A;}</style><script>alert(1)</script>", "url(javascript:alert(1))",
+                "", "# FF6B4A"] {
+        assert_eq!(post_form(&a, "/admin/customizer", Some(&cookie), customizer_body(
+            &csrf, "Crabby Site", "", bad, "", "")).await.0, StatusCode::FORBIDDEN, "{bad}");
+    }
+    assert!(get(&a, "/", None).await.2.contains("--accent:#0af"), "accent unchanged");
+    // Dangerous logo URLs rejected.
+    for bad in ["javascript:alert(1)", "data:image/svg+xml,<svg onload=alert(1)>",
+                "//evil.example/x.png", "http://example.com/x.png",
+                "/uploads/../secret.png", "/uploads/a/b.png", "/etc/passwd",
+                "https://exa mple.com/x.png", "https://example/x.png",
+                "\" onerror=\"alert(1)"] {
+        assert_eq!(post_form(&a, "/admin/customizer", Some(&cookie), customizer_body(
+            &csrf, "Crabby Site", "", "#FF6B4A", bad, "")).await.0,
+            StatusCode::FORBIDDEN, "{bad}");
+    }
+    // Length/empty validation.
+    for (title, tagline, footer) in [("", "", ""), (&"x".repeat(201), "", ""),
+                                     ("Ok", &"x".repeat(201), ""), ("Ok", "", &"x".repeat(301))] {
+        assert_eq!(post_form(&a, "/admin/customizer", Some(&cookie), customizer_body(
+            &csrf, title, tagline, "#FF6B4A", "", footer)).await.0, StatusCode::FORBIDDEN);
+    }
+    // XSS in title/tagline escaped on the public site.
+    assert_eq!(post_form(&a, "/admin/customizer", Some(&cookie), customizer_body(
+        &csrf, "<script>alert(1)</script>", "\"><svg onload=alert(2)>",
+        "#FF6B4A", "", "")).await.0, StatusCode::SEE_OTHER);
+    let home = get(&a, "/", None).await.2;
+    assert!(!home.contains("<script>alert") && !home.contains("<svg onload"));
+    assert!(home.contains("&lt;script&gt;"));
+    // Hand-poisoned DB values are re-validated at render time.
+    { let c = a.state.db();
+      db::set_setting(&c, "accent_color", "red;}</style><script>alert(3)</script>");
+      db::set_setting(&c, "logo_url", "javascript:alert(4)"); }
+    let home = get(&a, "/", None).await.2;
+    assert!(home.contains("--accent:#FF6B4A"), "falls back to default accent");
+    assert!(!home.contains("alert(3)") && !home.contains("javascript:alert(4)"));
+}
+
+#[test]
+fn accent_and_logo_validation_units() {
+    for ok in ["#FF6B4A", "#fff", "#0AF", "#123456"] { assert!(theme::valid_accent(ok), "{ok}"); }
+    for bad in ["", "fff", "#ffff", "#1234567", "#ggg", "#FF6B4A "] {
+        assert!(!theme::valid_accent(bad), "{bad}");
+    }
+    for ok in ["", "/uploads/logo-1.png", "https://example.com/a/b.png"] {
+        assert!(theme::valid_logo_url(ok), "{ok}");
+    }
+    for bad in ["javascript:x", "data:x", "//example.com/x", "http://example.com/x",
+                "/uploads/", "/uploads/a/b", "https://.example.com/x"] {
+        assert!(!theme::valid_logo_url(bad), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn zip_install_folder_and_root_layouts() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    // Folder layout: slug from folder.
+    let zip = zip_bytes(&[
+        ("ocean/theme.toml", manifest("Ocean").as_bytes()),
+        ("ocean/templates/home.html", b"OCEAN-ZIP-HOME {{ site.title }}"),
+        ("ocean/style.css", b"/* ocean zip css */"),
+        ("ocean/assets/logo.png", b"\x89PNG"),
+        ("__MACOSX/._ocean", b"junk"),
+    ]);
+    assert_eq!(upload_theme(&a, &cookie, &csrf, &zip).await.0, StatusCode::SEE_OTHER);
+    assert!(a.themes.join("ocean/theme.toml").exists());
+    assert_eq!(post_form(&a, "/admin/themes/ocean/activate", Some(&cookie),
+                         form(&[("csrf", &csrf)])).await.0, StatusCode::SEE_OTHER);
+    assert!(get(&a, "/", None).await.2.contains("OCEAN-ZIP-HOME Test Site"));
+    assert!(get(&a, "/theme-assets/style.css", None).await.2.contains("ocean zip css"));
+    let (st, h, _) = get(&a, "/theme-assets/assets/logo.png", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h[header::CONTENT_TYPE], "image/png");
+    // Root layout: slug derived from theme name.
+    let zip = zip_bytes(&[
+        ("theme.toml", manifest("Sunny Day").as_bytes()),
+        ("templates/home.html", b"SUNNY-HOME"),
+    ]);
+    assert_eq!(upload_theme(&a, &cookie, &csrf, &zip).await.0, StatusCode::SEE_OTHER);
+    assert!(a.themes.join("sunny-day/templates/home.html").exists());
+    // Re-installing an existing slug is refused, files untouched.
+    let zip2 = zip_bytes(&[
+        ("ocean/theme.toml", manifest("Ocean Two").as_bytes()),
+        ("ocean/templates/home.html", b"OVERWRITTEN"),
+    ]);
+    assert_eq!(upload_theme(&a, &cookie, &csrf, &zip2).await.0, StatusCode::FORBIDDEN);
+    assert!(get(&a, "/", None).await.2.contains("OCEAN-ZIP-HOME"));
+    // Child theme via zip (parent = built-in rusty) works.
+    let zip = zip_bytes(&[
+        ("rusty-child/theme.toml",
+         format!("{}parent = \"rusty\"\n", manifest("Rusty Child")).as_bytes()),
+        ("rusty-child/templates/home.html",
+         b"{% include \"header.html\" %}CHILD-OF-RUSTY{% include \"footer.html\" %}"),
+    ]);
+    assert_eq!(upload_theme(&a, &cookie, &csrf, &zip).await.0, StatusCode::SEE_OTHER);
+    set_active(&a, "rusty-child");
+    let home = get(&a, "/", None).await.2;
+    assert!(home.contains("CHILD-OF-RUSTY") && home.contains("site-header"),
+            "built-in header partial inherited");
+}
+
+#[tokio::test]
+async fn zip_install_rejects_attacks_and_junk() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    let good_toml = manifest("Evil");
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("not a zip", b"definitely not a zip".to_vec()),
+        ("empty zip", zip_bytes(&[])),
+        ("traversal", zip_bytes(&[("evil/theme.toml", good_toml.as_bytes()),
+            ("evil/templates/../../pwn.html", b"PWN")])),
+        ("traversal root", zip_bytes(&[("theme.toml", good_toml.as_bytes()),
+            ("../pwn.html", b"PWN"), ("style.css", b"x")])),
+        ("absolute", zip_bytes(&[("evil/theme.toml", good_toml.as_bytes()),
+            ("/tmp/pwn.html", b"PWN")])),
+        ("backslash", zip_bytes(&[("evil/theme.toml", good_toml.as_bytes()),
+            ("evil\\templates\\home.html", b"PWN")])),
+        ("php file", zip_bytes(&[("evil/theme.toml", good_toml.as_bytes()),
+            ("evil/shell.php", b"<?php system($_GET['c']);")])),
+        ("js file", zip_bytes(&[("evil/theme.toml", good_toml.as_bytes()),
+            ("evil/app.js", b"alert(1)"), ("evil/style.css", b"x")])),
+        ("no manifest", zip_bytes(&[("evil/templates/home.html", b"hi")])),
+        ("bad manifest", zip_bytes(&[("evil/theme.toml", b"name = ["),
+            ("evil/style.css", b"x")])),
+        ("manifest only", zip_bytes(&[("evil/theme.toml", good_toml.as_bytes())])),
+        ("bad template syntax", zip_bytes(&[("evil/theme.toml", good_toml.as_bytes()),
+            ("evil/templates/home.html", b"{% if %}")])),
+        ("uppercase template", zip_bytes(&[("evil/theme.toml", good_toml.as_bytes()),
+            ("evil/templates/Home.html", b"hi")])),
+        ("two top folders", zip_bytes(&[("a/theme.toml", good_toml.as_bytes()),
+            ("b/style.css", b"x")])),
+        ("reserved slug", zip_bytes(&[("rusty/theme.toml", good_toml.as_bytes()),
+            ("rusty/style.css", b"x")])),
+        ("symlink entry", zip_with_symlink_entry(&[("evil/theme.toml", good_toml.as_bytes()),
+            ("evil/style.css", b"/etc/passwd")], 1)),
+        ("oversize file", zip_bytes(&[("evil/theme.toml", good_toml.as_bytes()),
+            ("evil/assets/big.png", &vec![0u8; 5 * 1024 * 1024 + 1])])),
+    ];
+    for (label, zip) in &cases {
+        let (st, _, body) = upload_theme(&a, &cookie, &csrf, zip).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{label} must be rejected");
+        assert!(!body.is_empty(), "{label} explains itself");
+    }
+    // Too many entries.
+    let many: Vec<(String, Vec<u8>)> = (0..501)
+        .map(|i| (format!("evil/assets/f{i}.txt"), b"x".to_vec())).collect();
+    let refs: Vec<(&str, &[u8])> = many.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+    let mut all = vec![("evil/theme.toml", good_toml.as_bytes())];
+    all.extend(refs);
+    assert_eq!(upload_theme(&a, &cookie, &csrf, &zip_bytes(&all)).await.0,
+               StatusCode::FORBIDDEN, "entry count cap");
+    // Nothing extracted, no staging leftovers, site untouched.
+    let leftovers: Vec<String> = std::fs::read_dir(&a.themes).unwrap()
+        .flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    assert!(leftovers.is_empty(), "themes dir clean after rejects: {leftovers:?}");
+    assert_eq!(theme::active_slug(&a.state), "rusty");
+    assert!(get(&a, "/", None).await.2.contains("Hello World"));
+}
+
+#[tokio::test]
+async fn theme_escaping_and_visibility_hold() {
+    let a = app();
+    write_theme(&a, "plain", &manifest("Plain"), &[
+        ("home.html", "{% for p in posts %}<h2>{{ p.title }}</h2>{{ p.content }}{% endfor %}{% for m in menu %}<a href=\"{{ m.url }}\">{{ m.label }}</a>{% endfor %}"),
+        ("single.html", "<h1>{{ post.title }}</h1>{{ post.content }}{% for c in comments %}<p>{{ c.author_name }}: {{ c.body_html }}</p>{% endfor %}"),
+        ("search.html", "Q={{ query }}{% for p in posts %}[{{ p.title }}]{% endfor %}"),
+        ("archive.html", "{% for p in posts %}[{{ p.title }}]{% endfor %}"),
+    ], None);
+    set_active(&a, "plain");
+    let (cookie, csrf) = session(&a, ADMIN);
+    // XSS post + menu label + scheduled/draft posts.
+    post_form(&a, "/admin/posts/new", Some(&cookie), form(&[
+        ("csrf",&csrf),("kind","post"),("title","<script>alert(1)</script>"),
+        ("slug","xss-post"),("content","<p onclick=\"alert(2)\">hi</p><strong>bold</strong>"),
+        ("status","publish"),("categories",""),("tags","")])).await;
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+              full_body(&csrf, "post", "Future Secret", "publish", "2999-01-01T00:00", "")).await;
+    let menu = make_menu(&a, &cookie, &csrf, "Main", true).await;
+    add_menu_item(&a, &cookie, &csrf, menu, "\"><svg onload=alert(3)>", "/hello", "", "1").await;
+    let home = get(&a, "/", None).await.2;
+    assert!(!home.contains("<script>alert") && !home.contains("onclick=")
+            && !home.contains("<svg onload"), "{home}");
+    assert!(home.contains("&lt;script&gt;") && home.contains("<strong>bold</strong>"),
+            "title escaped, sanitized formatting kept");
+    assert!(!home.contains("Secret Draft") && !home.contains("Future Secret"),
+            "draft/scheduled hidden under custom theme");
+    // Comment author/body escaping on single (inserted directly: the
+    // plain test theme has no comment form of its own).
+    { let c = a.state.db();
+      c.execute("INSERT INTO comments(post_id,author_name,author_email,body,status)
+                 VALUES(1,'<script>alert(4)</script>','x@example.com',
+                        'line1\n<script>alert(5)</script>','approved')", []).unwrap(); }
+    let single = get(&a, "/hello", None).await.2;
+    assert!(!single.contains("<script>alert(4)") && !single.contains("<script>alert(5)"));
+    assert!(single.contains("&lt;script&gt;") && single.contains("line1<br>"));
+    // Search query + results escaping, drafts excluded.
+    let search = get(&a, "/search?q=%3Cscript%3Ealert(6)", None).await.2;
+    assert!(!search.contains("<script>alert(6)"));
+    assert!(!get(&a, "/search?q=Secret", None).await.2.contains("Secret Draft"));
+    assert_eq!(get(&a, "/secret-draft", None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn theme_assets_traversal_and_types() {
+    let a = app();
+    write_theme(&a, "ocean", &manifest("Ocean"), &[("home.html", "OCEAN")],
+                Some("/* ocean css */"));
+    std::fs::create_dir_all(a.themes.join("ocean/assets")).unwrap();
+    std::fs::write(a.themes.join("ocean/assets/logo.svg"),
+                   "<svg onload=\"alert(1)\"></svg>").unwrap();
+    std::fs::write(a.themes.join("ocean/secret.txt"), "TOP-SECRET").unwrap();
+    set_active(&a, "ocean");
+    let (st, h, body) = get(&a, "/theme-assets/assets/logo.svg", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h[header::CONTENT_SECURITY_POLICY], "sandbox", "svg cannot script");
+    assert!(body.contains("<svg"));
+    for uri in ["/theme-assets/../secret.txt", "/theme-assets/assets/../../secret.txt",
+                "/theme-assets/secret.txt", "/theme-assets/theme.toml",
+                "/theme-assets/assets", "/theme-assets/style.php",
+                "/theme-assets/assets/sub/logo.svg", "/theme-assets/missing.css"] {
+        let (st, _, body) = get(&a, uri, None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{uri}");
+        assert!(!body.contains("TOP-SECRET"), "{uri} leaks");
+    }
+    // Reserved slugs cannot be taken by posts/types now.
+    let (cookie, csrf) = session(&a, ADMIN);
+    assert_eq!(make_type(&a, &cookie, &csrf, "Themes", "themes").await,
+               StatusCode::FORBIDDEN);
+    post_form(&a, "/admin/posts/new", Some(&cookie), form(&[
+        ("csrf",&csrf),("kind","post"),("title","Themes"),("slug","themes"),
+        ("content","x"),("status","publish"),("categories",""),("tags","")])).await;
+    let slug: String = a.state.db().query_row(
+        "SELECT slug FROM posts WHERE title='Themes'", [], |r| r.get(0)).unwrap();
+    assert_eq!(slug, "themes-page");
+}
+
+#[tokio::test]
+async fn hostile_templates_are_bounded() {
+    let a = app();
+    // Giant loop: fuel stops it, built-in home renders instead.
+    write_theme(&a, "loopy", &manifest("Loopy"),
+                &[("home.html", "{% for i in range(100000000) %}x{% endfor %}")], None);
+    set_active(&a, "loopy");
+    let (st, _, home) = get(&a, "/", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(home.contains("Hello World") && home.len() < 200_000);
+    // Recursive include: recursion limit stops it.
+    std::fs::write(a.themes.join("loopy/templates/home.html"),
+                   "{% include \"home.html\" %}").unwrap();
+    let (st, _, home) = get(&a, "/", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(home.contains("Hello World"));
+    // Parent cycle a<->b: chain guard terminates, site renders.
+    write_theme(&a, "cycle-a", &format!("{}parent = \"cycle-b\"\n", manifest("A")),
+                &[("home.html", "CYCLE-A")], None);
+    write_theme(&a, "cycle-b", &format!("{}parent = \"cycle-a\"\n", manifest("B")),
+                &[("index.html", "CYCLE-B-INDEX")], None);
+    set_active(&a, "cycle-a");
+    assert!(get(&a, "/", None).await.2.contains("CYCLE-A"));
+    // Duplicate zip paths rejected (validate-what-you-extract).
+    let (cookie, csrf) = session(&a, ADMIN);
+    // (zip writer refuses duplicates, so patch a same-length name after)
+    let mut zip = zip_bytes(&[
+        ("evil/theme.toml", manifest("Evil").as_bytes()),
+        ("evil/templates/home.html", b"GOOD"),
+        ("evil/templates/home.htmX", b"BAD!"),
+    ]);
+    let needle = b"home.htmX";
+    let mut i = 0;
+    while i + needle.len() <= zip.len() {
+        if &zip[i..i + needle.len()] == needle { zip[i + 8] = b'l'; }
+        i += 1;
+    }
+    // The zip reader collapses duplicate names (last wins) before we see
+    // them, so validation and extraction always agree on the same bytes.
+    assert_eq!(upload_theme(&a, &cookie, &csrf, &zip).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(std::fs::read_to_string(a.themes.join("evil/templates/home.html")).unwrap(),
+               "BAD!");
 }

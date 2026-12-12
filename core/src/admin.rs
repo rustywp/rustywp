@@ -2,6 +2,7 @@
 //! users, settings. Brand: coral #FF6B4A / ink #2B211F, Baloo 2 + Nunito.
 use crate::auth;
 use crate::db::{self, esc, AppState, Post, User};
+use crate::theme;
 use axum::{
     extract::{Form, Multipart, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -46,7 +47,7 @@ fn layout(title: &str, user: Option<&User>, csrf: &str, body: &str) -> Html<Stri
                  <input type="hidden" name="csrf" value="{csrf}">
                  <button class="btn ghost" type="submit">Log out</button></form>"#,
             if u.can_manage_terms() { r#"<a href="/admin/menus">Menus</a>"# } else { "" },
-            if u.is_admin() { r#"<a href="/admin/users">Users</a><a href="/admin/settings">Settings</a>"# } else { "" },
+            if u.is_admin() { r#"<a href="/admin/themes">Themes</a><a href="/admin/customizer">Customizer</a><a href="/admin/users">Users</a><a href="/admin/settings">Settings</a>"# } else { "" },
             esc(&u.email), esc(&u.username), esc(&u.role)),
         None => String::new(),
     };
@@ -717,9 +718,7 @@ pub async fn save_settings(State(state): State<AppState>, headers: HeaderMap, Fo
         return forbidden("Site title is required (max 200 characters).");
     }
     let c = state.db();
-    c.execute("INSERT INTO settings(key,value) VALUES('site_title',?1)
-               ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-              [title]).ok();
+    db::set_setting(&c, "site_title", title);
     redirect("/admin/settings")
 }
 
@@ -1111,4 +1110,207 @@ pub async fn delete_type(State(state): State<AppState>, headers: HeaderMap, Path
         c.execute("DELETE FROM post_types WHERE id=?1", [id]).ok();
     }
     redirect("/admin/types")
+}
+
+// ---------- themes + customizer (admin only, chunk 3) ----------
+fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<auth::Session, Response> {
+    let s = require(state, headers)?;
+    if s.user.is_admin() { Ok(s) }
+    else { Err(forbidden("Only admins manage themes and the customizer.")) }
+}
+
+pub async fn themes_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    let active = theme::active_slug(&state);
+    let themes = theme::discover(&state.themes);
+    let cards: String = themes.iter().map(|t| {
+        let m = t.manifest.as_ref();
+        let meta = match m {
+            Some(m) => format!(
+                r#"<p class="muted">v{} · by {} · slug <code>{}</code>{}</p><p>{}</p>"#,
+                esc(if m.version.is_empty() { "—" } else { &m.version }),
+                esc(if m.author.is_empty() { "unknown" } else { &m.author }),
+                esc(&t.slug),
+                m.parent.as_ref().map(|p| format!(" · child of <code>{}</code>", esc(p)))
+                    .unwrap_or_default(),
+                esc(&m.description)),
+            None => format!(r#"<p class="muted">slug <code>{}</code></p>"#, esc(&t.slug)),
+        };
+        let badges = format!("{}{}",
+            if t.slug == active && t.is_valid() { r#" <span class="badge approved">active</span>"# } else { "" },
+            if t.builtin { r#" <span class="badge">built-in</span>"# } else { "" });
+        let error = t.error.as_ref()
+            .map(|e| format!(r#"<p class="err">⚠ {}</p>"#, esc(e))).unwrap_or_default();
+        let action = if t.is_valid() && t.slug != active {
+            format!(r#"<form method="post" action="/admin/themes/{}/activate">
+                <input type="hidden" name="csrf" value="{}">
+                <button class="btn" type="submit">Activate</button></form>"#,
+                esc(&t.slug), s.csrf)
+        } else { String::new() };
+        format!(r#"<div class="card"><h2>{}{badges}</h2>{meta}{error}{action}</div>"#,
+            esc(t.display_name()))
+    }).collect();
+    layout("Themes", Some(&s.user), &s.csrf, &format!(
+        r#"<h1>Themes</h1>
+           <p class="muted">Active theme: <strong>{}</strong> ·
+             <a href="/admin/customizer">Open the customizer</a> to change title,
+             tagline, accent color, logo and footer.</p>
+           <div class="grid">{cards}</div>
+           <div class="card"><h2>Install theme (.zip)</h2>
+             <form method="post" action="/admin/themes/upload" enctype="multipart/form-data">
+               <input type="hidden" name="csrf" value="{}">
+               <label>Theme zip <span class="muted">(theme.toml + templates/*.html + style.css · max 10 MB)</span></label>
+               <input type="file" name="file" accept=".zip" required>
+               <button class="btn" type="submit">Upload &amp; install</button></form>
+             <p class="muted">Or drop a theme folder into <code>{}</code> and reload this page.
+               Templates cannot run code; every variable is autoescaped.</p></div>"#,
+        esc(&active), s.csrf, esc(&state.themes.display().to_string()))).into_response()
+}
+
+pub async fn activate_theme(State(state): State<AppState>, headers: HeaderMap,
+                            Path(slug): Path<String>, Form(f): Form<CsrfForm>) -> Response {
+    let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    if theme::find_valid(&state.themes, &slug).is_none() {
+        return forbidden("That theme is not installed or is invalid (check its theme.toml / parent).");
+    }
+    { let c = state.db(); db::set_setting(&c, "active_theme", &slug); }
+    redirect("/admin/themes")
+}
+
+/// Zip upload: buffer with a hard cap, verify CSRF, then install.
+/// Field order is attacker-controlled, so nothing persists pre-CSRF.
+pub async fn upload_theme(State(state): State<AppState>, headers: HeaderMap,
+                          mut mp: Multipart) -> Response {
+    let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    let (mut csrf_ok, mut pending): (bool, Option<Vec<u8>>) = (false, None);
+    loop {
+        let field = match mp.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(_) => return forbidden("Upload failed or file too large."),
+        };
+        match field.name() {
+            Some("csrf") => {
+                csrf_ok = field.text().await
+                    .map(|t| auth::ct_eq(&t, &s.csrf)).unwrap_or(false);
+            }
+            Some("file") => {
+                if pending.is_some() { return forbidden("Upload one zip at a time."); }
+                let mut field = field;
+                let mut data = Vec::new();
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if data.len() + chunk.len() > 10 * 1024 * 1024 {
+                                return forbidden("Theme zip is over 10 MB.");
+                            }
+                            data.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(_) => return forbidden("Upload failed."),
+                    }
+                }
+                if data.is_empty() { return forbidden("That file is empty."); }
+                pending = Some(data);
+            }
+            _ => {}
+        }
+    }
+    if !csrf_ok { return forbidden("Bad CSRF token. Reload the form and try again."); }
+    let Some(data) = pending else { return forbidden("No zip was uploaded.") };
+    match theme::install_zip(&state.themes, &data) {
+        Ok(_slug) => redirect("/admin/themes"),
+        Err(msg) => forbidden(&msg),
+    }
+}
+
+pub async fn customizer_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    let (custom, logos) = {
+        let c = state.db();
+        let mut st = c.prepare(
+            "SELECT filename,original_name FROM media
+             WHERE mime LIKE 'image/%' ORDER BY id DESC LIMIT 100").unwrap();
+        let logos: Vec<(String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap().filter_map(|x| x.ok()).collect();
+        (theme::load_customizer(&c), logos)
+    };
+    let mut options = format!(r#"<option value=""{}>— no logo —</option>"#,
+        if custom.logo.is_empty() { " selected" } else { "" });
+    if !custom.logo.is_empty() && !custom.logo.starts_with("/uploads/") {
+        options += &format!(r#"<option value="{}" selected>{} (current)</option>"#,
+            esc(&custom.logo), esc(&custom.logo));
+    }
+    for (file, orig) in &logos {
+        let url = format!("/uploads/{file}");
+        options += &format!(r#"<option value="{}"{}>{}</option>"#,
+            esc(&url), if url == custom.logo { " selected" } else { "" }, esc(orig));
+    }
+    layout("Customizer", Some(&s.user), &s.csrf, &format!(
+        r#"<h1>Customizer</h1>
+           <p class="muted">Applied to the active theme (<strong>{}</strong>) immediately.
+             <a href="/" target="_blank">View site ↗</a></p>
+           <div class="card">
+           <form method="post" action="/admin/customizer">
+             <input type="hidden" name="csrf" value="{}">
+             <label>Site title</label>
+             <input name="site_title" required maxlength="200" value="{}">
+             <label>Tagline</label>
+             <input name="tagline" maxlength="200" value="{}"
+                    placeholder="Your WordPress site, rebuilt in Rust.">
+             <label>Accent color <span class="muted">(hex, e.g. #FF6B4A)</span>
+               <span class="badge" style="background:{}">&nbsp;&nbsp;</span></label>
+             <input name="accent_color" required maxlength="7" value="{}">
+             <label>Logo <span class="muted">(from the media library)</span></label>
+             <select name="logo_url">{options}</select>
+             <label>Footer text</label>
+             <input name="footer_text" maxlength="300" value="{}">
+             <button class="btn" type="submit">Save &amp; apply</button>
+           </form></div>"#,
+        esc(&theme::active_slug(&state)), s.csrf, esc(&custom.title),
+        esc(&custom.tagline), esc(&custom.accent), esc(&custom.accent),
+        esc(&custom.footer))).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CustomizerForm {
+    #[serde(default)] csrf: String,
+    site_title: String, tagline: String, accent_color: String,
+    logo_url: String, footer_text: String,
+}
+
+pub async fn save_customizer(State(state): State<AppState>, headers: HeaderMap,
+                             Form(f): Form<CustomizerForm>) -> Response {
+    let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    let title = f.site_title.trim();
+    if title.is_empty() || title.chars().count() > 200 {
+        return forbidden("Site title is required (max 200 characters).");
+    }
+    let tagline = f.tagline.trim();
+    if tagline.chars().count() > 200 {
+        return forbidden("Tagline is too long (max 200 characters).");
+    }
+    let accent = f.accent_color.trim();
+    if !theme::valid_accent(accent) {
+        return forbidden("Accent color must be a hex color like #FF6B4A.");
+    }
+    let logo = f.logo_url.trim();
+    if !theme::valid_logo_url(logo) {
+        return forbidden("Logo must be an uploaded media file or an https:// URL.");
+    }
+    let footer = f.footer_text.trim();
+    if footer.chars().count() > 300 {
+        return forbidden("Footer text is too long (max 300 characters).");
+    }
+    {
+        let c = state.db();
+        db::set_setting(&c, "site_title", title);
+        db::set_setting(&c, "tagline", tagline);
+        db::set_setting(&c, "accent_color", accent);
+        db::set_setting(&c, "logo_url", logo);
+        db::set_setting(&c, "footer_text", footer);
+    }
+    redirect("/admin/customizer")
 }

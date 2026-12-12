@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
     pub uploads: PathBuf,
+    /// Directory holding installed themes (folder drop-ins + zip uploads).
+    pub themes: PathBuf,
 }
 
 impl AppState {
@@ -126,7 +128,8 @@ pub fn slugify(s: &str) -> String {
 /// Slugs that would shadow real routes (/{slug} is the catch-all).
 const RESERVED_SLUGS: &[&str] = &["admin","up","uploads","wp-json","admin.js","favicon.ico",
     "search","type","menus","comments","types","login","logout","api","feed",
-    "categories","tags","media","users","settings","posts","pages","robots.txt","sitemap.xml"];
+    "categories","tags","media","users","settings","posts","pages","robots.txt","sitemap.xml",
+    "themes","customizer","theme-assets"];
 
 /// Slugs a custom post type may never take (routes + built-in kinds).
 pub fn is_reserved_slug(slug: &str) -> bool {
@@ -230,8 +233,14 @@ pub fn migrate(c: &Connection) {
 }
 
 pub fn seed(c: &Connection) {
-    c.execute(
-        "INSERT OR IGNORE INTO settings(key,value) VALUES('site_title','RustyWP 🦀')", []).ok();
+    c.execute_batch(
+        "INSERT OR IGNORE INTO settings(key,value) VALUES
+           ('site_title','RustyWP 🦀'),
+           ('tagline','Your WordPress site, rebuilt in Rust.'),
+           ('accent_color','#FF6B4A'),
+           ('logo_url',''),
+           ('footer_text','Carried home by Rusty. 🦀'),
+           ('active_theme','rusty');").ok();
     c.execute_batch(
         "INSERT OR IGNORE INTO posts(slug,title,content,kind) VALUES
            ('hello-rusty','Hello Rusty 🦀','<p>Your WordPress site, rebuilt in Rust.</p>','post'),
@@ -250,9 +259,18 @@ pub fn seed(c: &Connection) {
     }
 }
 
+pub fn get_setting(c: &Connection, key: &str) -> Option<String> {
+    c.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).ok()
+}
+
+pub fn set_setting(c: &Connection, key: &str, value: &str) {
+    c.execute("INSERT INTO settings(key,value) VALUES(?1,?2)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+              rusqlite::params![key, value]).ok();
+}
+
 pub fn site_title(c: &Connection) -> String {
-    c.query_row("SELECT value FROM settings WHERE key='site_title'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "RustyWP 🦀".into())
+    get_setting(c, "site_title").unwrap_or_else(|| "RustyWP 🦀".into())
 }
 
 fn terms_for(c: &Connection, table: &str, join: &str, fk: &str, post_id: i64) -> Vec<String> {
