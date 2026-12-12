@@ -2,6 +2,7 @@
 //! categories/tags, media, settings. Chunk 2: menus, search, comments,
 //! revisions, scheduled publishing, custom post types, custom fields.
 //! Chunk 3: theme system (hierarchy, child themes, customizer, zip install).
+//! Chunk 4: WASM plugins (wasmtime sandbox, manifest permissions, hooks).
 //! Single binary, SQLite.
 //! This is the target the WP2Rust converter converts INTO.
 //! Modules: db (schema/state), auth (argon2 + sessions), admin (UI),
@@ -11,6 +12,7 @@ mod admin;
 mod tests;
 mod auth;
 mod db;
+mod plugin;
 mod theme;
 
 use axum::{
@@ -54,6 +56,12 @@ async fn home(State(state): State<AppState>) -> Html<String> {
 }
 
 fn render_single(state: &AppState, p: &Post, notice: Option<&str>) -> Response {
+    // page_render filter: active plugins may append sanitized HTML.
+    let extra = plugin::page_render_extra(state, serde_json::json!({
+        "post": {"id": p.id, "slug": p.slug, "title": p.title, "kind": p.kind}}));
+    let mut post = p.clone();
+    if !extra.is_empty() { post.content.push_str(&extra); }
+    let p = &post;
     let comments: Vec<minijinja::Value> = {
         let c = state.db();
         db::approved_comments(&c, p.id).iter().map(theme::comment_value).collect()
@@ -193,6 +201,13 @@ async fn submit_comment(State(state): State<AppState>, headers: HeaderMap,
         return (StatusCode::INTERNAL_SERVER_ERROR,
                 Html("<h1>500</h1><p>Could not save the comment.</p>".to_string())).into_response();
     }
+    let comment_id = c.last_insert_rowid();
+    drop(c); // hooks lock the DB themselves; never fire while holding it
+    // Email is deliberately not in the payload (privacy).
+    plugin::fire_hook(&state, "comment_submitted", serde_json::json!({
+        "comment": {"id": comment_id, "author_name": name, "body": body,
+                    "status": "pending"},
+        "post": {"id": post.id, "slug": post.slug, "title": post.title}}));
     Redirect::to(&format!("/{slug}?commented=1#comments")).into_response()
 }
 
@@ -306,6 +321,10 @@ fn router(state: AppState) -> Router {
         .route("/admin/themes/upload", post(admin::upload_theme))
         .route("/admin/themes/{slug}/activate", post(admin::activate_theme))
         .route("/admin/customizer", get(admin::customizer_page).post(admin::save_customizer))
+        .route("/admin/plugins", get(admin::plugins_page))
+        .route("/admin/plugins/upload", post(admin::upload_plugin))
+        .route("/admin/plugins/{slug}/activate", post(admin::activate_plugin))
+        .route("/admin/plugins/{slug}/deactivate", post(admin::deactivate_plugin))
         .route("/theme-assets/{*rel}", get(theme_assets))
         // Public slug routes last so they never shadow /admin, /search, etc.
         .route("/{slug}/comments", post(submit_comment))
@@ -322,10 +341,12 @@ async fn main() {
     std::fs::create_dir_all(&uploads).ok();
     let themes = PathBuf::from(std::env::var("RUSTYWP_THEMES").unwrap_or_else(|_| "themes".into()));
     std::fs::create_dir_all(&themes).ok();
+    let plugins = plugin::plugins_dir_from_env();
+    std::fs::create_dir_all(&plugins).ok();
     let conn = Connection::open(&db_path).expect("open db");
     db::migrate(&conn);
     db::seed(&conn);
-    let state = AppState { db: Arc::new(Mutex::new(conn)), uploads, themes };
+    let state = AppState { db: Arc::new(Mutex::new(conn)), uploads, themes, plugins };
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
     println!("RustyWP core on http://127.0.0.1:{port}  (admin: /admin)");
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await.unwrap();

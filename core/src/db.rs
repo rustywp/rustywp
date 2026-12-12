@@ -11,6 +11,8 @@ pub struct AppState {
     pub uploads: PathBuf,
     /// Directory holding installed themes (folder drop-ins + zip uploads).
     pub themes: PathBuf,
+    /// Directory holding installed WASM plugins.
+    pub plugins: PathBuf,
 }
 
 impl AppState {
@@ -129,7 +131,7 @@ pub fn slugify(s: &str) -> String {
 const RESERVED_SLUGS: &[&str] = &["admin","up","uploads","wp-json","admin.js","favicon.ico",
     "search","type","menus","comments","types","login","logout","api","feed",
     "categories","tags","media","users","settings","posts","pages","robots.txt","sitemap.xml",
-    "themes","customizer","theme-assets"];
+    "themes","customizer","theme-assets","plugins"];
 
 /// Slugs a custom post type may never take (routes + built-in kinds).
 pub fn is_reserved_slug(slug: &str) -> bool {
@@ -213,6 +215,18 @@ pub fn migrate(c: &Connection) {
            created_at TEXT NOT NULL DEFAULT (datetime('now')));
          CREATE INDEX IF NOT EXISTS idx_comments_post ON comments(post_id, status);
          CREATE INDEX IF NOT EXISTS idx_comments_email ON comments(author_email, created_at);
+         CREATE TABLE IF NOT EXISTS plugin_state(
+           slug TEXT PRIMARY KEY, active INTEGER NOT NULL DEFAULT 0,
+           created_at TEXT NOT NULL DEFAULT (datetime('now')));
+         CREATE TABLE IF NOT EXISTS plugin_logs(
+           id INTEGER PRIMARY KEY, slug TEXT NOT NULL, level TEXT NOT NULL,
+           message TEXT NOT NULL,
+           created_at TEXT NOT NULL DEFAULT (datetime('now')));
+         CREATE TABLE IF NOT EXISTS plugin_outbox(
+           id INTEGER PRIMARY KEY, plugin_slug TEXT NOT NULL, to_addr TEXT NOT NULL,
+           subject TEXT NOT NULL, body TEXT NOT NULL,
+           status TEXT NOT NULL DEFAULT 'queued',
+           created_at TEXT NOT NULL DEFAULT (datetime('now')));
          CREATE TABLE IF NOT EXISTS revisions(
            id INTEGER PRIMARY KEY,
            post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,

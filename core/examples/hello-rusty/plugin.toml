@@ -1,0 +1,7 @@
+name = "Hello Rusty"
+slug = "hello-rusty"
+version = "0.1.0"
+author = "RustyWP"
+description = "Example plugin: appends a greeting to every page, logs publishes, remembers a counter in its own settings."
+permissions = ["settings"]
+hooks = ["page_render", "post_published", "comment_submitted"]
