@@ -41,6 +41,47 @@ pub struct Post {
     pub author_id: Option<i64>,
     pub categories: Vec<String>,
     pub tags: Vec<String>,
+    /// UTC `YYYY-MM-DD HH:MM:SS`; future + status=publish means scheduled.
+    pub publish_at: Option<String>,
+    /// Custom fields. Keys starting with `_` are private (never public/REST).
+    pub meta: std::collections::BTreeMap<String, String>,
+}
+
+impl Post {
+    /// Display status: a published post with a future date is "scheduled".
+    pub fn display_status(&self, now: &str) -> &str {
+        if self.status == "publish"
+            && self.publish_at.as_deref().is_some_and(|d| d > now) {
+            "scheduled"
+        } else { &self.status }
+    }
+}
+
+/// SQL fragment: post row (alias-less `posts`) is publicly visible right now.
+/// Single source of truth so drafts/scheduled posts cannot leak via any
+/// public surface (home, single, search, REST, archives, menus, comments).
+pub const VISIBLE: &str =
+    "status='publish' AND (publish_at IS NULL OR publish_at <= datetime('now'))";
+
+pub fn now_utc(c: &Connection) -> String {
+    c.query_row("SELECT datetime('now')", [], |r| r.get(0)).unwrap_or_default()
+}
+
+#[derive(Clone, Debug)]
+pub struct PostType { pub id: i64, pub slug: String, pub label: String }
+
+#[derive(Clone, Debug)]
+pub struct Comment {
+    pub id: i64, pub post_title: String, pub post_slug: String,
+    pub author_name: String, pub author_email: String, pub body: String,
+    pub status: String, pub created_at: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Revision {
+    pub id: i64, pub title: String, pub content: String,
+    pub slug: String, pub status: String, pub publish_at: Option<String>,
+    pub created_at: String,
 }
 
 #[derive(Clone, Debug)]
@@ -83,7 +124,14 @@ pub fn slugify(s: &str) -> String {
 
 /// Make `base` unique in posts.slug by appending -2, -3, ... (excluding `exclude_id`).
 /// Slugs that would shadow real routes (/{slug} is the catch-all).
-const RESERVED_SLUGS: &[&str] = &["admin","up","uploads","wp-json","admin.js","favicon.ico"];
+const RESERVED_SLUGS: &[&str] = &["admin","up","uploads","wp-json","admin.js","favicon.ico",
+    "search","type","menus","comments","types","login","logout","api","feed",
+    "categories","tags","media","users","settings","posts","pages","robots.txt","sitemap.xml"];
+
+/// Slugs a custom post type may never take (routes + built-in kinds).
+pub fn is_reserved_slug(slug: &str) -> bool {
+    RESERVED_SLUGS.contains(&slug) || slug == "post" || slug == "page"
+}
 
 pub fn unique_slug(c: &Connection, base: &str, exclude_id: i64) -> String {
     let base = if RESERVED_SLUGS.contains(&base) { &format!("{base}-page") } else { base };
@@ -92,7 +140,8 @@ pub fn unique_slug(c: &Connection, base: &str, exclude_id: i64) -> String {
     let mut n = 2;
     loop {
         let taken: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM posts WHERE slug=?1 AND id<>?2)",
+            "SELECT EXISTS(SELECT 1 FROM posts WHERE slug=?1 AND id<>?2)
+                  OR EXISTS(SELECT 1 FROM post_types WHERE slug=?1)",
             rusqlite::params![slug, exclude_id], |r| r.get(0)).unwrap_or(false);
         if !taken { return slug; }
         slug = format!("{base}-{n}");
@@ -135,10 +184,41 @@ pub fn migrate(c: &Connection) {
            uploaded_by INTEGER, created_at TEXT NOT NULL DEFAULT (datetime('now')));
          CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS login_attempts(
-           username TEXT NOT NULL, attempted_at TEXT NOT NULL DEFAULT (datetime('now')));",
+           username TEXT NOT NULL, attempted_at TEXT NOT NULL DEFAULT (datetime('now')));
+         CREATE TABLE IF NOT EXISTS post_types(
+           id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, label TEXT NOT NULL,
+           created_at TEXT NOT NULL DEFAULT (datetime('now')));
+         CREATE TABLE IF NOT EXISTS post_meta(
+           post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+           key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(post_id, key));
+         CREATE TABLE IF NOT EXISTS menus(
+           id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+           is_primary INTEGER NOT NULL DEFAULT 0,
+           created_at TEXT NOT NULL DEFAULT (datetime('now')));
+         CREATE TABLE IF NOT EXISTS menu_items(
+           id INTEGER PRIMARY KEY,
+           menu_id INTEGER NOT NULL REFERENCES menus(id) ON DELETE CASCADE,
+           label TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '',
+           post_id INTEGER REFERENCES posts(id) ON DELETE SET NULL,
+           position INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE IF NOT EXISTS comments(
+           id INTEGER PRIMARY KEY,
+           post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+           author_name TEXT NOT NULL, author_email TEXT NOT NULL,
+           body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending'
+             CHECK(status IN ('pending','approved','spam')),
+           created_at TEXT NOT NULL DEFAULT (datetime('now')));
+         CREATE INDEX IF NOT EXISTS idx_comments_post ON comments(post_id, status);
+         CREATE INDEX IF NOT EXISTS idx_comments_email ON comments(author_email, created_at);
+         CREATE TABLE IF NOT EXISTS revisions(
+           id INTEGER PRIMARY KEY,
+           post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+           title TEXT NOT NULL, content TEXT NOT NULL, slug TEXT NOT NULL,
+           status TEXT NOT NULL, publish_at TEXT,
+           created_at TEXT NOT NULL DEFAULT (datetime('now')));",
     ).expect("migrate");
     // Upgrade path for the chunk-0 skeleton DB (posts without author/timestamps).
-    for col in ["author_id INTEGER", "created_at TEXT", "updated_at TEXT"] {
+    for col in ["author_id INTEGER", "created_at TEXT", "updated_at TEXT", "publish_at TEXT"] {
         let name = col.split(' ').next().unwrap();
         let exists: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('posts') WHERE name=?1)",
@@ -186,38 +266,186 @@ pub fn post_terms(c: &Connection, post_id: i64) -> (Vec<String>, Vec<String>) {
      terms_for(c, "tags", "post_tags", "tag_id", post_id))
 }
 
-pub fn list_posts(c: &Connection, published_only: bool) -> Vec<Post> {
-    let sql = if published_only {
-        "SELECT id,slug,title,content,kind,status,author_id FROM posts WHERE status='publish' ORDER BY id DESC"
-    } else {
-        "SELECT id,slug,title,content,kind,status,author_id FROM posts ORDER BY id DESC"
-    };
-    let mut st = c.prepare(sql).unwrap();
-    let mut posts: Vec<Post> = st.query_map([], |r| Ok(Post {
+const POST_COLS: &str = "id,slug,title,content,kind,status,author_id,publish_at";
+
+fn row_post(r: &rusqlite::Row) -> rusqlite::Result<Post> {
+    Ok(Post {
         id: r.get(0)?, slug: r.get(1)?, title: r.get(2)?, content: r.get(3)?,
         kind: r.get(4)?, status: r.get(5)?, author_id: r.get(6)?,
-        categories: vec![], tags: vec![],
-    })).unwrap().filter_map(|x| x.ok()).collect();
-    for p in &mut posts {
-        let (cats, tags) = post_terms(c, p.id);
-        p.categories = cats;
-        p.tags = tags;
-    }
+        categories: vec![], tags: vec![], publish_at: r.get(7)?,
+        meta: Default::default(),
+    })
+}
+
+fn hydrate(c: &Connection, p: &mut Post) {
+    let (cats, tags) = post_terms(c, p.id);
+    p.categories = cats;
+    p.tags = tags;
+    p.meta = post_meta(c, p.id);
+}
+
+pub fn list_posts(c: &Connection, published_only: bool) -> Vec<Post> {
+    let sql = if published_only {
+        format!("SELECT {POST_COLS} FROM posts WHERE {VISIBLE} ORDER BY id DESC")
+    } else {
+        format!("SELECT {POST_COLS} FROM posts ORDER BY id DESC")
+    };
+    let mut st = c.prepare(&sql).unwrap();
+    let mut posts: Vec<Post> = st.query_map([], row_post)
+        .unwrap().filter_map(|x| x.ok()).collect();
+    for p in &mut posts { hydrate(c, p); }
+    posts
+}
+
+/// Publicly visible post by slug (drafts/scheduled return None).
+pub fn visible_post_by_slug(c: &Connection, slug: &str) -> Option<Post> {
+    let mut p = c.query_row(
+        &format!("SELECT {POST_COLS} FROM posts WHERE slug=?1 AND {VISIBLE}"),
+        [slug], row_post).ok()?;
+    hydrate(c, &mut p);
+    Some(p)
+}
+
+/// Search visible posts/pages/CPT entries by title/content. LIKE wildcards
+/// in the query are escaped so `%`/`_` search literally.
+pub fn search_posts(c: &Connection, q: &str) -> Vec<Post> {
+    let escaped = q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    let pattern = format!("%{escaped}%");
+    let sql = format!(
+        "SELECT {POST_COLS} FROM posts WHERE {VISIBLE}
+         AND (title LIKE ?1 ESCAPE '\\' OR content LIKE ?1 ESCAPE '\\')
+         ORDER BY id DESC LIMIT 50");
+    let mut st = match c.prepare(&sql) { Ok(s) => s, Err(_) => return vec![] };
+    let mut posts: Vec<Post> = st.query_map([&pattern], row_post)
+        .map(|rows| rows.filter_map(|x| x.ok()).collect()).unwrap_or_default();
+    for p in &mut posts { hydrate(c, p); }
     posts
 }
 
 pub fn get_post(c: &Connection, id: i64) -> Option<Post> {
     let mut p = c.query_row(
-        "SELECT id,slug,title,content,kind,status,author_id FROM posts WHERE id=?1",
-        [id], |r| Ok(Post {
-            id: r.get(0)?, slug: r.get(1)?, title: r.get(2)?, content: r.get(3)?,
-            kind: r.get(4)?, status: r.get(5)?, author_id: r.get(6)?,
-            categories: vec![], tags: vec![],
-        })).ok()?;
-    let (cats, tags) = post_terms(c, p.id);
-    p.categories = cats;
-    p.tags = tags;
+        &format!("SELECT {POST_COLS} FROM posts WHERE id=?1"), [id], row_post).ok()?;
+    hydrate(c, &mut p);
     Some(p)
+}
+
+// ---------- custom fields ----------
+pub fn post_meta(c: &Connection, post_id: i64) -> std::collections::BTreeMap<String, String> {
+    let mut st = match c.prepare("SELECT key,value FROM post_meta WHERE post_id=?1 ORDER BY key") {
+        Ok(s) => s, Err(_) => return Default::default(),
+    };
+    st.query_map([post_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map(|rows| rows.filter_map(|x| x.ok()).collect()).unwrap_or_default()
+}
+
+/// Replace all custom fields for a post.
+pub fn set_meta(c: &Connection, post_id: i64, meta: &std::collections::BTreeMap<String, String>) {
+    c.execute("DELETE FROM post_meta WHERE post_id=?1", [post_id]).ok();
+    for (k, v) in meta {
+        c.execute("INSERT INTO post_meta(post_id,key,value) VALUES(?1,?2,?3)",
+                  rusqlite::params![post_id, k, v]).ok();
+    }
+}
+
+// ---------- custom post types ----------
+pub fn list_types(c: &Connection) -> Vec<PostType> {
+    let mut st = match c.prepare("SELECT id,slug,label FROM post_types ORDER BY label") {
+        Ok(s) => s, Err(_) => return vec![],
+    };
+    st.query_map([], |r| Ok(PostType { id: r.get(0)?, slug: r.get(1)?, label: r.get(2)? }))
+        .map(|rows| rows.filter_map(|x| x.ok()).collect()).unwrap_or_default()
+}
+
+/// A kind is valid if built-in (post/page) or a registered custom type.
+pub fn kind_exists(c: &Connection, kind: &str) -> bool {
+    kind == "post" || kind == "page" || c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM post_types WHERE slug=?1)", [kind],
+        |r| r.get::<_, bool>(0)).unwrap_or(false)
+}
+
+pub fn kind_label(c: &Connection, kind: &str) -> String {
+    match kind {
+        "post" => "Posts".into(),
+        "page" => "Pages".into(),
+        _ => c.query_row("SELECT label FROM post_types WHERE slug=?1", [kind],
+                         |r| r.get(0)).unwrap_or_else(|_| kind.to_string()),
+    }
+}
+
+// ---------- menus ----------
+/// Items of the primary menu (else earliest menu) that are safe to show
+/// publicly: custom-URL items always; post-linked items only while the
+/// target is visible, so draft/scheduled titles never leak via the header.
+pub fn public_menu_items(c: &Connection) -> Vec<(String, String)> {
+    let menu_id: Option<i64> = c.query_row(
+        "SELECT id FROM menus ORDER BY is_primary DESC, id ASC LIMIT 1", [],
+        |r| r.get(0)).ok();
+    let Some(menu_id) = menu_id else { return vec![] };
+    let mut st = match c.prepare(
+        "SELECT mi.label, mi.url, mi.post_id, p.slug, p.title,
+                (p.id IS NOT NULL AND p.status='publish'
+                 AND (p.publish_at IS NULL OR p.publish_at <= datetime('now')))
+         FROM menu_items mi LEFT JOIN posts p ON p.id = mi.post_id
+         WHERE mi.menu_id=?1 ORDER BY mi.position, mi.id") {
+        Ok(s) => s, Err(_) => return vec![],
+    };
+    type MenuRow = (String, String, Option<i64>, Option<String>, Option<String>, bool);
+    let rows: Vec<MenuRow> =
+        st.query_map([menu_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?,
+                                        r.get(3)?, r.get(4)?, r.get(5)?)))
+          .map(|x| x.filter_map(|y| y.ok()).collect()).unwrap_or_default();
+    rows.into_iter().filter_map(|(label, url, post_id, slug, title, visible)| {
+        if post_id.is_some() {
+            if !visible { return None; }
+            let label = if label.trim().is_empty() { title.unwrap_or_default() } else { label };
+            Some((label, format!("/{}", slug.unwrap_or_default())))
+        } else if url.is_empty() {
+            None
+        } else {
+            Some((label, url))
+        }
+    }).collect()
+}
+
+// ---------- comments ----------
+pub fn approved_comments(c: &Connection, post_id: i64) -> Vec<Comment> {
+    let mut st = match c.prepare(
+        "SELECT cm.id,p.title,p.slug,cm.author_name,cm.author_email,
+                cm.body,cm.status,cm.created_at
+         FROM comments cm JOIN posts p ON p.id=cm.post_id
+         WHERE cm.post_id=?1 AND cm.status='approved' ORDER BY cm.id") {
+        Ok(s) => s, Err(_) => return vec![],
+    };
+    st.query_map([post_id], |r| Ok(Comment {
+        id: r.get(0)?, post_title: r.get(1)?, post_slug: r.get(2)?,
+        author_name: r.get(3)?, author_email: r.get(4)?, body: r.get(5)?,
+        status: r.get(6)?, created_at: r.get(7)?,
+    })).map(|rows| rows.filter_map(|x| x.ok()).collect()).unwrap_or_default()
+}
+
+// ---------- revisions ----------
+/// Snapshot the current version before an update/restore. Keeps latest 50.
+pub fn save_revision(c: &Connection, p: &Post) {
+    c.execute(
+        "INSERT INTO revisions(post_id,title,content,slug,status,publish_at)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        rusqlite::params![p.id, p.title, p.content, p.slug, p.status, p.publish_at]).ok();
+    c.execute(
+        "DELETE FROM revisions WHERE post_id=?1 AND id NOT IN
+         (SELECT id FROM revisions WHERE post_id=?1 ORDER BY id DESC LIMIT 50)",
+        [p.id]).ok();
+}
+
+pub fn list_revisions(c: &Connection, post_id: i64) -> Vec<Revision> {
+    let mut st = match c.prepare(
+        "SELECT id,title,content,slug,status,publish_at,created_at
+         FROM revisions WHERE post_id=?1 ORDER BY id DESC") {
+        Ok(s) => s, Err(_) => return vec![],
+    };
+    st.query_map([post_id], |r| Ok(Revision {
+        id: r.get(0)?, title: r.get(1)?, content: r.get(2)?,
+        slug: r.get(3)?, status: r.get(4)?, publish_at: r.get(5)?, created_at: r.get(6)?,
+    })).map(|rows| rows.filter_map(|x| x.ok()).collect()).unwrap_or_default()
 }
 
 /// Replace a post's categories/tags from comma-separated names (created if new).

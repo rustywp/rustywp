@@ -21,18 +21,42 @@ dev default `admin` / `rusty-admin` — set env before first run in production).
 - Role rules: authors edit only own posts; settings/users admin-only
 - Public site + WP-style REST `/wp-json/wp/v2/posts|pages`, health `/up`
 
+## Chunk 2 (done)
+- Menus: admin CRUD (editor+), primary menu rendered in the public header,
+  items link posts/pages/CPT entries or custom URLs (scheme-allowlisted);
+  draft/scheduled/deleted targets are hidden publicly
+- Search: `/search?q=` over title/content of visible posts/pages/CPT
+  entries, LIKE-wildcard-safe, plain-text excerpts
+- Comments: public submit (CSRF cookie + honeypot + 5/10min per-email rate
+  limit), pending by default, moderation queue (approve/spam/delete);
+  authors moderate comments on their own posts, editors/admins all
+- Revisions: previous version snapshotted on every content change
+  (latest 50), listed on the edit screen, restore is itself undoable
+- Scheduled publishing: `publish_at` (UTC) on the post form; future-dated
+  published posts are invisible on every public surface until due
+  (checked on read — no cron needed)
+- Custom post types: admin registers slug+label (reserved-route and
+  slug-collision guards), entries via the normal editor, public archive
+  `/type/{slug}`, single at `/{slug}` and `/type/{slug}/{entry}`,
+  REST `/wp-json/wp/v2/{slug}`
+- Custom fields: `key=value` lines on the post form, shown on the single
+  page + REST `meta`; `_`-prefixed keys are private (admin-only)
+- One visibility rule (`db::VISIBLE`) drives home/single/search/REST/
+  archives/menus/comments so drafts and scheduled posts cannot leak
+
 ## Layout
 `src/main.rs` public site + REST + routing · `src/db.rs` schema/state ·
 `src/auth.rs` hashing/sessions · `src/admin.rs` admin UI.
-Tests: `cargo test` (slugify, schema/seed/terms, roles, argon2, session flow).
-
 ## Next chunks
-WXR importer → menus/search/comments → theme system → WASM plugin SDK →
-docs + AI skills. Full spec: `../docs/core-spec.md`.
+Theme system → WASM plugin SDK → WXR importer → docs + AI skills.
+Full spec: `../docs/core-spec.md`.
 
 ## Tests & security
-`cargo test` — 46 tests (in-process router integration + unit): auth/CSRF,
-role matrix, CRUD edges, terms, media, settings, REST, XSS, SQL injection.
+`cargo test` — 74 tests (in-process router integration + unit): auth/CSRF,
+role matrix, CRUD edges, terms, media, settings, REST, XSS, SQL injection,
+plus chunk 2: menus, search, comment moderation/rate-limit/honeypot,
+revisions, scheduling visibility on every surface, CPT slug guards,
+custom fields, chunk-1 DB migration. `cargo clippy --all-targets` clean.
 Content HTML is sanitized (ammonia allowlist) on save and render; session
 tokens are SHA-256-hashed at rest; login is throttled (10 failures/15 min)
 and CSRF-protected; uploads are extension-allowlisted, size-capped while

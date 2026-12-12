@@ -872,3 +872,928 @@ fn foreign_key_cascade_on_user_delete() {
     headers.insert(header::COOKIE, format!("rustywp_session={token}").parse().unwrap());
     assert!(auth::current_session(&c, &headers).is_none(), "session cascades with user");
 }
+
+// ================= chunk 2: menus/search/comments/revisions/scheduling/CPT/meta =================
+fn full_body(csrf: &str, kind: &str, title: &str, status: &str,
+             publish_at: &str, meta: &str) -> String {
+    form(&[("csrf",csrf),("kind",kind),("title",title),("slug",""),
+           ("content","<p>Body text</p>"),("status",status),
+           ("categories",""),("tags",""),("publish_at",publish_at),("meta",meta)])
+}
+async fn make_menu(a: &App, cookie: &str, csrf: &str, name: &str, primary: bool) -> i64 {
+    let mut pairs = vec![("csrf", csrf), ("name", name)];
+    if primary { pairs.push(("is_primary", "1")); }
+    assert_eq!(post_form(a, "/admin/menus", Some(cookie), form(&pairs)).await.0,
+               StatusCode::SEE_OTHER, "create menu {name}");
+    db_count(a, &format!("SELECT id FROM menus WHERE name='{name}'"))
+}
+#[allow(clippy::too_many_arguments)]
+async fn add_menu_item(a: &App, cookie: &str, csrf: &str, menu: i64,
+                       label: &str, url: &str, post_id: &str, position: &str) -> StatusCode {
+    post_form(a, &format!("/admin/menus/{menu}/items"), Some(cookie),
+        form(&[("csrf",csrf),("label",label),("url",url),
+               ("post_id",post_id),("position",position)])).await.0
+}
+async fn make_type(a: &App, cookie: &str, csrf: &str, label: &str, slug: &str) -> StatusCode {
+    post_form(a, "/admin/types", Some(cookie),
+        form(&[("csrf",csrf),("label",label),("slug",slug)])).await.0
+}
+/// GET a public single page, return (comment cookie, csrf token).
+async fn comment_csrf(a: &App, slug: &str) -> (String, String) {
+    let (st, h, body) = get(a, &format!("/{slug}"), None).await;
+    assert_eq!(st, StatusCode::OK, "single {slug}");
+    assert!(body.contains("comment-form"), "comment form on {slug}");
+    let set_cookie = h[header::SET_COOKIE].to_str().unwrap().to_string();
+    let pair = set_cookie.split(';').next().unwrap().to_string();
+    let token = pair.split('=').nth(1).unwrap().to_string();
+    assert!(body.contains(&format!("name=\"csrf\" value=\"{token}\"")),
+            "form token matches cookie");
+    (pair, token)
+}
+#[allow(clippy::too_many_arguments)]
+async fn submit_comment(a: &App, slug: &str, cookie: &str, csrf: &str,
+                        name: &str, email: &str, body: &str, honeypot: &str) -> StatusCode {
+    post_form(a, &format!("/{slug}/comments"), Some(cookie),
+        form(&[("csrf",csrf),("author_name",name),("author_email",email),
+               ("body",body),("website",honeypot)])).await.0
+}
+
+// ---------------- menus ----------------
+#[tokio::test]
+async fn menus_crud_primary_order_and_header_render() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    let main = make_menu(&a, &cookie, &csrf, "Main", true).await;
+    let footer = make_menu(&a, &cookie, &csrf, "Footer", false).await;
+    assert_eq!(add_menu_item(&a, &cookie, &csrf, main, "Home", "/", "", "2").await, StatusCode::SEE_OTHER);
+    assert_eq!(add_menu_item(&a, &cookie, &csrf, main, "", "", "5", "1").await, StatusCode::SEE_OTHER,
+               "blank label links page id 5 (About)");
+    assert_eq!(add_menu_item(&a, &cookie, &csrf, footer, "FooterOnly", "/about", "", "1").await, StatusCode::SEE_OTHER);
+    let (_, _, home) = get(&a, "/", None).await;
+    assert!(home.contains(r#"<nav class="menu">"#));
+    assert!(home.contains(r#"<a href="/about">About</a>"#), "post title used as label");
+    assert!(home.contains(r#"<a href="/">Home</a>"#));
+    assert!(!home.contains("FooterOnly"), "non-primary menu not in header");
+    assert!(home.find(">About<").unwrap() < home.find(">Home<").unwrap(),
+            "position order respected");
+    // Header menu appears on single + search pages too.
+    assert!(get(&a, "/hello", None).await.2.contains(r#"<nav class="menu">"#));
+    assert!(get(&a, "/search?q=hello", None).await.2.contains(r#"<nav class="menu">"#));
+    // Switching primary: new primary wins, old one demoted.
+    let second = make_menu(&a, &cookie, &csrf, "Second", true).await;
+    add_menu_item(&a, &cookie, &csrf, second, "SecondLink", "/hello", "", "1").await;
+    let home = get(&a, "/", None).await.2;
+    assert!(home.contains("SecondLink") && !home.contains(">Home<"));
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM menus WHERE is_primary=1"), 1);
+    // Delete item, then menu (items cascade).
+    let item_id = db_count(&a, "SELECT id FROM menu_items WHERE label='SecondLink'");
+    assert_eq!(post_form(&a, &format!("/admin/menus/{second}/items/{item_id}/delete"),
+               Some(&cookie), form(&[("csrf",&csrf)])).await.0, StatusCode::SEE_OTHER);
+    assert!(!get(&a, "/", None).await.2.contains("SecondLink"));
+    assert_eq!(post_form(&a, &format!("/admin/menus/{main}/delete"),
+               Some(&cookie), form(&[("csrf",&csrf)])).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(db_count(&a, &format!("SELECT COUNT(*) FROM menu_items WHERE menu_id={main}")), 0,
+               "menu delete cascades items");
+    // Deleting a missing menu/item is a safe redirect.
+    assert_eq!(post_form(&a, "/admin/menus/999/delete", Some(&cookie),
+               form(&[("csrf",&csrf)])).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(post_form(&a, &format!("/admin/menus/{footer}/items/999/delete"),
+               Some(&cookie), form(&[("csrf",&csrf)])).await.0, StatusCode::SEE_OTHER);
+}
+#[tokio::test]
+async fn menu_item_url_safety_and_validation() {
+    let a = app();
+    let (cookie, csrf) = session(&a, EDITOR);
+    let menu = make_menu(&a, &cookie, &csrf, "Main", true).await;
+    for bad in ["javascript:alert(1)", "JaVaScRiPt:alert(1)", "data:text/html,<script>",
+                "//evil.example/x", "https://exa mple.com", "/path\\evil",
+                "vbscript:x", "ftp://files.example", "relative/path", ""] {
+        assert_eq!(add_menu_item(&a, &cookie, &csrf, menu, "Bad", bad, "", "1").await,
+                   StatusCode::FORBIDDEN, "url {bad:?} rejected");
+    }
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM menu_items"), 0);
+    for (label, url) in [("Site", "https://example.com/x?y=1"), ("Mail", "mailto:hi@example.com"),
+                         ("Call", "tel:+358401234567"), ("Top", "#top"), ("Rel", "/about")] {
+        assert_eq!(add_menu_item(&a, &cookie, &csrf, menu, label, url, "", "1").await,
+                   StatusCode::SEE_OTHER, "url {url} accepted");
+    }
+    let home = get(&a, "/", None).await.2;
+    for label in ["Site", "Mail", "Call", "Top", "Rel"] {
+        assert!(home.contains(label), "{label} in header");
+    }
+    assert!(!home.contains("javascript:"));
+    // Custom item needs a label; post item must exist; menu must exist.
+    assert_eq!(add_menu_item(&a, &cookie, &csrf, menu, "", "/about", "", "1").await, StatusCode::FORBIDDEN);
+    assert_eq!(add_menu_item(&a, &cookie, &csrf, menu, "Ghost", "", "999", "1").await, StatusCode::FORBIDDEN);
+    assert_eq!(add_menu_item(&a, &cookie, &csrf, menu, "Ghost", "", "abc", "1").await, StatusCode::FORBIDDEN);
+    assert_eq!(add_menu_item(&a, &cookie, &csrf, 999, "Ghost", "/about", "", "1").await, StatusCode::NOT_FOUND);
+    let long = "x".repeat(101);
+    assert_eq!(add_menu_item(&a, &cookie, &csrf, menu, &long, "/about", "", "1").await, StatusCode::FORBIDDEN);
+    // XSS label escaped in header + admin.
+    add_menu_item(&a, &cookie, &csrf, menu, "<script>alert(1)</script>", "/about", "", "9").await;
+    assert!(!get(&a, "/", None).await.2.contains("<script>alert"));
+    assert!(get(&a, "/", None).await.2.contains("&lt;script&gt;"));
+    assert!(!get(&a, "/admin/menus", Some(&cookie)).await.2.contains("<script>alert"));
+    // Menu name validation + XSS.
+    assert_eq!(post_form(&a, "/admin/menus", Some(&cookie),
+               form(&[("csrf",&csrf),("name","  ")])).await.0, StatusCode::FORBIDDEN);
+    make_menu(&a, &cookie, &csrf, "<b>Bold</b>", false).await;
+    assert!(!get(&a, "/admin/menus", Some(&cookie)).await.2.contains("<b>Bold</b>"));
+}
+#[tokio::test]
+async fn menu_draft_scheduled_and_deleted_targets_hidden() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    let menu = make_menu(&a, &cookie, &csrf, "Main", true).await;
+    // id 2 = Secret Draft, id 1 = Hello World published.
+    add_menu_item(&a, &cookie, &csrf, menu, "", "", "2", "1").await;
+    add_menu_item(&a, &cookie, &csrf, menu, "DraftCustomLabel", "", "2", "2").await;
+    add_menu_item(&a, &cookie, &csrf, menu, "", "", "1", "3").await;
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "post", "Future Post", "publish", "2999-01-01T09:00", "")).await;
+    let future_id = db_count(&a, "SELECT id FROM posts WHERE slug='future-post'");
+    add_menu_item(&a, &cookie, &csrf, menu, "", "", &future_id.to_string(), "4").await;
+    let home = get(&a, "/", None).await.2;
+    assert!(!home.contains("Secret Draft"), "draft title must not leak via menu");
+    assert!(!home.contains("DraftCustomLabel"), "draft item hidden even with custom label");
+    assert!(!home.contains("Future Post"), "scheduled title must not leak via menu");
+    assert!(home.contains(">Hello World<"));
+    // Once due, the scheduled item appears (checked on read, no cron).
+    a.state.db().execute("UPDATE posts SET publish_at=datetime('now','-1 minute') WHERE id=?1",
+                         [future_id]).unwrap();
+    assert!(get(&a, "/", None).await.2.contains(">Future Post<"));
+    // Deleting the target hides the item (FK SET NULL, no dangling label).
+    post_form(&a, "/admin/posts/1/delete", Some(&cookie), form(&[("csrf",&csrf)])).await;
+    assert!(!get(&a, "/", None).await.2.contains(">Hello World<"));
+}
+#[tokio::test]
+async fn menus_role_matrix() {
+    let a = app();
+    let (acookie, acsrf) = session(&a, AUTHOR);
+    assert_eq!(get(&a, "/admin/menus", Some(&acookie)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post_form(&a, "/admin/menus", Some(&acookie),
+               form(&[("csrf",&acsrf),("name","AuthorMenu")])).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM menus"), 0);
+    let (ecookie, ecsrf) = session(&a, EDITOR);
+    let menu = make_menu(&a, &ecookie, &ecsrf, "EditorMenu", true).await;
+    assert_eq!(add_menu_item(&a, &acookie, &acsrf, menu, "Sneak", "/about", "", "1").await,
+               StatusCode::FORBIDDEN);
+    assert_eq!(post_form(&a, &format!("/admin/menus/{menu}/delete"), Some(&acookie),
+               form(&[("csrf",&acsrf)])).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM menus"), 1);
+    // Author nav has no Menus link; editor does.
+    assert!(!get(&a, "/admin", Some(&acookie)).await.2.contains(r#"href="/admin/menus""#));
+    assert!(get(&a, "/admin", Some(&ecookie)).await.2.contains(r#"href="/admin/menus""#));
+}
+
+// ---------------- search ----------------
+#[tokio::test]
+async fn search_matches_title_content_pages_and_types() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    make_type(&a, &cookie, &csrf, "Products", "products").await;
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "products", "Crab Plush", "publish", "", "")).await;
+    let body = form(&[("csrf",&csrf),("kind","post"),("title","Unrelated"),
+        ("slug",""),("content","<p>All about <strong>plush</strong> crabs</p>"),
+        ("status","publish"),("categories",""),("tags","")]);
+    post_form(&a, "/admin/posts/new", Some(&cookie), body).await;
+    let (_, _, page) = get(&a, "/search?q=plush", None).await;
+    assert!(page.contains("Crab Plush"), "title match (CPT entry)");
+    assert!(page.contains("Unrelated"), "content match");
+    assert!(page.contains("2 found"));
+    assert!(page.contains("All about plush crabs"), "excerpt is plain text");
+    assert!(!page.contains("<strong>plush</strong>"), "excerpt strips tags");
+    // Case-insensitive + page kind included.
+    assert!(get(&a, "/search?q=HELLO", None).await.2.contains("Hello World"));
+    assert!(get(&a, "/search?q=about", None).await.2.contains(">About<"));
+    // Empty / missing query shows prompt, not a full dump.
+    for uri in ["/search", "/search?q=", "/search?q=%20%20"] {
+        let page = get(&a, uri, None).await.2;
+        assert!(page.contains("Type something"), "{uri}");
+        assert!(!page.contains("Hello World"), "no dump at {uri}");
+    }
+    let page = get(&a, "/search?q=zzzznope", None).await.2;
+    assert!(page.contains("No results"));
+}
+#[tokio::test]
+async fn search_visibility_wildcards_sqli_xss() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "post", "Scheduled Secret", "publish", "2999-01-01T09:00", "")).await;
+    for q in ["Secret", "Scheduled"] {
+        let page = get(&a, &format!("/search?q={q}"), None).await.2;
+        assert!(!page.contains("Secret Draft"), "draft hidden for q={q}");
+        assert!(!page.contains("Scheduled Secret"), "scheduled hidden for q={q}");
+    }
+    // LIKE wildcards are literal, not match-all.
+    let page = get(&a, "/search?q=%25", None).await.2; // q=%
+    assert!(page.contains("No results"), "% must not match everything: {page}");
+    let page = get(&a, "/search?q=_ello", None).await.2;
+    assert!(!page.contains("Hello World"), "_ must not act as wildcard");
+    // SQL injection + XSS in query are inert/escaped.
+    let page = get(&a, "/search?q=%27%20OR%20%271%27%3D%271", None).await.2;
+    assert!(page.contains("No results"));
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts"), 7);
+    let page = get(&a, "/search?q=%3Cscript%3Ealert(1)%3C/script%3E", None).await.2;
+    assert!(!page.contains("<script>alert"));
+    assert!(page.contains("&lt;script&gt;"));
+    // Overlong query is capped, still 200.
+    let long = "x".repeat(500);
+    assert_eq!(get(&a, &format!("/search?q={long}"), None).await.0, StatusCode::OK);
+}
+
+// ---------------- comments ----------------
+#[tokio::test]
+async fn comment_submit_pending_approve_public_flow() {
+    let a = app();
+    let (ccookie, ccsrf) = comment_csrf(&a, "hello").await;
+    let (st, h, _) = post_form(&a, "/hello/comments", Some(&ccookie),
+        form(&[("csrf",&ccsrf),("author_name","Irma"),("author_email","irma@example.com"),
+               ("body","Great post!"),("website","")])).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert!(h[header::LOCATION].to_str().unwrap().contains("commented=1"));
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM comments WHERE status='pending'"), 1);
+    // Pending: not public, notice shown after redirect target.
+    let page = get(&a, "/hello?commented=1", None).await.2;
+    assert!(!page.contains("Great post!"), "pending comment hidden");
+    assert!(page.contains("waiting for moderation"));
+    assert!(page.contains("Comments (0)"));
+    // Admin sees it in pending queue with email; approves.
+    let (cookie, csrf) = session(&a, ADMIN);
+    let queue = get(&a, "/admin/comments", Some(&cookie)).await.2;
+    assert!(queue.contains("Great post!") && queue.contains("irma@example.com"));
+    let id = db_count(&a, "SELECT id FROM comments");
+    assert_eq!(post_form(&a, &format!("/admin/comments/{id}/approve"),
+               Some(&cookie), form(&[("csrf",&csrf)])).await.0, StatusCode::SEE_OTHER);
+    let page = get(&a, "/hello", None).await.2;
+    assert!(page.contains("Great post!") && page.contains("Irma"));
+    assert!(page.contains("Comments (1)"));
+    assert!(!page.contains("irma@example.com"), "email never public");
+    // Approved tab lists it; pending tab no longer does.
+    assert!(get(&a, "/admin/comments?status=approved", Some(&cookie)).await.2.contains("Great post!"));
+    assert!(!get(&a, "/admin/comments?status=pending", Some(&cookie)).await.2.contains("Great post!"));
+}
+#[tokio::test]
+async fn comment_validation_csrf_and_honeypot() {
+    let a = app();
+    let (ccookie, ccsrf) = comment_csrf(&a, "hello").await;
+    // CSRF: wrong token, missing cookie.
+    assert_eq!(submit_comment(&a, "hello", &ccookie, "wrong", "A", "a@example.com", "hi", "").await,
+               StatusCode::FORBIDDEN);
+    assert_eq!(post_form(&a, "/hello/comments", None,
+        form(&[("csrf",&ccsrf),("author_name","A"),("author_email","a@example.com"),
+               ("body","hi"),("website","")])).await.0, StatusCode::FORBIDDEN);
+    // Honeypot: pretend success, store nothing.
+    assert_eq!(submit_comment(&a, "hello", &ccookie, &ccsrf, "Bot", "bot@spam.example",
+               "buy stuff", "http://spam.example").await, StatusCode::SEE_OTHER);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM comments"), 0);
+    // Validation edges.
+    for (name, email, body) in [
+        ("", "a@example.com", "hi"), ("   ", "a@example.com", "hi"),
+        ("A", "", "hi"), ("A", "not-an-email", "hi"), ("A", "a@b", "hi"),
+        ("A", "a b@example.com", "hi"), ("A", "a@example.com", ""),
+        ("A", "a@example.com", "   "),
+    ] {
+        assert_eq!(submit_comment(&a, "hello", &ccookie, &ccsrf, name, email, body, "").await,
+                   StatusCode::BAD_REQUEST, "name={name:?} email={email:?} body={body:?}");
+    }
+    let long_name = "n".repeat(101);
+    let long_body = "b".repeat(5001);
+    assert_eq!(submit_comment(&a, "hello", &ccookie, &ccsrf, &long_name, "a@example.com", "hi", "").await,
+               StatusCode::BAD_REQUEST);
+    assert_eq!(submit_comment(&a, "hello", &ccookie, &ccsrf, "A", "a@example.com", &long_body, "").await,
+               StatusCode::BAD_REQUEST);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM comments"), 0);
+    // Boundary values pass.
+    let ok_name = "n".repeat(100);
+    let ok_body = "b".repeat(5000);
+    assert_eq!(submit_comment(&a, "hello", &ccookie, &ccsrf, &ok_name, "a@example.com", &ok_body, "").await,
+               StatusCode::SEE_OTHER);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM comments"), 1);
+}
+#[tokio::test]
+async fn comment_rate_limit_per_email() {
+    let a = app();
+    let (ccookie, ccsrf) = comment_csrf(&a, "hello").await;
+    for i in 0..5 {
+        assert_eq!(submit_comment(&a, "hello", &ccookie, &ccsrf, "Spammy",
+                   "spammy@example.com", &format!("comment {i}"), "").await,
+                   StatusCode::SEE_OTHER, "comment {i} allowed");
+    }
+    assert_eq!(submit_comment(&a, "hello", &ccookie, &ccsrf, "Spammy",
+               "spammy@example.com", "one too many", "").await,
+               StatusCode::TOO_MANY_REQUESTS);
+    // Case variation does not dodge the limit (email normalized).
+    assert_eq!(submit_comment(&a, "hello", &ccookie, &ccsrf, "Spammy",
+               "SPAMMY@example.com", "sneaky", "").await, StatusCode::TOO_MANY_REQUESTS);
+    // A different email is unaffected.
+    assert_eq!(submit_comment(&a, "hello", &ccookie, &ccsrf, "Other",
+               "other@example.com", "hello there", "").await, StatusCode::SEE_OTHER);
+    // Old comments fall out of the window.
+    a.state.db().execute(
+        "UPDATE comments SET created_at=datetime('now','-11 minutes') WHERE author_email='spammy@example.com'",
+        []).unwrap();
+    assert_eq!(submit_comment(&a, "hello", &ccookie, &ccsrf, "Spammy",
+               "spammy@example.com", "back again", "").await, StatusCode::SEE_OTHER);
+}
+#[tokio::test]
+async fn comments_rejected_on_draft_scheduled_missing() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "post", "Future Post", "publish", "2999-01-01T09:00", "")).await;
+    let (ccookie, ccsrf) = comment_csrf(&a, "hello").await;
+    for slug in ["secret-draft", "author-draft", "draft-page", "future-post", "no-such"] {
+        assert_eq!(submit_comment(&a, slug, &ccookie, &ccsrf, "A",
+                   "a@example.com", "hi", "").await, StatusCode::NOT_FOUND, "slug {slug}");
+    }
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM comments"), 0);
+    // Once due, comments open.
+    a.state.db().execute("UPDATE posts SET publish_at=datetime('now','-1 minute') WHERE slug='future-post'",
+                         []).unwrap();
+    assert_eq!(submit_comment(&a, "future-post", &ccookie, &ccsrf, "A",
+               "a@example.com", "first!", "").await, StatusCode::SEE_OTHER);
+}
+#[tokio::test]
+async fn comment_xss_and_sqli_escaped_everywhere() {
+    let a = app();
+    let (ccookie, ccsrf) = comment_csrf(&a, "hello").await;
+    submit_comment(&a, "hello", &ccookie, &ccsrf,
+        "<script>alert(1)</script>", "x@example.com",
+        "<img src=x onerror=alert(2)>\n'); DROP TABLE comments;--", "").await;
+    let (cookie, csrf) = session(&a, ADMIN);
+    let queue = get(&a, "/admin/comments", Some(&cookie)).await.2;
+    assert!(!queue.contains("<script>alert") && !queue.contains("<img src=x onerror"));
+    assert!(queue.contains("&lt;script&gt;"));
+    let id = db_count(&a, "SELECT id FROM comments");
+    post_form(&a, &format!("/admin/comments/{id}/approve"), Some(&cookie),
+              form(&[("csrf",&csrf)])).await;
+    let page = get(&a, "/hello", None).await.2;
+    assert!(!page.contains("<script>alert") && !page.contains("<img src=x onerror"));
+    assert!(page.contains("&lt;img"), "body escaped on public page");
+    assert!(page.contains("<br>"), "newlines preserved safely");
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM comments"), 1, "table intact");
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts"), 6);
+}
+#[tokio::test]
+async fn comment_moderation_matrix_and_author_scope() {
+    let a = app();
+    // Comment on admin post (id 1) and author post (id 3).
+    let (cc, ct) = comment_csrf(&a, "hello").await;
+    submit_comment(&a, "hello", &cc, &ct, "OnAdmin", "a@example.com", "admin post comment", "").await;
+    let (cc2, ct2) = comment_csrf(&a, "author-post").await;
+    submit_comment(&a, "author-post", &cc2, &ct2, "OnAuthor", "b@example.com", "author post comment", "").await;
+    let on_admin = db_count(&a, "SELECT id FROM comments WHERE author_name='OnAdmin'");
+    let on_author = db_count(&a, "SELECT id FROM comments WHERE author_name='OnAuthor'");
+    // Author: sees/moderates only own post's comments.
+    let (acookie, acsrf) = session(&a, AUTHOR);
+    let queue = get(&a, "/admin/comments?status=all", Some(&acookie)).await.2;
+    assert!(queue.contains("author post comment"));
+    assert!(!queue.contains("admin post comment"), "other posts' comments hidden from author");
+    assert_eq!(post_form(&a, &format!("/admin/comments/{on_admin}/approve"),
+               Some(&acookie), form(&[("csrf",&acsrf)])).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(post_form(&a, &format!("/admin/comments/{on_author}/approve"),
+               Some(&acookie), form(&[("csrf",&acsrf)])).await.0, StatusCode::SEE_OTHER);
+    assert!(get(&a, "/author-post", None).await.2.contains("author post comment"));
+    // Editor: spam hides an approved comment; approve from spam restores; delete removes.
+    let (ecookie, ecsrf) = session(&a, EDITOR);
+    post_form(&a, &format!("/admin/comments/{on_author}/spam"), Some(&ecookie),
+              form(&[("csrf",&ecsrf)])).await;
+    assert!(!get(&a, "/author-post", None).await.2.contains("author post comment"));
+    assert!(get(&a, "/admin/comments?status=spam", Some(&ecookie)).await.2.contains("author post comment"));
+    post_form(&a, &format!("/admin/comments/{on_author}/approve"), Some(&ecookie),
+              form(&[("csrf",&ecsrf)])).await;
+    assert!(get(&a, "/author-post", None).await.2.contains("author post comment"));
+    post_form(&a, &format!("/admin/comments/{on_author}/delete"), Some(&ecookie),
+              form(&[("csrf",&ecsrf)])).await;
+    assert_eq!(db_count(&a, &format!("SELECT COUNT(*) FROM comments WHERE id={on_author}")), 0);
+    // Missing comment moderation 404s; bogus status filter defaults to pending.
+    assert_eq!(post_form(&a, "/admin/comments/999/approve", Some(&ecookie),
+               form(&[("csrf",&ecsrf)])).await.0, StatusCode::NOT_FOUND);
+    assert!(get(&a, "/admin/comments?status=bogus", Some(&ecookie)).await.2.contains("admin post comment"));
+}
+#[tokio::test]
+async fn comments_on_pages_types_and_cascade() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    make_type(&a, &cookie, &csrf, "Products", "products").await;
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "products", "Crab Plush", "publish", "", "")).await;
+    for slug in ["about", "crab-plush"] {
+        let (cc, ct) = comment_csrf(&a, slug).await;
+        assert_eq!(submit_comment(&a, slug, &cc, &ct, "Fan", "fan@example.com", "nice", "").await,
+                   StatusCode::SEE_OTHER, "comment on {slug}");
+    }
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM comments"), 2);
+    // Deleting a post cascades its comments.
+    let about_id = db_count(&a, "SELECT id FROM posts WHERE slug='about'");
+    post_form(&a, &format!("/admin/posts/{about_id}/delete"), Some(&cookie),
+              form(&[("csrf",&csrf)])).await;
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM comments"), 1);
+}
+
+// ---------------- revisions ----------------
+#[tokio::test]
+async fn revisions_saved_on_update_and_restore_roundtrip() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    // Edit post 1: title, slug, status all change.
+    let body = form(&[("csrf",&csrf),("kind","post"),("title","Hello v2"),("slug","hello-v2"),
+        ("content","<p>v2 body</p>"),("status","draft"),("categories",""),("tags","")]);
+    post_form(&a, "/admin/posts/1/edit", Some(&cookie), body).await;
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM revisions WHERE post_id=1"), 1);
+    let (rtitle, rslug, rstatus): (String, String, String) = a.state.db().query_row(
+        "SELECT title,slug,status FROM revisions WHERE post_id=1", [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!((rtitle.as_str(), rslug.as_str(), rstatus.as_str()),
+               ("Hello World", "hello", "publish"), "revision holds previous version");
+    assert_eq!(get(&a, "/hello-v2", None).await.0, StatusCode::NOT_FOUND, "now draft");
+    // Edit page lists the revision with a restore button.
+    let edit = get(&a, "/admin/posts/1/edit", Some(&cookie)).await.2;
+    assert!(edit.contains("Revisions") && edit.contains("Hello World"));
+    // Restore: back to v1, and v2 becomes a revision (undoable).
+    let rev_id = db_count(&a, "SELECT id FROM revisions WHERE post_id=1");
+    assert_eq!(post_form(&a, &format!("/admin/posts/1/revisions/{rev_id}/restore"),
+               Some(&cookie), form(&[("csrf",&csrf)])).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(get(&a, "/hello", None).await.0, StatusCode::OK);
+    assert!(get(&a, "/hello", None).await.2.contains("Hello World"));
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM revisions WHERE post_id=1"), 2);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM revisions WHERE post_id=1 AND title='Hello v2'"), 1);
+    // Restore the v2 revision again (redo).
+    let rev2 = db_count(&a, "SELECT id FROM revisions WHERE post_id=1 AND title='Hello v2'");
+    post_form(&a, &format!("/admin/posts/1/revisions/{rev2}/restore"),
+              Some(&cookie), form(&[("csrf",&csrf)])).await;
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE id=1 AND title='Hello v2' AND status='draft'"), 1);
+}
+#[tokio::test]
+async fn revisions_not_created_for_create_or_noop() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    post_form(&a, "/admin/posts/new", Some(&cookie), post_body(&csrf, "Fresh", "publish")).await;
+    let id = db_count(&a, "SELECT id FROM posts WHERE slug='fresh'");
+    assert_eq!(db_count(&a, &format!("SELECT COUNT(*) FROM revisions WHERE post_id={id}")), 0,
+               "no revision on create");
+    // Identical update: no revision.
+    let body = form(&[("csrf",&csrf),("kind","post"),("title","Fresh"),("slug","fresh"),
+        ("content","<p>x</p>"),("status","publish"),("categories",""),("tags","")]);
+    post_form(&a, &format!("/admin/posts/{id}/edit"), Some(&cookie), body).await;
+    assert_eq!(db_count(&a, &format!("SELECT COUNT(*) FROM revisions WHERE post_id={id}")), 0,
+               "no revision when nothing changed");
+    // Terms-only change: no content revision (documented behaviour).
+    let body = form(&[("csrf",&csrf),("kind","post"),("title","Fresh"),("slug","fresh"),
+        ("content","<p>x</p>"),("status","publish"),("categories","News"),("tags","")]);
+    post_form(&a, &format!("/admin/posts/{id}/edit"), Some(&cookie), body).await;
+    assert_eq!(db_count(&a, &format!("SELECT COUNT(*) FROM revisions WHERE post_id={id}")), 0);
+    // Content change: revision appears.
+    let body = form(&[("csrf",&csrf),("kind","post"),("title","Fresh"),("slug","fresh"),
+        ("content","<p>changed</p>"),("status","publish"),("categories","News"),("tags","")]);
+    post_form(&a, &format!("/admin/posts/{id}/edit"), Some(&cookie), body).await;
+    assert_eq!(db_count(&a, &format!("SELECT COUNT(*) FROM revisions WHERE post_id={id}")), 1);
+}
+#[tokio::test]
+async fn revisions_role_matrix_and_cross_post_guard() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    post_form(&a, "/admin/posts/1/edit", Some(&cookie), post_body(&csrf, "Hello v2", "publish")).await;
+    post_form(&a, "/admin/posts/3/edit", Some(&cookie), post_body(&csrf, "Author v2", "publish")).await;
+    let rev_admin = db_count(&a, "SELECT id FROM revisions WHERE post_id=1");
+    let rev_author = db_count(&a, "SELECT id FROM revisions WHERE post_id=3");
+    let (acookie, acsrf) = session(&a, AUTHOR);
+    // Author restoring someone else's revision: 404, nothing changes.
+    assert_eq!(post_form(&a, &format!("/admin/posts/1/revisions/{rev_admin}/restore"),
+               Some(&acookie), form(&[("csrf",&acsrf)])).await.0, StatusCode::NOT_FOUND);
+    // Cross-post revision id (own post, other's revision): 404.
+    assert_eq!(post_form(&a, &format!("/admin/posts/3/revisions/{rev_admin}/restore"),
+               Some(&acookie), form(&[("csrf",&acsrf)])).await.0, StatusCode::NOT_FOUND);
+    // Missing revision: 404. Own revision: works.
+    assert_eq!(post_form(&a, "/admin/posts/3/revisions/999/restore",
+               Some(&acookie), form(&[("csrf",&acsrf)])).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(post_form(&a, &format!("/admin/posts/3/revisions/{rev_author}/restore"),
+               Some(&acookie), form(&[("csrf",&acsrf)])).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE id=3 AND title='Author Post'"), 1);
+    // Editor can restore any.
+    let (ecookie, ecsrf) = session(&a, EDITOR);
+    assert_eq!(post_form(&a, &format!("/admin/posts/1/revisions/{rev_admin}/restore"),
+               Some(&ecookie), form(&[("csrf",&ecsrf)])).await.0, StatusCode::SEE_OTHER);
+    // Revision title XSS escaped in edit page list.
+    post_form(&a, "/admin/posts/1/edit", Some(&cookie),
+              post_body(&csrf, "<script>alert(9)</script>", "publish")).await;
+    post_form(&a, "/admin/posts/1/edit", Some(&cookie),
+              post_body(&csrf, "Clean", "publish")).await;
+    let edit = get(&a, "/admin/posts/1/edit", Some(&cookie)).await.2;
+    assert!(!edit.contains("<script>alert(9)"));
+    // Deleting post cascades revisions.
+    post_form(&a, "/admin/posts/1/delete", Some(&cookie), form(&[("csrf",&csrf)])).await;
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM revisions WHERE post_id=1"), 0);
+}
+#[tokio::test]
+async fn revisions_capped_at_fifty() {
+    let a = app();
+    {
+        let c = a.state.db();
+        for i in 0..55 {
+            c.execute("INSERT INTO revisions(post_id,title,content,slug,status)
+                       VALUES(1,?1,'x','hello','publish')", [format!("old {i}")]).unwrap();
+        }
+    }
+    let (cookie, csrf) = session(&a, ADMIN);
+    post_form(&a, "/admin/posts/1/edit", Some(&cookie), post_body(&csrf, "New Title", "publish")).await;
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM revisions WHERE post_id=1"), 50);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM revisions WHERE post_id=1 AND title='Hello World'"), 1,
+               "newest revision kept");
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM revisions WHERE post_id=1 AND title='old 0'"), 0,
+               "oldest pruned");
+}
+
+// ---------------- scheduled publishing ----------------
+#[tokio::test]
+async fn scheduled_future_hidden_on_every_surface() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    make_type(&a, &cookie, &csrf, "Products", "products").await;
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "post", "Future Launch", "publish", "2999-06-01T09:00", "")).await;
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "products", "Future Product", "publish", "2999-06-01T09:00", "")).await;
+    for (uri, needle) in [("/", "Future Launch"), ("/search?q=Future", "Future Launch"),
+                          ("/wp-json/wp/v2/posts", "future-launch"),
+                          ("/type/products", "Future Product"),
+                          ("/wp-json/wp/v2/products", "future-product")] {
+        assert!(!get(&a, uri, None).await.2.contains(needle), "{needle} leaked at {uri}");
+    }
+    assert_eq!(get(&a, "/future-launch", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&a, "/type/products/future-product", None).await.0, StatusCode::NOT_FOUND);
+    // Admin sees it, badged scheduled with its date; dashboard counts it.
+    let list = get(&a, "/admin/posts", Some(&cookie)).await.2;
+    assert!(list.contains("Future Launch") && list.contains("scheduled"));
+    assert!(list.contains("2999-06-01"));
+    let dash = get(&a, "/admin", Some(&cookie)).await.2;
+    assert!(dash.contains("Scheduled"));
+    // Edit form round-trips the date.
+    let id = db_count(&a, "SELECT id FROM posts WHERE slug='future-launch'");
+    let edit = get(&a, &format!("/admin/posts/{id}/edit"), Some(&cookie)).await.2;
+    assert!(edit.contains("2999-06-01T09:00"), "datetime-local value: {edit}");
+}
+#[tokio::test]
+async fn scheduled_due_past_and_draft_interactions() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    // Past date: visible immediately.
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "post", "Already Due", "publish", "2020-01-01T09:00", "")).await;
+    assert_eq!(get(&a, "/already-due", None).await.0, StatusCode::OK);
+    // Draft with past date: still hidden (draft wins).
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "post", "Draft Dated", "draft", "2020-01-01T09:00", "")).await;
+    assert_eq!(get(&a, "/draft-dated", None).await.0, StatusCode::NOT_FOUND);
+    // Future -> due transition checked on read.
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "post", "Soon Post", "publish", "2999-01-01T09:00", "")).await;
+    assert_eq!(get(&a, "/soon-post", None).await.0, StatusCode::NOT_FOUND);
+    a.state.db().execute("UPDATE posts SET publish_at=datetime('now','-1 second') WHERE slug='soon-post'",
+                         []).unwrap();
+    assert_eq!(get(&a, "/soon-post", None).await.0, StatusCode::OK);
+    assert!(get(&a, "/", None).await.2.contains("Soon Post"));
+    // Clearing the date on a future post publishes it now.
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "post", "Clear Date", "publish", "2999-01-01T09:00", "")).await;
+    let id = db_count(&a, "SELECT id FROM posts WHERE slug='clear-date'");
+    assert_eq!(get(&a, "/clear-date", None).await.0, StatusCode::NOT_FOUND);
+    post_form(&a, &format!("/admin/posts/{id}/edit"), Some(&cookie),
+        full_body(&csrf, "post", "Clear Date", "publish", "", "")).await;
+    assert_eq!(get(&a, "/clear-date", None).await.0, StatusCode::OK);
+    // Absent publish_at field preserves the schedule (old clients/forms).
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "post", "Keep Date", "publish", "2999-01-01T09:00", "")).await;
+    let id = db_count(&a, "SELECT id FROM posts WHERE slug='keep-date'");
+    post_form(&a, &format!("/admin/posts/{id}/edit"), Some(&cookie),
+              post_body(&csrf, "Keep Date v2", "publish")).await;
+    assert_eq!(get(&a, "/keep-date", None).await.0, StatusCode::NOT_FOUND,
+               "schedule preserved when field absent");
+}
+#[tokio::test]
+async fn publish_at_validation_edges() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    for bad in ["tomorrow", "2999-13-01T09:00", "2999-02-31T09:00", "2023-02-29T09:00",
+                "2999-01-01T24:00", "2999-01-01T09:60", "2999-01-01 09:00",
+                "2999-1-1T9:00", "'; DROP TABLE posts;--", "2999-01-01T09:00:99"] {
+        assert_eq!(post_form(&a, "/admin/posts/new", Some(&cookie),
+                   full_body(&csrf, "post", "Bad Date", "publish", bad, "")).await.0,
+                   StatusCode::FORBIDDEN, "date {bad:?}");
+    }
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE title='Bad Date'"), 0);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts"), 6);
+    // Leap day in a leap year + seconds form are valid.
+    assert_eq!(post_form(&a, "/admin/posts/new", Some(&cookie),
+               full_body(&csrf, "post", "Leap", "publish", "2024-02-29T09:00:30", "")).await.0,
+               StatusCode::SEE_OTHER);
+    assert_eq!(get(&a, "/leap", None).await.0, StatusCode::OK);
+    // Invalid date on update changes nothing (and saves no revision).
+    let before = db_count(&a, "SELECT COUNT(*) FROM revisions WHERE post_id=1");
+    assert_eq!(post_form(&a, "/admin/posts/1/edit", Some(&cookie),
+               full_body(&csrf, "post", "Changed", "publish", "bogus", "")).await.0,
+               StatusCode::FORBIDDEN);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE id=1 AND title='Hello World'"), 1);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM revisions WHERE post_id=1"), before);
+}
+
+// ---------------- custom post types ----------------
+#[tokio::test]
+async fn cpt_register_entry_archive_single_rest_flow() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    assert_eq!(make_type(&a, &cookie, &csrf, "Products", "products").await, StatusCode::SEE_OTHER);
+    // Author can create entries of the type.
+    let (acookie, acsrf) = session(&a, AUTHOR);
+    let (st, h, _) = post_form(&a, "/admin/posts/new", Some(&acookie),
+        full_body(&acsrf, "products", "Crab Plush", "publish", "", "")).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(h[header::LOCATION], "/admin/posts?kind=products");
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "products", "Draft Product", "draft", "", "")).await;
+    // Archive: visible entries only, label as heading.
+    let (st, _, archive) = get(&a, "/type/products", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(archive.contains("Products") && archive.contains("Crab Plush"));
+    assert!(!archive.contains("Draft Product"));
+    // Single via both /{slug} and /type/{kind}/{slug}; wrong type 404s.
+    assert_eq!(get(&a, "/crab-plush", None).await.0, StatusCode::OK);
+    assert_eq!(get(&a, "/type/products/crab-plush", None).await.0, StatusCode::OK);
+    assert_eq!(get(&a, "/type/products/hello", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&a, "/type/nope", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&a, "/type/post", None).await.0, StatusCode::NOT_FOUND);
+    // Home excludes CPT entries; REST exposes them; posts REST does not.
+    assert!(!get(&a, "/", None).await.2.contains("Crab Plush"));
+    let rest = get(&a, "/wp-json/wp/v2/products", None).await.2;
+    assert!(rest.contains("crab-plush") && !rest.contains("draft-product"));
+    assert!(!get(&a, "/wp-json/wp/v2/posts", None).await.2.contains("crab-plush"));
+    assert_eq!(get(&a, "/wp-json/wp/v2/nope", None).await.0, StatusCode::NOT_FOUND);
+    // Admin list filtered by kind with type label; new-entry form for the type.
+    let list = get(&a, "/admin/posts?kind=products", Some(&cookie)).await.2;
+    assert!(list.contains("Crab Plush") && list.contains("Draft Product"));
+    assert!(!list.contains("Hello World"));
+    let form_page = get(&a, "/admin/posts/new?kind=products", Some(&acookie)).await.2;
+    assert!(form_page.contains(r#"name="kind" value="products""#));
+    // Unknown kind in query/form falls back to post (chunk-1 contract).
+    assert!(get(&a, "/admin/posts?kind=bogus", Some(&cookie)).await.2.contains("Hello World"));
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "bogus-kind", "Fallback Kind", "publish", "", "")).await;
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE slug='fallback-kind' AND kind='post'"), 1);
+    // Kind immutable on update even to a real CPT.
+    let id = db_count(&a, "SELECT id FROM posts WHERE slug='crab-plush'");
+    post_form(&a, &format!("/admin/posts/{id}/edit"), Some(&cookie),
+        full_body(&csrf, "post", "Crab Plush", "publish", "", "")).await;
+    assert_eq!(db_count(&a, &format!("SELECT COUNT(*) FROM posts WHERE id={id} AND kind='products'")), 1);
+}
+#[tokio::test]
+async fn cpt_slug_conflicts_reserved_and_invalid() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    for slug in ["post", "page", "posts", "pages", "admin", "search", "type",
+                 "wp-json", "uploads", "up", "menus", "comments", "types",
+                 "categories", "hello", "about"] {
+        assert_eq!(make_type(&a, &cookie, &csrf, "Label", slug).await,
+                   StatusCode::FORBIDDEN, "slug {slug} must be refused");
+    }
+    for slug in ["a", "-bad", "bad-", "a--b", "under_score", "has space",
+                 "dot.name", "🦀🦀", &"x".repeat(51)] {
+        assert_eq!(make_type(&a, &cookie, &csrf, "Label", slug).await,
+                   StatusCode::FORBIDDEN, "invalid slug {slug:?}");
+    }
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM post_types"), 0);
+    // Uppercase is normalized; duplicate (any case) refused.
+    assert_eq!(make_type(&a, &cookie, &csrf, "Products", "Products").await, StatusCode::SEE_OTHER);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM post_types WHERE slug='products'"), 1);
+    assert_eq!(make_type(&a, &cookie, &csrf, "Again", "products").await, StatusCode::FORBIDDEN);
+    assert_eq!(make_type(&a, &cookie, &csrf, "Again", "PRODUCTS").await, StatusCode::FORBIDDEN);
+    // Label validation + XSS escaping everywhere the label renders.
+    assert_eq!(make_type(&a, &cookie, &csrf, "  ", "things").await, StatusCode::FORBIDDEN);
+    assert_eq!(make_type(&a, &cookie, &csrf, &"y".repeat(101), "things").await, StatusCode::FORBIDDEN);
+    assert_eq!(make_type(&a, &cookie, &csrf, "<script>alert(3)</script>", "things").await,
+               StatusCode::SEE_OTHER);
+    assert!(!get(&a, "/admin/types", Some(&cookie)).await.2.contains("<script>alert(3)"));
+    assert!(!get(&a, "/type/things", None).await.2.contains("<script>alert(3)"));
+    assert!(!get(&a, "/admin/posts?kind=things", Some(&cookie)).await.2.contains("<script>alert(3)"));
+    // A post slug cannot shadow a CPT slug (uniquified instead).
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+              post_body(&csrf, "Products", "publish")).await;
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE slug='products'"), 0);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE slug='products-2'"), 1);
+    assert_eq!(get(&a, "/type/products", None).await.0, StatusCode::OK);
+}
+#[tokio::test]
+async fn cpt_role_matrix_and_delete_rules() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    make_type(&a, &cookie, &csrf, "Products", "products").await;
+    make_type(&a, &cookie, &csrf, "Empty", "empty-type").await;
+    for user in [EDITOR, AUTHOR] {
+        let (c, t) = session(&a, user);
+        assert_eq!(get(&a, "/admin/types", Some(&c)).await.0, StatusCode::OK,
+                   "user {user} can view types");
+        assert_eq!(make_type(&a, &c, &t, "Sneaky", "sneaky").await, StatusCode::FORBIDDEN);
+        let empty_id = db_count(&a, "SELECT id FROM post_types WHERE slug='empty-type'");
+        assert_eq!(post_form(&a, &format!("/admin/types/{empty_id}/delete"),
+                   Some(&c), form(&[("csrf",&t)])).await.0, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM post_types"), 2);
+    // Delete refused while entries exist; allowed when empty.
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "products", "Crab Plush", "publish", "", "")).await;
+    let products_id = db_count(&a, "SELECT id FROM post_types WHERE slug='products'");
+    assert_eq!(post_form(&a, &format!("/admin/types/{products_id}/delete"),
+               Some(&cookie), form(&[("csrf",&csrf)])).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM post_types WHERE slug='products'"), 1);
+    let entry_id = db_count(&a, "SELECT id FROM posts WHERE slug='crab-plush'");
+    post_form(&a, &format!("/admin/posts/{entry_id}/delete"), Some(&cookie),
+              form(&[("csrf",&csrf)])).await;
+    assert_eq!(post_form(&a, &format!("/admin/types/{products_id}/delete"),
+               Some(&cookie), form(&[("csrf",&csrf)])).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(get(&a, "/type/products", None).await.0, StatusCode::NOT_FOUND);
+    // After deletion the kind no longer validates: new entries fall back to post.
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "products", "Orphan", "publish", "", "")).await;
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE slug='orphan' AND kind='post'"), 1);
+    // Missing type delete is safe.
+    assert_eq!(post_form(&a, "/admin/types/999/delete", Some(&cookie),
+               form(&[("csrf",&csrf)])).await.0, StatusCode::SEE_OTHER);
+}
+
+// ---------------- custom fields ----------------
+#[tokio::test]
+async fn custom_fields_public_rest_private_and_replace() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "post", "Product Post", "publish", "",
+                  "price=49 EUR\ncolor=coral\n_internal_note=top secret")).await;
+    let page = get(&a, "/product-post", None).await.2;
+    assert!(page.contains("<dt>price</dt><dd>49 EUR</dd>"));
+    assert!(page.contains("<dt>color</dt><dd>coral</dd>"));
+    assert!(!page.contains("top secret") && !page.contains("_internal_note"),
+            "private meta never public");
+    let rest = get(&a, "/wp-json/wp/v2/posts", None).await.2;
+    let v: serde_json::Value = serde_json::from_str(&rest).unwrap();
+    let p = v.as_array().unwrap().iter().find(|p| p["slug"] == "product-post").unwrap();
+    assert_eq!(p["meta"]["price"], "49 EUR");
+    assert_eq!(p["meta"]["color"], "coral");
+    assert!(p["meta"].get("_internal_note").is_none(), "private meta not in REST");
+    // Admin edit form shows all fields including private.
+    let id = db_count(&a, "SELECT id FROM posts WHERE slug='product-post'");
+    let edit = get(&a, &format!("/admin/posts/{id}/edit"), Some(&cookie)).await.2;
+    assert!(edit.contains("_internal_note=top secret"));
+    // Update replaces the whole set; absent field preserves it.
+    post_form(&a, &format!("/admin/posts/{id}/edit"), Some(&cookie),
+        full_body(&csrf, "post", "Product Post", "publish", "", "price=39 EUR")).await;
+    let page = get(&a, "/product-post", None).await.2;
+    assert!(page.contains("39 EUR") && !page.contains("coral"), "meta replaced");
+    // (slug pinned: post_body's blank slug would rename it from the title)
+    let body = form(&[("csrf",&csrf),("kind","post"),("title","Product Post v2"),
+        ("slug","product-post"),("content","<p>x</p>"),("status","publish"),
+        ("categories",""),("tags","")]);
+    post_form(&a, &format!("/admin/posts/{id}/edit"), Some(&cookie), body).await;
+    assert!(get(&a, "/product-post", None).await.2.contains("39 EUR"),
+            "absent meta field preserves fields");
+    // Clearing with empty textarea removes all.
+    post_form(&a, &format!("/admin/posts/{id}/edit"), Some(&cookie),
+        full_body(&csrf, "post", "Product Post v2", "publish", "", "")).await;
+    assert_eq!(db_count(&a, &format!("SELECT COUNT(*) FROM post_meta WHERE post_id={id}")), 0);
+    // Deleting the post cascades meta.
+    post_form(&a, &format!("/admin/posts/{id}/edit"), Some(&cookie),
+        full_body(&csrf, "post", "Product Post v2", "publish", "", "x=1")).await;
+    post_form(&a, &format!("/admin/posts/{id}/delete"), Some(&cookie),
+              form(&[("csrf",&csrf)])).await;
+    assert_eq!(db_count(&a, &format!("SELECT COUNT(*) FROM post_meta WHERE post_id={id}")), 0);
+}
+#[tokio::test]
+async fn custom_fields_validation_xss_sqli() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    for meta in ["no-equals-sign", "bad key=1", "bad.key=1", "=value",
+                 &format!("{}=1", "k".repeat(65)),
+                 &format!("k={}", "v".repeat(2001)),
+                 &(0..51).map(|i| format!("k{i}=v")).collect::<Vec<_>>().join("\n")] {
+        assert_eq!(post_form(&a, "/admin/posts/new", Some(&cookie),
+                   full_body(&csrf, "post", "Meta Bad", "publish", "", meta)).await.0,
+                   StatusCode::FORBIDDEN, "meta {meta:.40}");
+    }
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE title='Meta Bad'"), 0);
+    // Values may contain '='; duplicate keys: last wins; blank lines ignored.
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "post", "Meta Ok", "publish", "",
+                  "\nformula=a=b=c\nprice=1\nprice=2\n\n")).await;
+    let page = get(&a, "/meta-ok", None).await.2;
+    assert!(page.contains("<dd>a=b=c</dd>"));
+    assert!(page.contains("<dt>price</dt><dd>2</dd>"));
+    // XSS/SQLi in values escaped/inert on single + admin edit.
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+        full_body(&csrf, "post", "Meta Xss", "publish", "",
+                  "note=<script>alert(5)</script>\ninj='; DROP TABLE posts;--")).await;
+    let page = get(&a, "/meta-xss", None).await.2;
+    assert!(!page.contains("<script>alert(5)"));
+    assert!(page.contains("&lt;script&gt;"));
+    let id = db_count(&a, "SELECT id FROM posts WHERE slug='meta-xss'");
+    assert!(!get(&a, &format!("/admin/posts/{id}/edit"), Some(&cookie)).await.2
+            .contains("<script>alert(5)"));
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE slug='meta-xss'"), 1);
+    // Author sets meta on own post, cannot touch others'.
+    let (acookie, acsrf) = session(&a, AUTHOR);
+    post_form(&a, "/admin/posts/new", Some(&acookie),
+        full_body(&acsrf, "post", "Author Meta", "publish", "", "mood=happy")).await;
+    assert!(get(&a, "/author-meta", None).await.2.contains("happy"));
+    assert_eq!(post_form(&a, "/admin/posts/1/edit", Some(&acookie),
+               full_body(&acsrf, "post", "Hijack", "publish", "", "mood=sad")).await.0,
+               StatusCode::NOT_FOUND);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM post_meta WHERE post_id=1"), 0);
+}
+
+// ---------------- chunk-2 auth/CSRF sweep + migration ----------------
+#[tokio::test]
+async fn chunk2_unauthenticated_and_csrf_sweep() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    let menu = make_menu(&a, &cookie, &csrf, "Main", true).await;
+    post_form(&a, "/admin/posts/1/edit", Some(&cookie), post_body(&csrf, "Hello v2", "publish")).await;
+    let rev = db_count(&a, "SELECT id FROM revisions WHERE post_id=1");
+    let (cc, ct) = comment_csrf(&a, "hello-v2").await;
+    submit_comment(&a, "hello-v2", &cc, &ct, "A", "a@example.com", "hi", "").await;
+    let comment = db_count(&a, "SELECT id FROM comments");
+    for uri in ["/admin/menus", "/admin/comments", "/admin/types"] {
+        let (st, h, _) = get(&a, uri, None).await;
+        assert_eq!(st, StatusCode::SEE_OTHER, "GET {uri} unauth");
+        assert_eq!(h[header::LOCATION], "/admin/login");
+    }
+    let mutations: Vec<(String, String)> = vec![
+        ("/admin/menus".into(), form(&[("csrf","x"),("name","Nope")])),
+        (format!("/admin/menus/{menu}/delete"), form(&[("csrf","x")])),
+        (format!("/admin/menus/{menu}/items"),
+         form(&[("csrf","x"),("label","Nope"),("url","/about"),("post_id",""),("position","1")])),
+        (format!("/admin/comments/{comment}/approve"), form(&[("csrf","x")])),
+        (format!("/admin/comments/{comment}/spam"), form(&[("csrf","x")])),
+        (format!("/admin/comments/{comment}/delete"), form(&[("csrf","x")])),
+        ("/admin/types".into(), form(&[("csrf","x"),("label","Nope"),("slug","nope")])),
+        ("/admin/types/1/delete".into(), form(&[("csrf","x")])),
+        (format!("/admin/posts/1/revisions/{rev}/restore"), form(&[("csrf","x")])),
+    ];
+    for (uri, body) in &mutations {
+        assert_eq!(post_form(&a, uri, None, body.clone()).await.0,
+                   StatusCode::SEE_OTHER, "unauth POST {uri}");
+        assert_eq!(post_form(&a, uri, Some(&cookie), body.clone()).await.0,
+                   StatusCode::FORBIDDEN, "bad-csrf POST {uri}");
+    }
+    // Nothing mutated.
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM menus"), 1);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM menu_items"), 0);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM comments WHERE status='pending'"), 1);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM post_types"), 0);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE id=1 AND title='Hello v2'"), 1);
+}
+#[test]
+fn migration_upgrades_chunk1_database() {
+    // Simulate a chunk-1 DB: posts without publish_at, no chunk-2 tables.
+    let c = Connection::open_in_memory().unwrap();
+    c.execute_batch(
+        "CREATE TABLE posts(id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL,
+           title TEXT NOT NULL, content TEXT NOT NULL DEFAULT '',
+           kind TEXT NOT NULL DEFAULT 'post', status TEXT NOT NULL DEFAULT 'publish',
+           author_id INTEGER, created_at TEXT, updated_at TEXT);
+         INSERT INTO posts(slug,title) VALUES('old-post','Old Post');").unwrap();
+    db::migrate(&c);
+    db::migrate(&c); // idempotent
+    for table in ["post_types", "post_meta", "menus", "menu_items", "comments", "revisions"] {
+        let n: i64 = c.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            [table], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "table {table} created");
+    }
+    let posts = db::list_posts(&c, true);
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].slug, "old-post");
+    assert!(posts[0].publish_at.is_none() && posts[0].meta.is_empty());
+    assert!(db::visible_post_by_slug(&c, "old-post").is_some());
+}
+#[test]
+fn chunk2_pure_helpers() {
+    use crate::admin::{parse_meta, parse_publish_at, valid_menu_url};
+    assert_eq!(parse_publish_at("").unwrap(), None);
+    assert_eq!(parse_publish_at("2026-12-24T09:00").unwrap().as_deref(),
+               Some("2026-12-24 09:00:00"));
+    assert_eq!(parse_publish_at("2024-02-29T23:59:59").unwrap().as_deref(),
+               Some("2024-02-29 23:59:59"));
+    for bad in ["2023-02-29T00:00", "2026-04-31T00:00", "2026-00-10T00:00",
+                "2026-01-00T00:00", "2026-01-01T00:00:60", "x", "2026-01-01"] {
+        assert!(parse_publish_at(bad).is_err(), "{bad}");
+    }
+    assert!(valid_menu_url("/about") && valid_menu_url("#x")
+        && valid_menu_url("https://example.com") && valid_menu_url("mailto:a@b.c"));
+    for bad in ["javascript:x", "//evil", "data:x", "/a b", "/a\\b", "", "http:evil"] {
+        assert!(!valid_menu_url(bad), "{bad}");
+    }
+    let meta = parse_meta("a=1\n_b=2\na=3").unwrap();
+    assert_eq!(meta.len(), 2);
+    assert_eq!(meta["a"], "3");
+    assert!(parse_meta("bad line").is_err());
+}
