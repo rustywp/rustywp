@@ -28,6 +28,9 @@ label{font-weight:800;font-size:14px}.muted{color:#8a7468}.err{background:#fdece
 .stat{font-size:36px;font-family:'Baloo 2',sans-serif;color:var(--coral)}
 .login{max-width:400px;margin:10vh auto}.media-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:14px}
 .media-grid img{width:100%;height:110px;object-fit:cover;border-radius:10px;background:#f6ece6}
+.card{overflow-x:auto}.badge{display:inline-block;background:var(--mist);border-radius:999px;padding:1px 10px;font-size:12px;font-weight:800}
+.badge.pending{background:#fde68a}.badge.approved{background:#a7f3d0}.badge.spam{background:#fecaca}.badge.scheduled{background:#bfdbfe}
+.inline{display:inline}.actions form{display:inline-block;margin-right:6px}
 "#;
 
 fn layout(title: &str, user: Option<&User>, csrf: &str, body: &str) -> Html<String> {
@@ -36,11 +39,13 @@ fn layout(title: &str, user: Option<&User>, csrf: &str, body: &str) -> Html<Stri
             r#"<a href="/admin">Dashboard</a><a href="/admin/posts?kind=post">Posts</a>
                <a href="/admin/posts?kind=page">Pages</a><a href="/admin/categories">Categories</a>
                <a href="/admin/tags">Tags</a><a href="/admin/media">Media</a>
+               <a href="/admin/comments">Comments</a><a href="/admin/types">Types</a>{}
                {}<a href="/" target="_blank">View site ↗</a><span class="spacer"></span>
                <span title="{}">{} ({})</span>
                <form method="post" action="/admin/logout" style="display:inline">
                  <input type="hidden" name="csrf" value="{csrf}">
                  <button class="btn ghost" type="submit">Log out</button></form>"#,
+            if u.can_manage_terms() { r#"<a href="/admin/menus">Menus</a>"# } else { "" },
             if u.is_admin() { r#"<a href="/admin/users">Users</a><a href="/admin/settings">Settings</a>"# } else { "" },
             esc(&u.email), esc(&u.username), esc(&u.role)),
         None => String::new(),
@@ -135,6 +140,8 @@ pub async fn dashboard(State(state): State<AppState>, headers: HeaderMap) -> Res
             ("Categories", n("SELECT COUNT(*) FROM categories")),
             ("Tags", n("SELECT COUNT(*) FROM tags")),
             ("Media", n("SELECT COUNT(*) FROM media")),
+            ("Pending comments", n("SELECT COUNT(*) FROM comments WHERE status='pending'")),
+            ("Scheduled", n("SELECT COUNT(*) FROM posts WHERE status='publish' AND publish_at > datetime('now')")),
             ("Users", n("SELECT COUNT(*) FROM users")),
         ])
     };
@@ -152,31 +159,47 @@ pub async fn dashboard(State(state): State<AppState>, headers: HeaderMap) -> Res
 // ---------- posts / pages ----------
 #[derive(Deserialize)]
 pub struct KindQuery { kind: Option<String> }
-fn kind_of(q: &KindQuery) -> String {
-    if q.kind.as_deref() == Some("page") { "page".into() } else { "post".into() }
+/// Valid kinds: post, page, or a registered custom type; anything else -> post.
+fn kind_of(state: &AppState, q: &KindQuery) -> String {
+    let k = q.kind.as_deref().unwrap_or("post");
+    let c = state.db();
+    if db::kind_exists(&c, k) { k.to_string() } else { "post".into() }
+}
+fn kind_heading(state: &AppState, kind: &str) -> String {
+    let c = state.db();
+    db::kind_label(&c, kind)
 }
 
 pub async fn list_posts(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<KindQuery>) -> Response {
     let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
-    let kind = kind_of(&q);
+    let kind = kind_of(&state, &q);
+    let heading = kind_heading(&state, &kind);
+    let now = { let c = state.db(); db::now_utc(&c) };
     let posts: Vec<Post> = {
         let c = state.db();
         db::list_posts(&c, false).into_iter()
             .filter(|p| p.kind == kind && s.user.can_edit_post(p.author_id)).collect()
     };
-    let rows: String = posts.iter().map(|p| format!(
+    let rows: String = posts.iter().map(|p| {
+        let status = p.display_status(&now);
+        let when = if status == "scheduled" {
+            format!("<br><span class=\"muted\">{}</span>", esc(p.publish_at.as_deref().unwrap_or("")))
+        } else { String::new() };
+        format!(
         r#"<tr><td><a href="/admin/posts/{}/edit"><strong>{}</strong></a><br>
-           <span class="muted">/{}</span></td><td>{}</td><td>{}</td><td>{}</td>
+           <span class="muted">/{}</span></td>
+           <td><span class="badge {status}">{status}</span>{when}</td><td>{}</td><td>{}</td>
            <td><form method="post" action="/admin/posts/{}/delete" data-confirm="Are you sure?">
              <input type="hidden" name="csrf" value="{}">
              <button class="btn danger" type="submit">Delete</button></form></td></tr>"#,
-        p.id, esc(&p.title), esc(&p.slug), esc(&p.status),
-        esc(&p.categories.join(", ")), esc(&p.tags.join(", ")), p.id, s.csrf)).collect();
-    layout(&format!("{}s", capitalize(&kind)), Some(&s.user), &s.csrf, &format!(
-        r#"<h1>{}s</h1><p><a class="btn" href="/admin/posts/new?kind={kind}">+ New {kind}</a></p>
+        p.id, esc(&p.title), esc(&p.slug),
+        esc(&p.categories.join(", ")), esc(&p.tags.join(", ")), p.id, s.csrf)
+    }).collect();
+    layout(&heading, Some(&s.user), &s.csrf, &format!(
+        r#"<h1>{}</h1><p><a class="btn" href="/admin/posts/new?kind={kind}">+ New entry</a></p>
            <div class="card"><table><tr><th>Title</th><th>Status</th><th>Categories</th><th>Tags</th><th></th></tr>
            {rows}</table>{}</div>"#,
-        capitalize(&kind),
+        esc(&heading),
         if posts.is_empty() { "<p class=\"muted\">Nothing here yet. Rusty is waiting.</p>" } else { "" }
     )).into_response()
 }
@@ -186,7 +209,7 @@ fn capitalize(s: &str) -> String {
     ch.next().map(|c| c.to_ascii_uppercase().to_string() + ch.as_str()).unwrap_or_default()
 }
 
-fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>) -> String {
+fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::Revision]) -> String {
     let (action, title, slug, content, status, cats, tags, heading) = match p {
         Some(p) => (format!("/admin/posts/{}/edit", p.id), p.title.clone(), p.slug.clone(),
                     p.content.clone(), p.status.clone(), p.categories.join(", "),
@@ -195,6 +218,26 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>) -> String {
                  "publish".into(), String::new(), String::new(), format!("New {kind}")),
     };
     let sel = |v: &str| if status == v { " selected" } else { "" };
+    let publish_at = p.and_then(|p| p.publish_at.clone()).unwrap_or_default()
+        .replace(' ', "T");
+    let publish_at = publish_at.strip_suffix(":00").unwrap_or(&publish_at).to_string();
+    let meta_text = p.map(|p| p.meta.iter().map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>().join("\n")).unwrap_or_default();
+    let rev_html = match p {
+        Some(p) if !revisions.is_empty() => {
+            let rows: String = revisions.iter().map(|r| format!(
+                r#"<tr><td>{}</td><td>{}</td><td><span class="badge {}">{}</span></td>
+                   <td><form method="post" action="/admin/posts/{}/revisions/{}/restore" data-confirm="Restore this revision?">
+                     <input type="hidden" name="csrf" value="{}">
+                     <button class="btn ghost" type="submit">Restore</button></form></td></tr>"#,
+                esc(&r.created_at), esc(&r.title), esc(&r.status), esc(&r.status),
+                p.id, r.id, s.csrf)).collect();
+            format!(r#"<div class="card"><h2>Revisions</h2>
+                <p class="muted">Previous versions, newest first. Restoring saves the current version as a revision first.</p>
+                <table><tr><th>Saved (UTC)</th><th>Title</th><th>Status</th><th></th></tr>{rows}</table></div>"#)
+        }
+        _ => String::new(),
+    };
     format!(r#"<h1>{heading}</h1><div class="card">
       <form method="post" action="{action}">
       <input type="hidden" name="csrf" value="{}"><input type="hidden" name="kind" value="{kind}">
@@ -208,26 +251,86 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>) -> String {
       <input name="categories" value="{}" placeholder="News, Rust">
       <label>Tags <span class="muted">(comma separated)</span></label>
       <input name="tags" value="{}" placeholder="cms, wasm">
+      <label>Publish at <span class="muted">(UTC, blank = immediately; future date = scheduled)</span></label>
+      <input name="publish_at" type="datetime-local" value="{}">
+      <label>Custom fields <span class="muted">(one key=value per line; keys starting with _ stay private)</span></label>
+      <textarea name="meta" rows="4" placeholder="price=49\n_internal_note=secret">{}</textarea>
       <button class="btn" type="submit">Save {kind}</button>
       <a class="btn ghost" href="/admin/posts?kind={kind}">Cancel</a>
-      </form></div>"#,
+      </form></div>{rev_html}"#,
         s.csrf, esc(&title), esc(&slug), esc(&content),
-        sel("publish"), sel("draft"), esc(&cats), esc(&tags))
+        sel("publish"), sel("draft"), esc(&cats), esc(&tags),
+        esc(&publish_at), esc(&meta_text))
 }
 
 pub async fn new_post_form(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<KindQuery>) -> Response {
     let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
-    let kind = kind_of(&q);
-    layout(&format!("New {kind}"), Some(&s.user), &s.csrf, &post_form(&s, &kind, None)).into_response()
+    let kind = kind_of(&state, &q);
+    layout(&format!("New {kind}"), Some(&s.user), &s.csrf, &post_form(&s, &kind, None, &[])).into_response()
 }
 
 #[derive(Deserialize)]
 pub struct PostForm {
     #[serde(default)] csrf: String, kind: String, title: String, slug: String, content: String,
     status: String, categories: String, tags: String,
+    /// None (field absent) preserves the stored value on update; Some("") clears.
+    #[serde(default)] publish_at: Option<String>,
+    #[serde(default)] meta: Option<String>,
 }
 
-fn clean_kind(k: &str) -> &'static str { if k == "page" { "page" } else { "post" } }
+fn clean_kind(state: &AppState, k: &str) -> String {
+    let c = state.db();
+    if db::kind_exists(&c, k) { k.to_string() } else { "post".into() }
+}
+
+/// Parse `YYYY-MM-DDTHH:MM[:SS]` (datetime-local) -> normalized UTC string.
+/// Strict calendar validation (no Feb 31 silently rolling into March).
+pub fn parse_publish_at(raw: &str) -> Result<Option<String>, Response> {
+    let raw = raw.trim();
+    if raw.is_empty() { return Ok(None); }
+    let bad = || forbidden("Publish date must look like 2026-12-24T09:00 (UTC).");
+    let (date, time) = raw.split_once('T').ok_or_else(bad)?;
+    let d: Vec<&str> = date.split('-').collect();
+    let t: Vec<&str> = time.split(':').collect();
+    if d.len() != 3 || !(2..=3).contains(&t.len()) { return Err(bad()); }
+    let num = |x: &str, len: usize| -> Option<u32> {
+        if x.len() == len && x.bytes().all(|b| b.is_ascii_digit()) { x.parse().ok() } else { None }
+    };
+    let (y, mo, da) = (num(d[0], 4), num(d[1], 2), num(d[2], 2));
+    let (h, mi) = (num(t[0], 2), num(t[1], 2));
+    let sec = if t.len() == 3 { num(t[2], 2) } else { Some(0) };
+    let (Some(y), Some(mo), Some(da), Some(h), Some(mi), Some(sec)) = (y, mo, da, h, mi, sec)
+        else { return Err(bad()) };
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&mo)
+        || da < 1 || da > days[(mo - 1) as usize] || h > 23 || mi > 59 || sec > 59 {
+        return Err(bad());
+    }
+    Ok(Some(format!("{y:04}-{mo:02}-{da:02} {h:02}:{mi:02}:{sec:02}")))
+}
+
+/// Parse custom-fields textarea: `key=value` per line. Keys are
+/// [A-Za-z0-9_-]{1,64} (leading _ = private), values capped, max 50 fields.
+pub fn parse_meta(raw: &str) -> Result<std::collections::BTreeMap<String, String>, Response> {
+    let mut out = std::collections::BTreeMap::new();
+    for line in raw.lines().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(forbidden("Custom fields must be one key=value per line."));
+        };
+        let (k, v) = (k.trim(), v.trim());
+        if k.is_empty() || k.chars().count() > 64
+            || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return Err(forbidden("Custom field keys may use letters, numbers, _ and - (max 64)."));
+        }
+        if v.chars().count() > 2000 {
+            return Err(forbidden("Custom field values are capped at 2000 characters."));
+        }
+        out.insert(k.to_string(), v.to_string());
+        if out.len() > 50 { return Err(forbidden("At most 50 custom fields.")); }
+    }
+    Ok(out)
+}
 fn clean_status(s: &str) -> &'static str { if s == "draft" { "draft" } else { "publish" } }
 
 fn validate_post(f: &PostForm) -> Result<(), Response> {
@@ -241,28 +344,38 @@ fn validate_post(f: &PostForm) -> Result<(), Response> {
 pub async fn create_post(State(state): State<AppState>, headers: HeaderMap, Form(f): Form<PostForm>) -> Response {
     let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
     if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
-    let kind = clean_kind(&f.kind);
+    let kind = clean_kind(&state, &f.kind);
     if let Err(r) = validate_post(&f) { return r; }
+    let publish_at = match parse_publish_at(f.publish_at.as_deref().unwrap_or("")) {
+        Ok(v) => v, Err(r) => return r,
+    };
+    let meta = match parse_meta(f.meta.as_deref().unwrap_or("")) {
+        Ok(v) => v, Err(r) => return r,
+    };
     {
         let c = state.db();
         let base = if f.slug.trim().is_empty() { db::slugify(&f.title) } else { db::slugify(&f.slug) };
         let slug = db::unique_slug(&c, &base, 0);
-        if c.execute("INSERT INTO posts(slug,title,content,kind,status,author_id) VALUES(?1,?2,?3,?4,?5,?6)",
-                  rusqlite::params![slug, f.title.trim(), db::sanitize_html(&f.content), kind, clean_status(&f.status), s.user.id]).is_err() {
+        if c.execute("INSERT INTO posts(slug,title,content,kind,status,author_id,publish_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                  rusqlite::params![slug, f.title.trim(), db::sanitize_html(&f.content), kind, clean_status(&f.status), s.user.id, publish_at]).is_err() {
             return forbidden("Could not save the post.");
         }
         let id = c.last_insert_rowid();
         db::assign_terms(&c, id, &f.categories, &f.tags);
+        db::set_meta(&c, id, &meta);
     }
     redirect(&format!("/admin/posts?kind={kind}"))
 }
 
 pub async fn edit_post_form(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<i64>) -> Response {
     let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
-    let post = { let c = state.db(); db::get_post(&c, id) };
+    let (post, revisions) = {
+        let c = state.db();
+        (db::get_post(&c, id), db::list_revisions(&c, id))
+    };
     match post {
         Some(p) if s.user.can_edit_post(p.author_id) =>
-            layout("Edit", Some(&s.user), &s.csrf, &post_form(&s, &p.kind.clone(), Some(&p))).into_response(),
+            layout("Edit", Some(&s.user), &s.csrf, &post_form(&s, &p.kind.clone(), Some(&p), &revisions)).into_response(),
         Some(_) => (StatusCode::NOT_FOUND, Html("<h1>404</h1>".to_string())).into_response(),
         None => (StatusCode::NOT_FOUND, Html("<h1>404</h1>".to_string())).into_response(),
     }
@@ -272,6 +385,14 @@ pub async fn update_post(State(state): State<AppState>, headers: HeaderMap, Path
     let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
     if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
     if let Err(r) = validate_post(&f) { return r; }
+    let publish_at = match &f.publish_at {
+        Some(raw) => match parse_publish_at(raw) { Ok(v) => Some(v), Err(r) => return r },
+        None => None, // absent field: preserve stored schedule
+    };
+    let meta = match &f.meta {
+        Some(raw) => match parse_meta(raw) { Ok(v) => Some(v), Err(r) => return r },
+        None => None,
+    };
     let kind;
     {
         let c = state.db();
@@ -282,11 +403,22 @@ pub async fn update_post(State(state): State<AppState>, headers: HeaderMap, Path
         kind = existing.kind.clone(); // kind is immutable; ignore the form value
         let base = if f.slug.trim().is_empty() { db::slugify(&f.title) } else { db::slugify(&f.slug) };
         let slug = db::unique_slug(&c, &base, id);
-        if c.execute("UPDATE posts SET slug=?1,title=?2,content=?3,status=?4,updated_at=datetime('now') WHERE id=?5",
-                  rusqlite::params![slug, f.title.trim(), db::sanitize_html(&f.content), clean_status(&f.status), id]).is_err() {
+        let new_title = f.title.trim().to_string();
+        let new_content = db::sanitize_html(&f.content);
+        let new_status = clean_status(&f.status);
+        let new_publish = publish_at.clone().unwrap_or_else(|| existing.publish_at.clone());
+        // Snapshot the previous version as a revision when anything changed.
+        if existing.title != new_title || existing.content != new_content
+            || existing.slug != slug || existing.status != new_status
+            || existing.publish_at != new_publish {
+            db::save_revision(&c, &existing);
+        }
+        if c.execute("UPDATE posts SET slug=?1,title=?2,content=?3,status=?4,publish_at=?5,updated_at=datetime('now') WHERE id=?6",
+                  rusqlite::params![slug, new_title, new_content, new_status, new_publish, id]).is_err() {
             return forbidden("Could not save the post.");
         }
         db::assign_terms(&c, id, &f.categories, &f.tags);
+        if let Some(meta) = &meta { db::set_meta(&c, id, meta); }
     }
     redirect(&format!("/admin/posts?kind={kind}"))
 }
@@ -589,4 +721,394 @@ pub async fn save_settings(State(state): State<AppState>, headers: HeaderMap, Fo
                ON CONFLICT(key) DO UPDATE SET value=excluded.value",
               [title]).ok();
     redirect("/admin/settings")
+}
+
+// ---------- revisions ----------
+pub async fn restore_revision(
+    State(state): State<AppState>, headers: HeaderMap,
+    Path((id, rev_id)): Path<(i64, i64)>, Form(f): Form<CsrfForm>,
+) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    let c = state.db();
+    let existing = match db::get_post(&c, id) {
+        Some(p) if s.user.can_edit_post(p.author_id) => p,
+        _ => return (StatusCode::NOT_FOUND, Html("<h1>404</h1>".to_string())).into_response(),
+    };
+    // Revision must belong to this post (no cross-post restore).
+    let rev = db::list_revisions(&c, id).into_iter().find(|r| r.id == rev_id);
+    let Some(rev) = rev else {
+        return (StatusCode::NOT_FOUND, Html("<h1>404</h1>".to_string())).into_response();
+    };
+    // Current version becomes a revision first, so restore is undoable.
+    db::save_revision(&c, &existing);
+    let slug = db::unique_slug(&c, &rev.slug, id);
+    let status = clean_status(&rev.status);
+    if c.execute(
+        "UPDATE posts SET slug=?1,title=?2,content=?3,status=?4,publish_at=?5,updated_at=datetime('now') WHERE id=?6",
+        rusqlite::params![slug, rev.title, db::sanitize_html(&rev.content), status, rev.publish_at, id],
+    ).is_err() {
+        return forbidden("Could not restore the revision.");
+    }
+    redirect(&format!("/admin/posts/{id}/edit"))
+}
+
+// ---------- menus (editor+) ----------
+fn require_menu_manager(state: &AppState, headers: &HeaderMap) -> Result<auth::Session, Response> {
+    let s = require(state, headers)?;
+    if s.user.can_manage_terms() { Ok(s) }
+    else { Err(forbidden("Only editors and admins manage menus.")) }
+}
+
+/// Custom menu URLs: relative paths, fragments, http(s)/mailto/tel only.
+/// Rejects javascript:/data:/protocol-relative/control-char tricks.
+pub fn valid_menu_url(url: &str) -> bool {
+    let url = url.trim();
+    if url.is_empty() || url.chars().count() > 500
+        || url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
+        return false;
+    }
+    if url.starts_with("//") { return false; }
+    if url.starts_with('/') || url.starts_with('#') { return true; }
+    ["https://", "http://", "mailto:", "tel:"].iter().any(|p| url.starts_with(p))
+}
+
+pub async fn menus_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let s = match require_menu_manager(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    let (menus, items, posts) = {
+        let c = state.db();
+        let mut st = c.prepare("SELECT id,name,is_primary FROM menus ORDER BY id").unwrap();
+        let menus: Vec<(i64, String, i64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap().filter_map(|x| x.ok()).collect();
+        let mut st = c.prepare(
+            "SELECT mi.id,mi.menu_id,mi.label,mi.url,mi.post_id,mi.position,p.title,p.status
+             FROM menu_items mi LEFT JOIN posts p ON p.id=mi.post_id
+             ORDER BY mi.menu_id,mi.position,mi.id").unwrap();
+        type MenuItemRow = (i64, i64, String, String, Option<i64>, i64, Option<String>, Option<String>);
+        let items: Vec<MenuItemRow> =
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,
+                                     r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
+              .unwrap().filter_map(|x| x.ok()).collect();
+        let posts = db::list_posts(&c, false);
+        (menus, items, posts)
+    };
+    let post_options: String = posts.iter().map(|p| format!(
+        r#"<option value="{}">{} ({}, {})</option>"#,
+        p.id, esc(&p.title), esc(&p.kind), esc(&p.status))).collect();
+    let mut body = format!(r#"<h1>Menus</h1>
+        <div class="card"><h2>New menu</h2>
+          <form method="post" action="/admin/menus">
+            <input type="hidden" name="csrf" value="{}">
+            <label>Name</label><input name="name" required placeholder="Main menu">
+            <label><input type="checkbox" name="is_primary" value="1" style="width:auto"> Primary (shown in site header)</label>
+            <p><button class="btn" type="submit">Create menu</button></p></form></div>"#, s.csrf);
+    for (menu_id, name, primary) in &menus {
+        let rows: String = items.iter().filter(|i| i.1 == *menu_id).map(|i| {
+            let target = match i.4 {
+                Some(_) => format!("→ {} <span class=\"muted\">({})</span>",
+                    esc(i.6.as_deref().unwrap_or("(deleted)")),
+                    esc(i.7.as_deref().unwrap_or(""))),
+                None => format!("→ {}", esc(&i.3)),
+            };
+            format!(r#"<tr><td>{}</td><td><strong>{}</strong></td><td>{target}</td>
+                <td><form method="post" action="/admin/menus/{menu_id}/items/{}/delete" data-confirm="Are you sure?">
+                  <input type="hidden" name="csrf" value="{}">
+                  <button class="btn danger" type="submit">Delete</button></form></td></tr>"#,
+                i.5, esc(&i.2), i.0, s.csrf)
+        }).collect();
+        body += &format!(r#"<div class="card"><h2>{} {}</h2>
+            <table><tr><th>Order</th><th>Label</th><th>Target</th><th></th></tr>{rows}</table>
+            <h3>Add item</h3>
+            <form method="post" action="/admin/menus/{menu_id}/items">
+              <input type="hidden" name="csrf" value="{csrf}">
+              <label>Label <span class="muted">(blank = post title)</span></label><input name="label">
+              <label>Link to post/page/entry</label>
+              <select name="post_id"><option value="">— custom URL below —</option>{post_options}</select>
+              <label>Custom URL <span class="muted">(/path, https://…, mailto:…)</span></label>
+              <input name="url" placeholder="/about">
+              <label>Order</label><input name="position" type="number" value="0">
+              <button class="btn" type="submit">Add item</button></form>
+            <form method="post" action="/admin/menus/{menu_id}/delete" data-confirm="Delete this menu and its items?">
+              <input type="hidden" name="csrf" value="{csrf}">
+              <button class="btn danger" type="submit">Delete menu</button></form></div>"#,
+            esc(name),
+            if *primary == 1 { r#"<span class="badge approved">primary</span>"# } else { "" },
+            csrf = s.csrf);
+    }
+    if menus.is_empty() {
+        body += r#"<p class="muted">No menus yet. Create one and mark it primary to show it in the header.</p>"#;
+    }
+    layout("Menus", Some(&s.user), &s.csrf, &body).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct MenuForm {
+    #[serde(default)] csrf: String, name: String,
+    #[serde(default)] is_primary: Option<String>,
+}
+
+pub async fn create_menu(State(state): State<AppState>, headers: HeaderMap, Form(f): Form<MenuForm>) -> Response {
+    let s = match require_menu_manager(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    let name = f.name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return forbidden("Menu name is required (max 100 characters).");
+    }
+    let c = state.db();
+    let primary = f.is_primary.is_some();
+    if primary { c.execute("UPDATE menus SET is_primary=0", []).ok(); }
+    if c.execute("INSERT INTO menus(name,is_primary) VALUES(?1,?2)",
+                 rusqlite::params![name, primary as i64]).is_err() {
+        return forbidden("Could not create the menu.");
+    }
+    redirect("/admin/menus")
+}
+
+pub async fn delete_menu(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<i64>, Form(f): Form<CsrfForm>) -> Response {
+    let s = match require_menu_manager(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    { let c = state.db();
+      c.execute("DELETE FROM menus WHERE id=?1", [id]).ok(); }
+    redirect("/admin/menus")
+}
+
+#[derive(Deserialize)]
+pub struct MenuItemForm {
+    #[serde(default)] csrf: String, label: String, url: String,
+    #[serde(default)] post_id: String, #[serde(default)] position: String,
+}
+
+pub async fn create_menu_item(State(state): State<AppState>, headers: HeaderMap, Path(menu_id): Path<i64>, Form(f): Form<MenuItemForm>) -> Response {
+    let s = match require_menu_manager(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    let label = f.label.trim();
+    if label.chars().count() > 100 {
+        return forbidden("Menu label is too long (max 100 characters).");
+    }
+    let position: i64 = f.position.trim().parse().unwrap_or(0).clamp(-1000, 1000);
+    let c = state.db();
+    if !c.query_row("SELECT EXISTS(SELECT 1 FROM menus WHERE id=?1)", [menu_id],
+                    |r| r.get::<_, bool>(0)).unwrap_or(false) {
+        return (StatusCode::NOT_FOUND, Html("<h1>404</h1>".to_string())).into_response();
+    }
+    let post_id: Option<i64> = if f.post_id.trim().is_empty() { None }
+        else { match f.post_id.trim().parse::<i64>() { Ok(v) => Some(v), Err(_) => return forbidden("Invalid post selection.") } };
+    let url = f.url.trim();
+    match post_id {
+        Some(pid) => {
+            if db::get_post(&c, pid).is_none() {
+                return forbidden("That post does not exist.");
+            }
+            c.execute("INSERT INTO menu_items(menu_id,label,url,post_id,position) VALUES(?1,?2,'',?3,?4)",
+                      rusqlite::params![menu_id, label, pid, position]).ok();
+        }
+        None => {
+            if label.is_empty() { return forbidden("Custom-URL items need a label."); }
+            if !valid_menu_url(url) {
+                return forbidden("URL must be a /path, https://…, http://…, mailto:… or tel:… link.");
+            }
+            c.execute("INSERT INTO menu_items(menu_id,label,url,post_id,position) VALUES(?1,?2,?3,NULL,?4)",
+                      rusqlite::params![menu_id, label, url, position]).ok();
+        }
+    }
+    redirect("/admin/menus")
+}
+
+pub async fn delete_menu_item(State(state): State<AppState>, headers: HeaderMap, Path((menu_id, item_id)): Path<(i64, i64)>, Form(f): Form<CsrfForm>) -> Response {
+    let s = match require_menu_manager(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    { let c = state.db();
+      c.execute("DELETE FROM menu_items WHERE id=?1 AND menu_id=?2",
+                rusqlite::params![item_id, menu_id]).ok(); }
+    redirect("/admin/menus")
+}
+
+// ---------- comments moderation ----------
+// Editors/admins moderate everything; authors only comments on their own posts.
+fn comment_visible_to(c: &rusqlite::Connection, user: &User, comment_id: i64) -> Option<db::Comment> {
+    let cm = c.query_row(
+        "SELECT cm.id,p.title,p.slug,cm.author_name,cm.author_email,
+                cm.body,cm.status,cm.created_at,p.author_id
+         FROM comments cm JOIN posts p ON p.id=cm.post_id WHERE cm.id=?1",
+        [comment_id],
+        |r| Ok((db::Comment {
+            id: r.get(0)?, post_title: r.get(1)?, post_slug: r.get(2)?,
+            author_name: r.get(3)?, author_email: r.get(4)?, body: r.get(5)?,
+            status: r.get(6)?, created_at: r.get(7)?,
+        }, r.get::<_, Option<i64>>(8)?))).ok()?;
+    if user.can_edit_post(cm.1) { Some(cm.0) } else { None }
+}
+
+#[derive(Deserialize)]
+pub struct StatusQuery { status: Option<String> }
+
+pub async fn comments_page(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StatusQuery>) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    let filter = match q.status.as_deref() {
+        Some("approved") => "approved", Some("spam") => "spam",
+        Some("all") => "all", _ => "pending",
+    };
+    let comments: Vec<db::Comment> = {
+        let c = state.db();
+        let mut st = c.prepare(
+            "SELECT cm.id,p.title,p.slug,cm.author_name,cm.author_email,
+                    cm.body,cm.status,cm.created_at
+             FROM comments cm JOIN posts p ON p.id=cm.post_id
+             WHERE (?1='all' OR cm.status=?1)
+               AND (?2=1 OR p.author_id=?3)
+             ORDER BY cm.id DESC LIMIT 200").unwrap();
+        st.query_map(rusqlite::params![filter, s.user.can_manage_terms() as i64, s.user.id],
+            |r| Ok(db::Comment {
+                id: r.get(0)?, post_title: r.get(1)?, post_slug: r.get(2)?,
+                author_name: r.get(3)?, author_email: r.get(4)?, body: r.get(5)?,
+                status: r.get(6)?, created_at: r.get(7)?,
+            })).unwrap().filter_map(|x| x.ok()).collect()
+    };
+    let rows: String = comments.iter().map(|cm| {
+        let action = |verb: &str, label: &str| format!(
+            r#"<form method="post" action="/admin/comments/{}/{verb}">
+                 <input type="hidden" name="csrf" value="{}">
+                 <button class="btn ghost" type="submit">{label}</button></form>"#, cm.id, s.csrf);
+        format!(r#"<tr><td><strong>{}</strong><br><span class="muted">{}</span><br>
+            <span class="muted">{}</span></td>
+            <td>{}</td>
+            <td><a href="/{}">{}</a><br><span class="badge {}">{}</span></td>
+            <td class="actions">{}{}{}</td></tr>"#,
+            esc(&cm.author_name), esc(&cm.author_email), esc(&cm.created_at),
+            esc(&cm.body).replace('\n', "<br>"),
+            esc(&cm.post_slug), esc(&cm.post_title), esc(&cm.status), esc(&cm.status),
+            if cm.status != "approved" { action("approve", "Approve") } else { String::new() },
+            if cm.status != "spam" { action("spam", "Spam") } else { String::new() },
+            action("delete", "Delete"))
+    }).collect();
+    let tabs: String = ["pending", "approved", "spam", "all"].iter().map(|t| format!(
+        r#"<a class="btn {}" href="/admin/comments?status={t}">{}</a> "#,
+        if *t == filter { "" } else { "ghost" }, capitalize(t))).collect();
+    layout("Comments", Some(&s.user), &s.csrf, &format!(
+        r#"<h1>Comments</h1><p>{tabs}</p>
+           <div class="card"><table><tr><th>Author</th><th>Comment</th><th>On</th><th>Actions</th></tr>
+           {rows}</table>{}</div>"#,
+        if comments.is_empty() { "<p class=\"muted\">No comments here. Rusty is at peace.</p>" } else { "" }
+    )).into_response()
+}
+
+fn moderate(state: &AppState, headers: &HeaderMap, id: i64, f: &CsrfForm, verb: &str) -> Response {
+    let s = match require(state, headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    let c = state.db();
+    if comment_visible_to(&c, &s.user, id).is_none() {
+        return (StatusCode::NOT_FOUND, Html("<h1>404</h1>".to_string())).into_response();
+    }
+    match verb {
+        "approve" => { c.execute("UPDATE comments SET status='approved' WHERE id=?1", [id]).ok(); }
+        "spam" => { c.execute("UPDATE comments SET status='spam' WHERE id=?1", [id]).ok(); }
+        _ => { c.execute("DELETE FROM comments WHERE id=?1", [id]).ok(); }
+    }
+    redirect("/admin/comments")
+}
+
+pub async fn approve_comment(State(st): State<AppState>, h: HeaderMap, Path(id): Path<i64>, Form(f): Form<CsrfForm>) -> Response {
+    moderate(&st, &h, id, &f, "approve")
+}
+pub async fn spam_comment(State(st): State<AppState>, h: HeaderMap, Path(id): Path<i64>, Form(f): Form<CsrfForm>) -> Response {
+    moderate(&st, &h, id, &f, "spam")
+}
+pub async fn delete_comment(State(st): State<AppState>, h: HeaderMap, Path(id): Path<i64>, Form(f): Form<CsrfForm>) -> Response {
+    moderate(&st, &h, id, &f, "delete")
+}
+
+// ---------- custom post types ----------
+pub async fn types_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    let (types, counts) = {
+        let c = state.db();
+        let types = db::list_types(&c);
+        let counts: Vec<i64> = types.iter().map(|t| c.query_row(
+            "SELECT COUNT(*) FROM posts WHERE kind=?1", [&t.slug], |r| r.get(0)).unwrap_or(0)).collect();
+        (types, counts)
+    };
+    let rows: String = types.iter().zip(&counts).map(|(t, n)| format!(
+        r#"<tr><td><strong>{}</strong></td><td class="muted">{}</td><td>{n}</td>
+           <td><a href="/admin/posts?kind={}">Entries</a> ·
+               <a href="/admin/posts/new?kind={}">+ New</a> ·
+               <a href="/type/{}" target="_blank">Archive ↗</a></td>
+           <td>{}</td></tr>"#,
+        esc(&t.label), esc(&t.slug), esc(&t.slug), esc(&t.slug), esc(&t.slug),
+        if s.user.is_admin() { format!(
+            r#"<form method="post" action="/admin/types/{}/delete" data-confirm="Delete this type?">
+                 <input type="hidden" name="csrf" value="{}">
+                 <button class="btn danger" type="submit">Delete</button></form>"#, t.id, s.csrf)
+        } else { String::new() })).collect();
+    let add_form = if s.user.is_admin() { format!(
+        r#"<div class="card"><h2>Register custom post type</h2>
+           <form method="post" action="/admin/types">
+             <input type="hidden" name="csrf" value="{}">
+             <label>Label</label><input name="label" required placeholder="Products">
+             <label>Slug <span class="muted">(lowercase letters, numbers, hyphens)</span></label>
+             <input name="slug" required placeholder="products">
+             <button class="btn" type="submit">Register type</button></form></div>"#, s.csrf)
+    } else {
+        r#"<p class="muted">Only admins register new types. You can add entries to existing ones.</p>"#.to_string()
+    };
+    layout("Post types", Some(&s.user), &s.csrf, &format!(
+        r#"<h1>Custom post types</h1>{add_form}
+           <div class="card"><table><tr><th>Label</th><th>Slug</th><th>Entries</th><th></th><th></th></tr>
+           {rows}</table>{}</div>"#,
+        if types.is_empty() { "<p class=\"muted\">No custom types yet — just posts and pages.</p>" } else { "" }
+    )).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct TypeForm { #[serde(default)] csrf: String, label: String, slug: String }
+
+pub async fn create_type(State(state): State<AppState>, headers: HeaderMap, Form(f): Form<TypeForm>) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    if !s.user.is_admin() { return forbidden("Only admins register post types."); }
+    let label = f.label.trim();
+    let slug = f.slug.trim().to_ascii_lowercase();
+    if label.is_empty() || label.chars().count() > 100 {
+        return forbidden("Label is required (max 100 characters).");
+    }
+    let valid_slug = (2..=50).contains(&slug.len())
+        && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !slug.starts_with('-') && !slug.ends_with('-') && !slug.contains("--");
+    if !valid_slug {
+        return forbidden("Slug must be 2-50 chars: lowercase letters, numbers, single hyphens.");
+    }
+    if db::is_reserved_slug(&slug) {
+        return forbidden("That slug is reserved by RustyWP routes.");
+    }
+    let c = state.db();
+    if db::kind_exists(&c, &slug) {
+        return forbidden("That post type already exists.");
+    }
+    // Avoid ambiguity with an existing post/page slug at /{slug}.
+    if c.query_row("SELECT EXISTS(SELECT 1 FROM posts WHERE slug=?1)", [&slug],
+                   |r| r.get::<_, bool>(0)).unwrap_or(false) {
+        return forbidden("A post or page already uses that slug.");
+    }
+    if c.execute("INSERT INTO post_types(slug,label) VALUES(?1,?2)",
+                 rusqlite::params![slug, label]).is_err() {
+        return forbidden("Could not register the type.");
+    }
+    redirect("/admin/types")
+}
+
+pub async fn delete_type(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<i64>, Form(f): Form<CsrfForm>) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    if !s.user.is_admin() { return forbidden("Only admins delete post types."); }
+    let c = state.db();
+    let slug: Option<String> = c.query_row(
+        "SELECT slug FROM post_types WHERE id=?1", [id], |r| r.get(0)).ok();
+    if let Some(slug) = slug {
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM posts WHERE kind=?1", [&slug],
+                                 |r| r.get(0)).unwrap_or(0);
+        if n > 0 {
+            return forbidden("This type still has entries. Delete or move them first.");
+        }
+        c.execute("DELETE FROM post_types WHERE id=?1", [id]).ok();
+    }
+    redirect("/admin/types")
 }
