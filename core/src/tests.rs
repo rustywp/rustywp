@@ -23,6 +23,7 @@ struct App {
     state: db::AppState,
     uploads: PathBuf,
     themes: PathBuf,
+    plugins: PathBuf,
 }
 
 fn app() -> App {
@@ -30,6 +31,8 @@ fn app() -> App {
     std::fs::create_dir_all(&uploads).unwrap();
     let themes = std::env::temp_dir().join(format!("rustywp-themes-{}", &auth::random_token()[..12]));
     std::fs::create_dir_all(&themes).unwrap();
+    let plugins = std::env::temp_dir().join(format!("rustywp-plugins-{}", &auth::random_token()[..12]));
+    std::fs::create_dir_all(&plugins).unwrap();
     let c = Connection::open_in_memory().unwrap();
     db::migrate(&c);
     c.execute("INSERT INTO settings(key,value) VALUES('site_title','Test Site')", []).unwrap();
@@ -51,12 +54,12 @@ fn app() -> App {
                   rusqlite::params![slug,title,kind,status,author]).unwrap();
     }
     db::assign_terms(&c, 1, "News", "cms");
-    let state = db::AppState { db: Arc::new(Mutex::new(c)), uploads: uploads.clone(), themes: themes.clone() };
-    App { router: router(state.clone()), state, uploads, themes }
+    let state = db::AppState { db: Arc::new(Mutex::new(c)), uploads: uploads.clone(), themes: themes.clone(), plugins: plugins.clone() };
+    App { router: router(state.clone()), state, uploads, themes, plugins }
 }
 
 impl Drop for App {
-    fn drop(&mut self) { std::fs::remove_dir_all(&self.uploads).ok(); std::fs::remove_dir_all(&self.themes).ok(); }
+    fn drop(&mut self) { std::fs::remove_dir_all(&self.uploads).ok(); std::fs::remove_dir_all(&self.themes).ok(); std::fs::remove_dir_all(&self.plugins).ok(); }
 }
 
 /// Direct session (bypasses password login) -> (cookie header, csrf).
@@ -2433,4 +2436,447 @@ async fn hostile_templates_are_bounded() {
     assert_eq!(upload_theme(&a, &cookie, &csrf, &zip).await.0, StatusCode::SEE_OTHER);
     assert_eq!(std::fs::read_to_string(a.themes.join("evil/templates/home.html")).unwrap(),
                "BAD!");
+}
+
+// ---------------- chunk 4: WASM plugins ----------------
+use crate::plugin;
+
+fn wat_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Hand-built guest module: bump allocator + hook that optionally makes one
+/// host_call (request JSON in data segment) and returns either the host
+/// response or a fixed output string.
+fn guest_wasm(request: Option<&str>, output: Option<&str>) -> Vec<u8> {
+    let req = request.unwrap_or("");
+    let out = output.unwrap_or("");
+    let hook_body = if request.is_some() {
+        format!(r#"(call $host (i32.const 0) (i32.const {}) (local.get $out) (local.get $cap))"#,
+                req.len())
+    } else if output.is_some() {
+        format!(r#"(memory.copy (local.get $out) (i32.const 4096) (i32.const {n})) (i32.const {n})"#,
+                n = out.len())
+    } else {
+        "(i32.const 0)".to_string()
+    };
+    let wat = format!(r#"(module
+      (import "rustywp" "host_call" (func $host (param i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 2)
+      (global $next (mut i32) (i32.const 8192))
+      (func (export "alloc") (param $len i32) (result i32)
+        (local $p i32)
+        (local.set $p (global.get $next))
+        (global.set $next (i32.add (global.get $next)
+          (i32.and (i32.add (local.get $len) (i32.const 7)) (i32.const -8))))
+        (local.get $p))
+      (data (i32.const 0) "{}")
+      (data (i32.const 4096) "{}")
+      (func (export "hook") (param i32 i32) (param $out i32) (param $cap i32) (result i32)
+        {hook_body}))"#, wat_escape(req), wat_escape(out));
+    wat::parse_str(&wat).unwrap()
+}
+
+fn guest_raw(wat: &str) -> Vec<u8> { wat::parse_str(wat).unwrap() }
+
+fn manifest_with(perms: &[&str]) -> plugin::Manifest {
+    let list = perms.iter().map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join(",");
+    let domains = if perms.contains(&"http_fetch") {
+        "\nhttp_domains = [\"example.com\", \"127.0.0.1\"]"
+    } else { "" };
+    plugin::parse_manifest(
+        &format!("name = \"Test\"\nslug = \"test\"\npermissions = [{list}]{domains}"),
+        "test").unwrap()
+}
+
+fn run_guest(a: &App, perms: &[&str], request: &str) -> String {
+    let bytes = guest_wasm(Some(request), None);
+    plugin::run_module(&a.state, "test", &manifest_with(perms), &bytes,
+                       "post_published", &serde_json::json!({}))
+        .unwrap().unwrap_or_default()
+}
+
+fn write_plugin(a: &App, slug: &str, manifest: &str, wasm: &[u8]) {
+    let dir = a.plugins.join(slug);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
+    std::fs::write(dir.join("plugin.wasm"), wasm).unwrap();
+}
+
+fn plugin_manifest(name: &str, perms: &[&str]) -> String {
+    let list = perms.iter().map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join(",");
+    format!("name = \"{name}\"\nversion = \"1.0.0\"\nauthor = \"Tester\"\ndescription = \"d\"\npermissions = [{list}]\n")
+}
+
+#[test]
+fn plugin_manifest_validation() {
+    assert!(plugin::parse_manifest("name=\"X\"", "x").is_ok());
+    for (text, why) in [
+        ("", "missing name"),
+        ("name=\"\"", "empty name"),
+        ("name=\"X\"\nslug=\"other\"", "slug mismatch"),
+        ("name=\"X\"\npermissions=[\"root\"]", "unknown permission"),
+        ("name=\"X\"\npermissions=[\"settings\",\"settings\"]", "duplicate permission"),
+        ("name=\"X\"\nhooks=[\"explode\"]", "unknown hook"),
+        ("name=\"X\"\npermissions=[\"http_fetch\"]", "http without domains"),
+        ("name=\"X\"\npermissions=[\"http_fetch\"]\nhttp_domains=[\"EXAMPLE.com\"]", "uppercase domain"),
+        ("name=\"X\"\npermissions=[\"http_fetch\"]\nhttp_domains=[\"*.example.com\"]", "wildcard domain"),
+        ("name=\"X\"\npermissions=[\"http_fetch\"]\nhttp_domains=[\"nodot\"]", "domain without dot"),
+        ("name = [", "broken toml"),
+    ] {
+        assert!(plugin::parse_manifest(text, "x").is_err(), "{why} must be rejected");
+    }
+    assert!(plugin::parse_manifest(
+        "name=\"X\"\npermissions=[\"http_fetch\"]\nhttp_domains=[\"api.example.com\"]", "x").is_ok());
+    assert!(!plugin::valid_plugin_slug("../evil"));
+    assert!(!plugin::valid_plugin_slug("UPPER"));
+    assert!(plugin::valid_plugin_slug("hello-rusty_2"));
+}
+
+#[tokio::test]
+async fn plugin_host_permission_matrix() {
+    let a = app();
+    // Every gated method denied without its permission.
+    for (req, perm) in [
+        (r#"{"method":"get_posts","params":{}}"#, "read_posts"),
+        (r#"{"method":"create_post","params":{"title":"T","content":"x"}}"#, "write_posts"),
+        (r#"{"method":"list_media","params":{}}"#, "read_media"),
+        (r#"{"method":"send_email","params":{"to":"a@b.co","subject":"s","body":"b"}}"#, "send_email"),
+        (r#"{"method":"http_fetch","params":{"url":"http://example.com/"}}"#, "http_fetch"),
+        (r#"{"method":"get_setting","params":{"key":"k"}}"#, "settings"),
+        (r#"{"method":"set_setting","params":{"key":"k","value":"v"}}"#, "settings"),
+    ] {
+        let resp = run_guest(&a, &[], req);
+        assert!(resp.contains("permission denied") && resp.contains(perm),
+                "{perm} must be denied, got {resp}");
+    }
+    // log needs no permission; unknown methods error, never trap.
+    assert!(run_guest(&a, &[], r#"{"method":"log","params":{"message":"hi"}}"#).contains("\"ok\":true"));
+    assert!(run_guest(&a, &[], r#"{"method":"drop_tables","params":{}}"#).contains("unknown host method"));
+    assert!(run_guest(&a, &[], "not json").contains("unknown host method"));
+    // Denied create_post created nothing.
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE title='T'"), 0);
+}
+
+#[tokio::test]
+async fn plugin_host_allowed_methods_and_limits() {
+    let a = app();
+    // get_posts: published only, drafts never leak.
+    let resp = run_guest(&a, &["read_posts"], r#"{"method":"get_posts","params":{"limit":50}}"#);
+    assert!(resp.contains("Hello World"), "{resp}");
+    assert!(!resp.contains("Secret Draft"), "draft leaked: {resp}");
+    // create_post: always draft, content sanitized, even if plugin begs.
+    let resp = run_guest(&a, &["write_posts"],
+        r#"{"method":"create_post","params":{"title":"Plugin Post","content":"<p>ok</p><script>alert(1)</script>","status":"publish"}}"#);
+    assert!(resp.contains("\"status\":\"draft\""), "{resp}");
+    let (status, content): (String, String) = a.state.db().query_row(
+        "SELECT status,content FROM posts WHERE title='Plugin Post'", [],
+        |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(status, "draft");
+    assert!(!content.contains("<script"), "plugin content not sanitized: {content}");
+    // Empty/oversize title rejected.
+    assert!(run_guest(&a, &["write_posts"],
+        r#"{"method":"create_post","params":{"title":"","content":"x"}}"#).contains("\"ok\":false"));
+    // list_media + send_email queue + validation.
+    a.state.db().execute(
+        "INSERT INTO media(filename,original_name,mime,size) VALUES('x.png','x.png','image/png',10)",
+        []).unwrap();
+    assert!(run_guest(&a, &["read_media"], r#"{"method":"list_media","params":{}}"#)
+        .contains("/uploads/x.png"));
+    assert!(run_guest(&a, &["send_email"],
+        r#"{"method":"send_email","params":{"to":"a@b.co","subject":"Hi","body":"yo"}}"#)
+        .contains("\"queued\":true"));
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM plugin_outbox"), 1);
+    assert!(run_guest(&a, &["send_email"],
+        r#"{"method":"send_email","params":{"to":"not-an-email","subject":"Hi","body":"yo"}}"#)
+        .contains("\"ok\":false"));
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM plugin_outbox"), 1);
+}
+
+#[tokio::test]
+async fn plugin_settings_namespace_escape() {
+    let a = app();
+    // Plugin sets key "site_title": core setting must not change.
+    run_guest(&a, &["settings"],
+        r#"{"method":"set_setting","params":{"key":"site_title","value":"HACKED"}}"#);
+    assert_eq!(db::site_title(&a.state.db()), "Test Site");
+    // It reads back its own namespaced value.
+    let resp = run_guest(&a, &["settings"],
+        r#"{"method":"get_setting","params":{"key":"site_title"}}"#);
+    assert!(resp.contains("HACKED"), "{resp}");
+    // Traversal-ish keys rejected.
+    for key in ["../site_title", "plugin:other:k", "UPPER", "a b", ""] {
+        let req = format!(r#"{{"method":"get_setting","params":{{"key":"{key}"}}}}"#);
+        assert!(run_guest(&a, &["settings"], &req).contains("\"ok\":false"), "key {key}");
+    }
+    // Another plugin (different slug) cannot see it.
+    let bytes = guest_wasm(Some(r#"{"method":"get_setting","params":{"key":"site_title"}}"#), None);
+    let resp = plugin::run_module(&a.state, "other", &manifest_with(&["settings"]),
+        &bytes, "post_published", &serde_json::json!({})).unwrap().unwrap();
+    assert!(resp.contains("\"value\":null"), "cross-plugin leak: {resp}");
+}
+
+#[tokio::test]
+async fn plugin_http_fetch_guards() {
+    let a = app();
+    // Non-allowlisted domain, https, and loopback resolution all refused
+    // before/without any successful fetch.
+    for (url, needle) in [
+        ("http://evil.example.net/", "not in this plugin's http_domains"),
+        ("https://example.com/", "https fetch is not supported"),
+        ("http://127.0.0.1/admin", "private/loopback"),
+        ("http://user@example.com/", "invalid url"),
+        ("file:///etc/passwd", "must start with http://"),
+    ] {
+        let req = format!(r#"{{"method":"http_fetch","params":{{"url":"{url}"}}}}"#);
+        let resp = run_guest(&a, &["http_fetch"], &req);
+        assert!(resp.contains("\"ok\":false") && resp.contains(needle),
+                "{url}: {resp}");
+    }
+}
+
+#[tokio::test]
+async fn plugin_sandbox_kills_loops_bombs_and_crashes() {
+    let a = app();
+    let m = manifest_with(&[]);
+    let base = |body: &str| guest_raw(&format!(r#"(module
+        (memory (export "memory") 2)
+        (global $next (mut i32) (i32.const 8192))
+        (func (export "alloc") (param $len i32) (result i32)
+          (local $p i32) (local.set $p (global.get $next))
+          (global.set $next (i32.add (global.get $next) (local.get $len)))
+          (local.get $p))
+        (func (export "hook") (param i32 i32 i32 i32) (result i32) {body}))"#));
+    // Infinite loop -> fuel exhaustion, returns Err quickly.
+    let err = plugin::run_module(&a.state, "test", &m,
+        &base("(loop (br 0)) (i32.const 0)"), "page_render", &serde_json::json!({}))
+        .unwrap_err();
+    assert!(err.contains("trapped"), "{err}");
+    // Memory bomb: grow far past 16 MB, then trap on failure.
+    let err = plugin::run_module(&a.state, "test", &m,
+        &base("(if (i32.eq (memory.grow (i32.const 10000)) (i32.const -1)) (then unreachable)) (i32.const 0)"),
+        "page_render", &serde_json::json!({})).unwrap_err();
+    assert!(err.contains("trapped"), "{err}");
+    // Plain crash.
+    assert!(plugin::run_module(&a.state, "test", &m,
+        &base("unreachable"), "page_render", &serde_json::json!({})).is_err());
+    // Bad alloc pointer / oversize output claim.
+    let bad_alloc = guest_raw(r#"(module (memory (export "memory") 1)
+        (func (export "alloc") (param i32) (result i32) (i32.const -1))
+        (func (export "hook") (param i32 i32 i32 i32) (result i32) (i32.const 0)))"#);
+    assert!(plugin::run_module(&a.state, "test", &m, &bad_alloc,
+        "page_render", &serde_json::json!({})).is_err());
+    assert!(plugin::run_module(&a.state, "test", &m,
+        &base("(i32.const 999999)"), "page_render", &serde_json::json!({})).is_err());
+    // Invalid wasm / missing exports / WASI import rejected at compile.
+    assert!(plugin::run_module(&a.state, "test", &m, b"not wasm at all",
+        "page_render", &serde_json::json!({})).is_err());
+    assert!(plugin::run_module(&a.state, "test", &m,
+        &guest_raw("(module (memory (export \"memory\") 1))"),
+        "page_render", &serde_json::json!({})).is_err());
+    let wasi = guest_raw(r#"(module
+        (import "wasi_snapshot_preview1" "fd_write" (func (param i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (func (export "alloc") (param i32) (result i32) (i32.const 0))
+        (func (export "hook") (param i32 i32 i32 i32) (result i32) (i32.const 0)))"#);
+    let err = plugin::run_module(&a.state, "test", &m, &wasi,
+        "page_render", &serde_json::json!({})).unwrap_err();
+    assert!(err.contains("does not provide"), "{err}");
+}
+
+#[tokio::test]
+async fn plugin_crash_isolation_and_page_render_sanitized() {
+    let a = app();
+    // Crashing plugin + XSS plugin + good plugin, all active.
+    write_plugin(&a, "aaa-crash", &plugin_manifest("Crash", &[]),
+        &guest_raw(r#"(module (memory (export "memory") 1)
+            (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+            (func (export "hook") (param i32 i32 i32 i32) (result i32) unreachable))"#));
+    write_plugin(&a, "bbb-xss", &plugin_manifest("XSS", &[]),
+        &guest_wasm(None, Some("<p>hi</p><script>alert(1)</script><img src=x onerror=alert(2)>")));
+    for slug in ["aaa-crash", "bbb-xss"] {
+        plugin::set_active(&a.state, slug, true).unwrap();
+    }
+    // Public page still renders; plugin HTML present but sanitized; error logged.
+    let (status, _, body) = get(&a, "/hello", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("<p>hi</p>"), "plugin output missing");
+    assert!(!body.contains("<script>alert"), "plugin script reached page");
+    assert!(!body.contains("onerror"), "plugin handler reached page");
+    assert_eq!(db_count(&a,
+        "SELECT COUNT(*) FROM plugin_logs WHERE slug='aaa-crash' AND level='error'"), 1);
+    // Deactivated plugin no longer runs.
+    plugin::set_active(&a.state, "bbb-xss", false).unwrap();
+    let (_, _, body) = get(&a, "/hello", None).await;
+    assert!(!body.contains("<p>hi</p>"));
+}
+
+#[tokio::test]
+async fn plugin_hooks_fire_on_publish_and_comment_only() {
+    let a = app();
+    write_plugin(&a, "logger",
+        "name = \"Logger\"\npermissions = []\nhooks = [\"post_published\", \"comment_submitted\"]\n",
+        &guest_wasm(Some(r#"{"method":"log","params":{"message":"hook fired"}}"#), None));
+    plugin::set_active(&a.state, "logger", true).unwrap();
+    let (cookie, csrf) = session(&a, ADMIN);
+    // Draft: no post_published. Publish: fires once. Edit while published: no refire.
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+              post_body(&csrf, "Draft One", "draft")).await;
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM plugin_logs WHERE slug='logger'"), 0);
+    post_form(&a, "/admin/posts/new", Some(&cookie),
+              post_body(&csrf, "Live One", "publish")).await;
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM plugin_logs WHERE slug='logger'"), 1);
+    // Comment submit fires comment_submitted (same log message).
+    let (_, headers, body) = get(&a, "/hello", None).await;
+    let set_cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap().to_string();
+    let token = set_cookie.split('=').nth(1).unwrap().split(';').next().unwrap();
+    assert!(body.contains("comment"), "comment form expected");
+    let form = form(&[("csrf", token), ("author_name", "N"), ("author_email", "n@e.co"),
+                      ("body", "hello"), ("website", "")]);
+    let (status, _, _) = call(&a, Method::POST, "/hello/comments",
+        Some(&format!("rustywp_comment_csrf={token}")),
+        Some(("application/x-www-form-urlencoded".into(), form.into_bytes()))).await;
+    assert!(status.is_redirection(), "{status}");
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM plugin_logs WHERE slug='logger'"), 2);
+}
+
+#[tokio::test]
+async fn plugin_admin_role_csrf_matrix() {
+    let a = app();
+    write_plugin(&a, "hello-rusty", &plugin_manifest("Hello", &["settings"]),
+                 &guest_wasm(None, Some("<p>x</p>")));
+    // Unauthenticated -> login redirect; editor/author -> 403 everywhere.
+    assert_eq!(get(&a, "/admin/plugins", None).await.0, StatusCode::SEE_OTHER);
+    for user in [EDITOR, AUTHOR] {
+        let (cookie, csrf) = session(&a, user);
+        assert_eq!(get(&a, "/admin/plugins", Some(&cookie)).await.0, StatusCode::FORBIDDEN);
+        for uri in ["/admin/plugins/hello-rusty/activate",
+                    "/admin/plugins/hello-rusty/deactivate"] {
+            assert_eq!(post_form(&a, uri, Some(&cookie),
+                                 form(&[("csrf", &csrf)])).await.0,
+                       StatusCode::FORBIDDEN, "{uri} user {user}");
+        }
+        let zip = zip_bytes(&[("plugin.toml", plugin_manifest("Z", &[]).as_bytes()),
+                              ("plugin.wasm", &guest_wasm(None, None))]);
+        assert_eq!(call(&a, Method::POST, "/admin/plugins/upload", Some(&cookie),
+                         Some(multipart(&csrf, "z.zip", "application/zip", &zip))).await.0,
+                   StatusCode::FORBIDDEN);
+    }
+    assert!(!a.plugins.join("z").exists());
+    // Admin: bad CSRF no mutation, good CSRF activates/deactivates.
+    let (cookie, csrf) = session(&a, ADMIN);
+    let (status, _, body) = get(&a, "/admin/plugins", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Hello") && body.contains("settings"), "permissions shown");
+    assert_eq!(post_form(&a, "/admin/plugins/hello-rusty/activate", Some(&cookie),
+                         form(&[("csrf", "wrong")])).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM plugin_state WHERE active=1"), 0);
+    assert_eq!(post_form(&a, "/admin/plugins/hello-rusty/activate", Some(&cookie),
+                         form(&[("csrf", &csrf)])).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM plugin_state WHERE slug='hello-rusty' AND active=1"), 1);
+    assert_eq!(post_form(&a, "/admin/plugins/hello-rusty/deactivate", Some(&cookie),
+                         form(&[("csrf", &csrf)])).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM plugin_state WHERE active=1"), 0);
+    // Activating a missing/invalid plugin fails cleanly.
+    assert_eq!(post_form(&a, "/admin/plugins/nope/activate", Some(&cookie),
+                         form(&[("csrf", &csrf)])).await.0, StatusCode::FORBIDDEN);
+    write_plugin(&a, "broken", "name = \"Broken\"\n", b"not wasm");
+    assert_eq!(post_form(&a, "/admin/plugins/broken/activate", Some(&cookie),
+                         form(&[("csrf", &csrf)])).await.0, StatusCode::FORBIDDEN);
+    let (_, _, body) = get(&a, "/admin/plugins", Some(&cookie)).await;
+    assert!(body.contains("Broken") && body.contains("not a WebAssembly"),
+            "invalid plugin listed with error");
+}
+
+#[tokio::test]
+async fn plugin_zip_install_attacks() {
+    let a = app();
+    let good_wasm = guest_wasm(None, Some("<p>zip plugin</p>"));
+    let good_manifest = plugin_manifest("Zippy", &[]);
+    // Root layout and folder layout both install, inactive by default.
+    let zip = zip_bytes(&[("plugin.toml", good_manifest.as_bytes()),
+                          ("plugin.wasm", &good_wasm)]);
+    assert_eq!(plugin::install_zip(&a.plugins, &zip).unwrap(), "zippy");
+    assert!(plugin::discover(&a.state).iter().any(|p| p.slug == "zippy" && !p.active));
+    let zip2 = zip_bytes(&[("foldery/plugin.toml", plugin_manifest("Foldery", &[]).as_bytes()),
+                           ("foldery/plugin.wasm", &good_wasm),
+                           ("foldery/README.md", b"hi")]);
+    assert_eq!(plugin::install_zip(&a.plugins, &zip2).unwrap(), "foldery");
+    // Existing slug never overwritten.
+    assert!(plugin::install_zip(&a.plugins, &zip).is_err());
+    // Attacks and junk.
+    for (entries, why) in [
+        (vec![("../evil/plugin.toml", good_manifest.as_bytes()),
+              ("../evil/plugin.wasm", &good_wasm)], "traversal"),
+        (vec![("plugin.toml", good_manifest.as_bytes()),
+              ("plugin.wasm", &good_wasm),
+              ("shell.php", b"<?php evil")], "disallowed file"),
+        (vec![("plugin.toml", b"name=\"X\"\npermissions=[\"root\"]".as_slice()),
+              ("plugin.wasm", &good_wasm)], "bad permission"),
+        (vec![("plugin.toml", plugin_manifest("BadWasm", &[]).as_bytes()),
+              ("plugin.wasm", b"definitely not wasm")], "bad wasm magic"),
+        (vec![("plugin.toml", plugin_manifest("NoWasm", &[]).as_bytes())], "missing wasm"),
+        (vec![("plugin.wasm", &good_wasm)], "missing manifest"),
+        (vec![("a/plugin.toml", good_manifest.as_bytes()),
+              ("b/plugin.wasm", &good_wasm)], "two folders"),
+    ] {
+        let zip = zip_bytes(&entries);
+        assert!(plugin::install_zip(&a.plugins, &zip).is_err(), "{why} must be rejected");
+    }
+    // Symlink entry rejected.
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    use std::io::Write as _;
+    let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o777);
+    w.add_symlink("linky/plugin.toml", "/etc/passwd", opts).unwrap();
+    w.start_file("linky/plugin.wasm", zip::write::SimpleFileOptions::default()).unwrap();
+    w.write_all(&good_wasm).unwrap();
+    let zip = w.finish().unwrap().into_inner();
+    assert!(plugin::install_zip(&a.plugins, &zip).is_err(), "symlink must be rejected");
+    // Nothing partial left behind.
+    let leftovers: Vec<_> = std::fs::read_dir(&a.plugins).unwrap().flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with(".install-")).collect();
+    assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
+    // Upload through admin installs; bad CSRF installs nothing.
+    let (cookie, csrf) = session(&a, ADMIN);
+    let zip = zip_bytes(&[("uppy/plugin.toml", plugin_manifest("Uppy", &[]).as_bytes()),
+                          ("uppy/plugin.wasm", &good_wasm)]);
+    assert_eq!(call(&a, Method::POST, "/admin/plugins/upload", Some(&cookie),
+                     Some(multipart("wrong", "u.zip", "application/zip", &zip))).await.0,
+               StatusCode::FORBIDDEN);
+    assert!(!a.plugins.join("uppy").exists());
+    assert_eq!(call(&a, Method::POST, "/admin/plugins/upload", Some(&cookie),
+                     Some(multipart(&csrf, "u.zip", "application/zip", &zip))).await.0,
+               StatusCode::SEE_OTHER);
+    assert!(a.plugins.join("uppy/plugin.wasm").exists());
+}
+
+#[tokio::test]
+async fn plugin_discovery_symlinks_and_invalid() {
+    let a = app();
+    write_plugin(&a, "fine", &plugin_manifest("Fine", &[]), &guest_wasm(None, None));
+    std::fs::create_dir_all(a.plugins.join("empty")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(a.plugins.join("fine"), a.plugins.join("linky")).unwrap();
+    let found = plugin::discover(&a.state);
+    assert!(found.iter().any(|p| p.slug == "fine" && p.is_valid()));
+    assert!(found.iter().any(|p| p.slug == "empty" && !p.is_valid()));
+    #[cfg(unix)]
+    assert!(found.iter().any(|p| p.slug == "linky" && !p.is_valid()));
+}
+
+#[tokio::test]
+async fn example_hello_rusty_plugin_works() {
+    let a = app();
+    let wasm = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"),
+                                      "/examples/hello-rusty/plugin.wasm"))
+        .expect("prebuilt example plugin.wasm must be committed");
+    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"),
+                                      "/examples/hello-rusty/plugin.toml")).unwrap();
+    write_plugin(&a, "hello-rusty", &manifest, &wasm);
+    plugin::set_active(&a.state, "hello-rusty", true).unwrap();
+    let (_, _, body) = get(&a, "/hello", None).await;
+    assert!(body.contains("Hello from the Hello Rusty plugin (view #1)"), "{body:.500}");
+    let (_, _, body) = get(&a, "/hello", None).await;
+    assert!(body.contains("view #2"), "settings counter must persist");
 }

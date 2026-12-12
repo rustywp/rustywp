@@ -2,6 +2,7 @@
 //! users, settings. Brand: coral #FF6B4A / ink #2B211F, Baloo 2 + Nunito.
 use crate::auth;
 use crate::db::{self, esc, AppState, Post, User};
+use crate::plugin;
 use crate::theme;
 use axum::{
     extract::{Form, Multipart, Path, Query, State},
@@ -353,6 +354,7 @@ pub async fn create_post(State(state): State<AppState>, headers: HeaderMap, Form
     let meta = match parse_meta(f.meta.as_deref().unwrap_or("")) {
         Ok(v) => v, Err(r) => return r,
     };
+    let published_event;
     {
         let c = state.db();
         let base = if f.slug.trim().is_empty() { db::slugify(&f.title) } else { db::slugify(&f.slug) };
@@ -364,6 +366,14 @@ pub async fn create_post(State(state): State<AppState>, headers: HeaderMap, Form
         let id = c.last_insert_rowid();
         db::assign_terms(&c, id, &f.categories, &f.tags);
         db::set_meta(&c, id, &meta);
+        let now = db::now_utc(&c);
+        published_event = (clean_status(&f.status) == "publish"
+            && publish_at.as_deref().is_none_or(|d| d <= now.as_str()))
+            .then(|| serde_json::json!({"post": {"id": id, "slug": slug,
+                "title": f.title.trim(), "kind": kind}}));
+    }
+    if let Some(payload) = published_event {
+        plugin::fire_hook(&state, "post_published", payload);
     }
     redirect(&format!("/admin/posts?kind={kind}"))
 }
@@ -395,6 +405,7 @@ pub async fn update_post(State(state): State<AppState>, headers: HeaderMap, Path
         None => None,
     };
     let kind;
+    let published_event;
     {
         let c = state.db();
         let existing = match db::get_post(&c, id) {
@@ -420,6 +431,17 @@ pub async fn update_post(State(state): State<AppState>, headers: HeaderMap, Path
         }
         db::assign_terms(&c, id, &f.categories, &f.tags);
         if let Some(meta) = &meta { db::set_meta(&c, id, meta); }
+        let now = db::now_utc(&c);
+        let was_visible = existing.status == "publish"
+            && existing.publish_at.as_deref().is_none_or(|d| d <= now.as_str());
+        let is_visible = new_status == "publish"
+            && new_publish.as_deref().is_none_or(|d| d <= now.as_str());
+        published_event = (!was_visible && is_visible)
+            .then(|| serde_json::json!({"post": {"id": id, "slug": slug,
+                "title": new_title, "kind": kind}}));
+    }
+    if let Some(payload) = published_event {
+        plugin::fire_hook(&state, "post_published", payload);
     }
     redirect(&format!("/admin/posts?kind={kind}"))
 }
@@ -1116,7 +1138,7 @@ pub async fn delete_type(State(state): State<AppState>, headers: HeaderMap, Path
 fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<auth::Session, Response> {
     let s = require(state, headers)?;
     if s.user.is_admin() { Ok(s) }
-    else { Err(forbidden("Only admins manage themes and the customizer.")) }
+    else { Err(forbidden("Only admins manage themes, plugins and the customizer.")) }
 }
 
 pub async fn themes_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1178,17 +1200,15 @@ pub async fn activate_theme(State(state): State<AppState>, headers: HeaderMap,
     redirect("/admin/themes")
 }
 
-/// Zip upload: buffer with a hard cap, verify CSRF, then install.
+/// Zip upload: buffer with a hard cap, verify CSRF, return the bytes.
 /// Field order is attacker-controlled, so nothing persists pre-CSRF.
-pub async fn upload_theme(State(state): State<AppState>, headers: HeaderMap,
-                          mut mp: Multipart) -> Response {
-    let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
+async fn read_zip_upload(s: &auth::Session, mut mp: Multipart) -> Result<Vec<u8>, Response> {
     let (mut csrf_ok, mut pending): (bool, Option<Vec<u8>>) = (false, None);
     loop {
         let field = match mp.next_field().await {
             Ok(Some(f)) => f,
             Ok(None) => break,
-            Err(_) => return forbidden("Upload failed or file too large."),
+            Err(_) => return Err(forbidden("Upload failed or file too large.")),
         };
         match field.name() {
             Some("csrf") => {
@@ -1196,31 +1216,140 @@ pub async fn upload_theme(State(state): State<AppState>, headers: HeaderMap,
                     .map(|t| auth::ct_eq(&t, &s.csrf)).unwrap_or(false);
             }
             Some("file") => {
-                if pending.is_some() { return forbidden("Upload one zip at a time."); }
+                if pending.is_some() { return Err(forbidden("Upload one zip at a time.")); }
                 let mut field = field;
                 let mut data = Vec::new();
                 loop {
                     match field.chunk().await {
                         Ok(Some(chunk)) => {
                             if data.len() + chunk.len() > 10 * 1024 * 1024 {
-                                return forbidden("Theme zip is over 10 MB.");
+                                return Err(forbidden("Zip is over 10 MB."));
                             }
                             data.extend_from_slice(&chunk);
                         }
                         Ok(None) => break,
-                        Err(_) => return forbidden("Upload failed."),
+                        Err(_) => return Err(forbidden("Upload failed.")),
                     }
                 }
-                if data.is_empty() { return forbidden("That file is empty."); }
+                if data.is_empty() { return Err(forbidden("That file is empty.")); }
                 pending = Some(data);
             }
             _ => {}
         }
     }
-    if !csrf_ok { return forbidden("Bad CSRF token. Reload the form and try again."); }
-    let Some(data) = pending else { return forbidden("No zip was uploaded.") };
+    if !csrf_ok { return Err(forbidden("Bad CSRF token. Reload the form and try again.")); }
+    pending.ok_or_else(|| forbidden("No zip was uploaded."))
+}
+
+pub async fn upload_theme(State(state): State<AppState>, headers: HeaderMap,
+                          mp: Multipart) -> Response {
+    let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    let data = match read_zip_upload(&s, mp).await { Ok(d) => d, Err(r) => return r };
     match theme::install_zip(&state.themes, &data) {
         Ok(_slug) => redirect("/admin/themes"),
+        Err(msg) => forbidden(&msg),
+    }
+}
+
+// ---------- plugins (admin only, chunk 4) ----------
+pub async fn plugins_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    let plugins = plugin::discover(&state);
+    let cards: String = if plugins.is_empty() {
+        r#"<div class="card"><p class="muted">No plugins installed yet. Rusty is carrying everything himself. 🦀</p></div>"#.to_string()
+    } else {
+        plugins.iter().map(|p| {
+            let meta = match &p.manifest {
+                Some(m) => {
+                    let perms = if m.permissions.is_empty() {
+                        "<span class=\"badge approved\">no permissions</span>".to_string()
+                    } else {
+                        m.permissions.iter()
+                            .map(|x| format!(r#"<span class="badge">{}</span>"#, esc(x)))
+                            .collect::<Vec<_>>().join(" ")
+                    };
+                    let domains = if m.http_domains.is_empty() { String::new() } else {
+                        format!(r#"<p class="muted">http domains: <code>{}</code></p>"#,
+                                esc(&m.http_domains.join(", ")))
+                    };
+                    format!(r#"<p class="muted">v{} · by {} · slug <code>{}</code></p>
+                               <p>{}</p><p>Permissions: {perms}</p>{domains}"#,
+                        esc(if m.version.is_empty() { "—" } else { &m.version }),
+                        esc(if m.author.is_empty() { "unknown" } else { &m.author }),
+                        esc(&p.slug), esc(&m.description))
+                }
+                None => format!(r#"<p class="muted">slug <code>{}</code></p>"#, esc(&p.slug)),
+            };
+            let badges = if p.active && p.is_valid() {
+                r#" <span class="badge approved">active</span>"#
+            } else { "" };
+            let error = p.error.as_ref()
+                .map(|e| format!(r#"<p class="err">⚠ {}</p>"#, esc(e))).unwrap_or_default();
+            let action = if p.is_valid() {
+                let (verb, label, cls) = if p.active {
+                    ("deactivate", "Deactivate", "btn ghost")
+                } else { ("activate", "Activate", "btn") };
+                format!(r#"<form method="post" action="/admin/plugins/{}/{verb}">
+                    <input type="hidden" name="csrf" value="{}">
+                    <button class="{cls}" type="submit">{label}</button></form>"#,
+                    esc(&p.slug), s.csrf)
+            } else { String::new() };
+            format!(r#"<div class="card"><h2>{}{badges}</h2>{meta}{error}{action}</div>"#,
+                esc(p.display_name()))
+        }).collect()
+    };
+    let logs: String = plugin::recent_logs(&state, 20).iter().map(|(slug, level, msg, at)| {
+        format!(r#"<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td class="muted">{}</td></tr>"#,
+            esc(slug), esc(level), esc(msg), esc(at))
+    }).collect();
+    let logs_card = if logs.is_empty() { String::new() } else {
+        format!(r#"<div class="card"><h2>Recent plugin log</h2>
+            <table><tr><th>Plugin</th><th>Level</th><th>Message</th><th>When (UTC)</th></tr>{logs}</table></div>"#)
+    };
+    layout("Plugins", Some(&s.user), &s.csrf, &format!(
+        r#"<h1>Plugins</h1>
+           <p class="muted">Plugins run in a WebAssembly sandbox: no filesystem,
+             no network, only the permissions shown below. A broken plugin
+             cannot take the site down.</p>
+           <div class="grid">{cards}</div>
+           <div class="card"><h2>Install plugin (.zip)</h2>
+             <form method="post" action="/admin/plugins/upload" enctype="multipart/form-data">
+               <input type="hidden" name="csrf" value="{}">
+               <label>Plugin zip <span class="muted">(plugin.toml + plugin.wasm · max 10 MB)</span></label>
+               <input type="file" name="file" accept=".zip" required>
+               <button class="btn" type="submit">Upload &amp; install</button></form>
+             <p class="muted">Or drop a plugin folder into <code>{}</code> and reload.
+               Installed plugins start inactive — review their permissions, then activate.</p></div>
+           {logs_card}"#,
+        s.csrf, esc(&state.plugins.display().to_string()))).into_response()
+}
+
+async fn set_plugin_active(state: AppState, headers: HeaderMap, slug: String,
+                           f: CsrfForm, active: bool) -> Response {
+    let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    match plugin::set_active(&state, &slug, active) {
+        Ok(()) => redirect("/admin/plugins"),
+        Err(msg) => forbidden(&msg),
+    }
+}
+
+pub async fn activate_plugin(State(state): State<AppState>, headers: HeaderMap,
+                             Path(slug): Path<String>, Form(f): Form<CsrfForm>) -> Response {
+    set_plugin_active(state, headers, slug, f, true).await
+}
+
+pub async fn deactivate_plugin(State(state): State<AppState>, headers: HeaderMap,
+                               Path(slug): Path<String>, Form(f): Form<CsrfForm>) -> Response {
+    set_plugin_active(state, headers, slug, f, false).await
+}
+
+pub async fn upload_plugin(State(state): State<AppState>, headers: HeaderMap,
+                           mp: Multipart) -> Response {
+    let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    let data = match read_zip_upload(&s, mp).await { Ok(d) => d, Err(r) => return r };
+    match plugin::install_zip(&state.plugins, &data) {
+        Ok(_slug) => redirect("/admin/plugins"),
         Err(msg) => forbidden(&msg),
     }
 }

@@ -7,7 +7,7 @@ Axum + Tokio + rusqlite (SQLite), single binary.
 cargo run --release          # http://127.0.0.1:8080  ·  admin at /admin
 ```
 Env: `PORT` (8080), `RUSTYWP_DB` (rustywp.db), `RUSTYWP_UPLOADS` (uploads/),
-`RUSTYWP_THEMES` (themes/),
+`RUSTYWP_THEMES` (themes/), `RUSTYWP_PLUGINS` (plugins/),
 `RUSTYWP_ADMIN_USER` / `RUSTYWP_ADMIN_PASS` (first-run admin seed;
 dev default `admin` / `rusty-admin` — set env before first run in production).
 
@@ -73,13 +73,15 @@ dev default `admin` / `rusty-admin` — set env before first run in production).
 ## Layout
 `src/main.rs` public site + REST + routing · `src/db.rs` schema/state ·
 `src/auth.rs` hashing/sessions · `src/admin.rs` admin UI ·
-`src/theme.rs` theme engine · `themes/rusty/` built-in theme files.
+`src/theme.rs` theme engine · `src/plugin.rs` WASM plugin runtime ·
+`themes/rusty/` built-in theme · `examples/hello-rusty/` example plugin ·
+`docs/plugin-sdk.md` plugin guide.
 ## Next chunks
-WASM plugin SDK → WXR importer → docs + AI skills.
+WXR importer → SEO/forms/backups → docs + AI skills.
 Full spec: `../docs/core-spec.md`.
 
 ## Tests & security
-`cargo test` — 88 tests (in-process router integration + unit): auth/CSRF,
+`cargo test` — 100 tests (in-process router integration + unit): auth/CSRF,
 role matrix, CRUD edges, terms, media, settings, REST, XSS, SQL injection,
 plus chunk 2: menus, search, comment moderation/rate-limit/honeypot,
 revisions, scheduling visibility on every surface, CPT slug guards,
@@ -93,3 +95,26 @@ tokens are SHA-256-hashed at rest; login is throttled (10 failures/15 min)
 and CSRF-protected; uploads are extension-allowlisted, size-capped while
 streaming, served with `Content-Security-Policy: sandbox` + `nosniff`.
 Set `RUSTYWP_SECURE_COOKIE=1` behind HTTPS.
+
+## Chunk 4 (done) — WASM plugin system
+- Plugins are folders in `RUSTYWP_PLUGINS` (default `plugins/`):
+  `plugin.toml` manifest + `plugin.wasm`. Admin → Plugins lists them with
+  their declared permissions; install via zip (traversal/symlink/oversize/
+  bad-manifest/bad-wasm rejected, staged extraction, no overwrite) or
+  folder drop-in. Plugins start inactive; activation compile-checks first.
+- Sandbox: wasmtime, 5M fuel + 16 MB memory per hook call, no filesystem,
+  no network, no WASI — the only import is `rustywp.host_call` (JSON).
+  Crashing/looping plugins are isolated and logged (`plugin_logs`, shown
+  in admin); they can never break a request.
+- Permissions (declared in manifest, shown to admin, enforced per call):
+  `read_posts`, `write_posts` (drafts only — a human publishes),
+  `read_media`, `send_email` (outbox queue), `http_fetch` (GET, exact-host
+  `http_domains` allowlist, private IPs refused, https not yet),
+  `settings` (own namespace only). `log` is free.
+- Hooks: `post_published`, `comment_submitted` (no email in payload),
+  `page_render` (appended HTML, ammonia-sanitized), `form_submitted`
+  (reserved). Example plugin + prebuilt wasm in `examples/hello-rusty/`;
+  full guide in `docs/plugin-sdk.md`.
+- Tests: 100 passing (12 new plugin tests: permission matrix, namespace
+  escape, SSRF guards, fuel/memory/crash isolation, zip attacks, admin
+  role/CSRF matrix, hook firing, example plugin end-to-end).
