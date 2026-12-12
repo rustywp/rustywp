@@ -1,0 +1,13 @@
+{% include "header.html" %}
+<section class="hero">
+  <h1>{{ site.title }}</h1>
+  {% if site.tagline %}<p class="hero-tagline">{{ site.tagline }}</p>{% endif %}
+</section>
+{% if posts %}
+<section class="post-grid" aria-label="Latest posts">
+  {% for post in posts %}{% include "post-card.html" %}{% endfor %}
+</section>
+{% else %}
+<p class="empty">No posts yet. Rusty is carrying the first one home. 🦀</p>
+{% endif %}
+{% include "footer.html" %}

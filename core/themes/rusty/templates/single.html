@@ -1,0 +1,20 @@
+{% include "header.html" %}
+<article class="prose">
+  <p class="back"><a href="/">← {{ site.title }}</a></p>
+  <h1>{{ post.title }}</h1>
+  {% if post.categories or post.tags %}
+  <p class="meta">
+    {% if post.categories %}in {{ post.categories | join(', ') }}{% endif %}
+    {% if post.categories and post.tags %} · {% endif %}
+    {% if post.tags %}tagged {{ post.tags | join(', ') }}{% endif %}
+  </p>
+  {% endif %}
+  <div class="content">{{ post.content }}</div>
+  {% if post.fields %}
+  <dl class="fields">
+    {% for field in post.fields %}<dt>{{ field.key }}</dt><dd>{{ field.value }}</dd>{% endfor %}
+  </dl>
+  {% endif %}
+</article>
+{% include "comments.html" %}
+{% include "footer.html" %}

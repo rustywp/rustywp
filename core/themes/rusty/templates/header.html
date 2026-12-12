@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ page_title }} · {{ site.title }}</title>
+{% if site.tagline %}<meta name="description" content="{{ site.tagline }}">{% endif %}
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;800&amp;family=Nunito:wght@400;700;800&amp;display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/theme-assets/style.css">
+<style>:root{--accent:{{ site.accent }}}</style>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap header-inner">
+    <a class="brand" href="/">
+      {% if site.logo %}<img class="brand-logo" src="{{ site.logo }}" alt="">{% endif %}
+      <span>{{ site.title }}</span>
+    </a>
+    {% if menu %}
+    <nav class="site-nav" aria-label="Primary">
+      <ul>
+      {% for item in menu %}<li><a href="{{ item.url }}">{{ item.label }}</a></li>{% endfor %}
+      </ul>
+    </nav>
+    {% endif %}
+    <form class="site-search" method="get" action="/search" role="search">
+      <label class="visually-hidden" for="site-search-q">Search</label>
+      <input id="site-search-q" type="search" name="q" placeholder="Search…" value="{{ query | default('') }}">
+      <button type="submit">Search</button>
+    </form>
+  </div>
+  {% if site.tagline %}<p class="wrap tagline">{{ site.tagline }}</p>{% endif %}
+</header>
+<main id="main" class="wrap">

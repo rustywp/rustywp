@@ -1,0 +1,23 @@
+<section id="comments" class="comments" aria-label="Comments">
+  <h2>Comments ({{ comments | length }})</h2>
+  {% for comment in comments %}
+  <div class="comment">
+    <p><strong>{{ comment.author_name }}</strong> <span class="meta">{{ comment.created_at }}</span></p>
+    <p>{{ comment.body_html }}</p>
+  </div>
+  {% endfor %}
+  {% if notice %}<p class="notice ok" role="status">{{ notice }}</p>{% endif %}
+  <form class="comment-form" method="post" action="{{ post.url }}/comments">
+    <input type="hidden" name="csrf" value="{{ comment_csrf }}">
+    <p class="hp" aria-hidden="true"><label>Website
+      <input name="website" tabindex="-1" autocomplete="off"></label></p>
+    <label for="comment-name">Name</label>
+    <input id="comment-name" name="author_name" required maxlength="100" autocomplete="name">
+    <label for="comment-email">Email <span class="meta">(never shown)</span></label>
+    <input id="comment-email" name="author_email" type="email" required maxlength="254" autocomplete="email">
+    <label for="comment-body">Comment</label>
+    <textarea id="comment-body" name="body" rows="4" required maxlength="5000"></textarea>
+    <button type="submit">Post comment</button>
+    <p class="meta">Comments appear after moderation.</p>
+  </form>
+</section>

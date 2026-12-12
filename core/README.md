@@ -7,6 +7,7 @@ Axum + Tokio + rusqlite (SQLite), single binary.
 cargo run --release          # http://127.0.0.1:8080  ·  admin at /admin
 ```
 Env: `PORT` (8080), `RUSTYWP_DB` (rustywp.db), `RUSTYWP_UPLOADS` (uploads/),
+`RUSTYWP_THEMES` (themes/),
 `RUSTYWP_ADMIN_USER` / `RUSTYWP_ADMIN_PASS` (first-run admin seed;
 dev default `admin` / `rusty-admin` — set env before first run in production).
 
@@ -44,19 +45,49 @@ dev default `admin` / `rusty-admin` — set env before first run in production).
 - One visibility rule (`db::VISIBLE`) drives home/single/search/REST/
   archives/menus/comments so drafts and scheduled posts cannot leak
 
+## Chunk 3 (done) — theme system
+- Themes are folders in `RUSTYWP_THEMES` (default `themes/`): `theme.toml`
+  manifest (name/version/author/description/`parent` for child themes),
+  `templates/*.html` (minijinja, autoescaping ON, fuel + recursion limits —
+  templates are logic-only, no code execution), `style.css`, `assets/*`
+  (served at `/theme-assets/...`, child wins, symlink/traversal refused)
+- WP-familiar hierarchy, per template name child → parent → built-in:
+  home/index, single-{type}/single/index, page/single/index,
+  archive-{type}/archive/index, search/index, 404/index, plus
+  header/footer/post-card/comments partials via `{% include %}`.
+  Context: `site` (title/tagline/accent/logo/footer), `menu`, `posts`/`post`
+  (title/url/categories/tags/excerpt/sanitized `content`/public `fields`+`meta`),
+  `comments` (never email), `query`, `archive_label`, `page_title`
+- Built-in **Rusty** theme embedded in the binary (files in `themes/rusty/`):
+  fresh white/coral/teal, Baloo 2 + Nunito, responsive grid, dark mode,
+  skip link, focus-visible, reduced-motion. It is the final fallback for
+  every template — a deleted/broken active theme never takes the site down
+- Admin (admin-only, CSRF): Themes page (list incl. invalid themes with
+  errors, activate, zip install), Customizer (title/tagline/accent hex/
+  logo from media/footer, applied via CSS variables, re-validated on render)
+- Zip install: root or single-folder layout; zip-slip/absolute/backslash/
+  symlink entries, scripts/executables, oversize (>10 MB zip, >5 MB file,
+  >25 MB expanded, >500 entries), bad manifest/template syntax and
+  existing slugs rejected; staging-dir extraction, then rename into place
+
 ## Layout
 `src/main.rs` public site + REST + routing · `src/db.rs` schema/state ·
-`src/auth.rs` hashing/sessions · `src/admin.rs` admin UI.
+`src/auth.rs` hashing/sessions · `src/admin.rs` admin UI ·
+`src/theme.rs` theme engine · `themes/rusty/` built-in theme files.
 ## Next chunks
-Theme system → WASM plugin SDK → WXR importer → docs + AI skills.
+WASM plugin SDK → WXR importer → docs + AI skills.
 Full spec: `../docs/core-spec.md`.
 
 ## Tests & security
-`cargo test` — 74 tests (in-process router integration + unit): auth/CSRF,
+`cargo test` — 88 tests (in-process router integration + unit): auth/CSRF,
 role matrix, CRUD edges, terms, media, settings, REST, XSS, SQL injection,
 plus chunk 2: menus, search, comment moderation/rate-limit/honeypot,
 revisions, scheduling visibility on every surface, CPT slug guards,
-custom fields, chunk-1 DB migration. `cargo clippy --all-targets` clean.
+custom fields, chunk-1 DB migration, plus chunk 3: hierarchy/child/built-in
+fallback, manifest/discovery errors, symlink refusal, theme role/CSRF matrix,
+customizer validation + DB-poisoning, zip install layouts + attack rejects,
+template escaping/visibility, asset traversal, hostile-template bounds.
+`cargo clippy --all-targets` clean.
 Content HTML is sanitized (ammonia allowlist) on save and render; session
 tokens are SHA-256-hashed at rest; login is throttled (10 failures/15 min)
 and CSRF-protected; uploads are extension-allowlisted, size-capped while
