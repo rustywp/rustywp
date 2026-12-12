@@ -74,10 +74,12 @@ dev default `admin` / `rusty-admin` — set env before first run in production).
 `src/main.rs` public site + REST + routing · `src/db.rs` schema/state ·
 `src/auth.rs` hashing/sessions · `src/admin.rs` admin UI ·
 `src/theme.rs` theme engine · `src/plugin.rs` WASM plugin runtime ·
+`src/wxr.rs` WXR importer · `src/tools.rs` import/redirects/forms/backup admin ·
+`src/backup.rs` backup export/restore ·
 `themes/rusty/` built-in theme · `examples/hello-rusty/` example plugin ·
 `docs/plugin-sdk.md` plugin guide.
 ## Next chunks
-WXR importer → SEO/forms/backups → docs + AI skills.
+Docs + AI skills → converter.
 Full spec: `../docs/core-spec.md`.
 
 ## Tests & security
@@ -118,3 +120,37 @@ Set `RUSTYWP_SECURE_COOKIE=1` behind HTTPS.
 - Tests: 100 passing (12 new plugin tests: permission matrix, namespace
   escape, SSRF guards, fuel/memory/crash isolation, zip attacks, admin
   role/CSRF matrix, hook firing, example plugin end-to-end).
+
+## Chunk 5 (done) — WXR import, SEO, forms, backups
+- **WXR importer** (`/admin/import`, admin-only): upload a WordPress
+  export → dry-run report → confirm. Posts/pages/CPTs (auto-registered),
+  categories/tags, comments (approved/pending; spam dropped), custom
+  fields (serialized PHP dropped), Yoast/RankMath SEO meta mapped,
+  authors created as `author` with random passwords (cannot log in until
+  reset), private/pending → draft, future → scheduled, slug collisions
+  suffixed. Idempotent via guid tracking (`import_map`); single
+  transaction, rollback on error. Purpose-built XML reader: DOCTYPE/
+  ENTITY rejected (XXE/entity-expansion), only predefined + numeric
+  entities decoded, 10 MB / 5000-item caps. Attachments not imported.
+- **SEO built-in**: per-post SEO title/description (post form), canonical
+  + Open Graph + Twitter card in the default theme (all escaped),
+  `/sitemap.xml` (visible content only), `/robots.txt`, redirects
+  manager (`/admin/redirects`: 301/302, loop + open-redirect +
+  reserved-route + live-slug guards), breadcrumbs on single/archive.
+  Set **Site URL** in Settings for absolute canonical/sitemap URLs.
+- **Forms built-in** (`/admin/forms`, admin-only): field types
+  text/email/textarea/select/checkbox, required flags, embed anywhere
+  with `[form slug]`, public submit with CSRF cookie + honeypot +
+  rate limit, inbox + CSV export (formula-injection neutralized).
+  Fires the `form_submitted` plugin hook with
+  `{form:{slug,name}, fields:{...}}` — including an email field's value
+  if the form asks for one (submitted to this site; only admin-activated
+  plugins see it).
+- **Backups** (`/admin/backup`, admin-only): export one zip
+  (`backup.json` = all content tables incl. password hashes — treat as a
+  secret; sessions excluded — plus `media/` files). Restore validates
+  everything first (traversal/symlink/unknown entries, version, row
+  sanity, FK integrity), swaps content in one transaction, re-sanitizes
+  post HTML, then swaps media files. The restoring admin's account +
+  session are preserved. No built-in scheduler yet — schedule exports
+  from the host.

@@ -39,6 +39,7 @@ const BUILTIN_TEMPLATES: &[(&str, &str)] = &[
     ("archive.html", include_str!("../themes/rusty/templates/archive.html")),
     ("search.html", include_str!("../themes/rusty/templates/search.html")),
     ("404.html", include_str!("../themes/rusty/templates/404.html")),
+    ("breadcrumbs.html", include_str!("../themes/rusty/templates/breadcrumbs.html")),
 ];
 
 // ---------- manifest ----------
@@ -321,6 +322,22 @@ pub fn load_customizer(c: &rusqlite::Connection) -> Customizer {
 // ---------- template context values ----------
 /// Plain-text snippet of post HTML (tags stripped), escaped by autoescape.
 pub fn excerpt(content: &str) -> String {
+    // Form embeds are interactive, not excerpt text.
+    let mut cleaned = String::with_capacity(content.len());
+    let mut rest = content;
+    loop {
+        match rest.find("[form ") {
+            Some(start) => {
+                cleaned.push_str(&rest[..start]);
+                match rest[start..].find(']') {
+                    Some(end) => rest = &rest[start + end + 1..],
+                    None => { cleaned.push_str(&rest[start..]); break; }
+                }
+            }
+            None => { cleaned.push_str(rest); break; }
+        }
+    }
+    let content = &cleaned;
     let mut out = String::new();
     let mut in_tag = false;
     for ch in content.chars() {
@@ -360,6 +377,8 @@ pub fn post_value(p: &Post) -> Value {
         content => Value::from_safe_string(db::sanitize_html(&p.content)),
         fields => fields,
         meta => meta,
+        seo_title => p.seo_title.clone(),
+        seo_description => p.seo_description.clone(),
     }
 }
 
@@ -375,9 +394,9 @@ pub fn comment_value(cm: &Comment) -> Value {
 }
 
 fn site_context(state: &AppState) -> Value {
-    let (custom, menu) = {
+    let (custom, menu, base_url) = {
         let c = state.db();
-        (load_customizer(&c), db::public_menu_items(&c))
+        (load_customizer(&c), db::public_menu_items(&c), db::site_url(&c))
     };
     // Menu URLs were scheme-validated on save; re-validate here so a
     // hand-edited DB row can never smuggle javascript: into the header.
@@ -389,6 +408,15 @@ fn site_context(state: &AppState) -> Value {
             url => Value::from_safe_string(url),
         }).collect();
     context! {
+        seo => context! {
+            title => custom.title.clone(),
+            description => custom.tagline.clone(),
+            canonical => Value::from_safe_string(
+                if base_url.is_empty() { "/".to_string() } else { format!("{base_url}/") }),
+            type => "website",
+            image => Value::from_safe_string(custom.logo.clone()),
+        },
+        breadcrumbs => Vec::<Value>::new(),
         site => context! {
             title => custom.title,
             tagline => custom.tagline,
@@ -427,7 +455,7 @@ fn try_render(sources: &[Source], name: &str, source: String, ctx: &Value)
 /// Callers must not hold the DB lock (site context locks it briefly).
 pub fn render(state: &AppState, candidates: &[String], ctx: Value) -> String {
     let sources = chain(state);
-    let full = context! { ..site_context(state), ..ctx };
+    let full = context! { ..ctx, ..site_context(state) };
     for candidate in candidates {
         for source in &sources {
             let Some(src) = load_from(source, candidate) else { continue };

@@ -49,6 +49,8 @@ pub struct Post {
     pub publish_at: Option<String>,
     /// Custom fields. Keys starting with `_` are private (never public/REST).
     pub meta: std::collections::BTreeMap<String, String>,
+    pub seo_title: String,
+    pub seo_description: String,
 }
 
 impl Post {
@@ -131,7 +133,7 @@ pub fn slugify(s: &str) -> String {
 const RESERVED_SLUGS: &[&str] = &["admin","up","uploads","wp-json","admin.js","favicon.ico",
     "search","type","menus","comments","types","login","logout","api","feed",
     "categories","tags","media","users","settings","posts","pages","robots.txt","sitemap.xml",
-    "themes","customizer","theme-assets","plugins"];
+    "themes","customizer","theme-assets","plugins","forms","redirects","import","backup","sitemap","robots"];
 
 /// Slugs a custom post type may never take (routes + built-in kinds).
 pub fn is_reserved_slug(slug: &str) -> bool {
@@ -227,6 +229,26 @@ pub fn migrate(c: &Connection) {
            subject TEXT NOT NULL, body TEXT NOT NULL,
            status TEXT NOT NULL DEFAULT 'queued',
            created_at TEXT NOT NULL DEFAULT (datetime('now')));
+         CREATE TABLE IF NOT EXISTS import_map(
+           guid TEXT PRIMARY KEY,
+           post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+           source TEXT NOT NULL DEFAULT 'wxr',
+           imported_at TEXT NOT NULL DEFAULT (datetime('now')));
+         CREATE TABLE IF NOT EXISTS redirects(
+           id INTEGER PRIMARY KEY, source TEXT UNIQUE NOT NULL,
+           target TEXT NOT NULL, code INTEGER NOT NULL DEFAULT 301 CHECK(code IN (301,302)),
+           created_at TEXT NOT NULL DEFAULT (datetime('now')));
+         CREATE TABLE IF NOT EXISTS forms(
+           id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
+           fields_json TEXT NOT NULL DEFAULT '[]',
+           created_at TEXT NOT NULL DEFAULT (datetime('now')));
+         CREATE TABLE IF NOT EXISTS form_submissions(
+           id INTEGER PRIMARY KEY,
+           form_id INTEGER NOT NULL REFERENCES forms(id) ON DELETE CASCADE,
+           data_json TEXT NOT NULL, submitter_key TEXT NOT NULL DEFAULT '',
+           created_at TEXT NOT NULL DEFAULT (datetime('now')));
+         CREATE INDEX IF NOT EXISTS idx_submissions_form
+           ON form_submissions(form_id, submitter_key, created_at);
          CREATE TABLE IF NOT EXISTS revisions(
            id INTEGER PRIMARY KEY,
            post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
@@ -235,7 +257,8 @@ pub fn migrate(c: &Connection) {
            created_at TEXT NOT NULL DEFAULT (datetime('now')));",
     ).expect("migrate");
     // Upgrade path for the chunk-0 skeleton DB (posts without author/timestamps).
-    for col in ["author_id INTEGER", "created_at TEXT", "updated_at TEXT", "publish_at TEXT"] {
+    for col in ["author_id INTEGER", "created_at TEXT", "updated_at TEXT", "publish_at TEXT",
+                "seo_title TEXT NOT NULL DEFAULT ''", "seo_description TEXT NOT NULL DEFAULT ''"] {
         let name = col.split(' ').next().unwrap();
         let exists: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('posts') WHERE name=?1)",
@@ -254,7 +277,8 @@ pub fn seed(c: &Connection) {
            ('accent_color','#FF6B4A'),
            ('logo_url',''),
            ('footer_text','Carried home by Rusty. 🦀'),
-           ('active_theme','rusty');").ok();
+           ('active_theme','rusty'),
+           ('site_url','');").ok();
     c.execute_batch(
         "INSERT OR IGNORE INTO posts(slug,title,content,kind) VALUES
            ('hello-rusty','Hello Rusty 🦀','<p>Your WordPress site, rebuilt in Rust.</p>','post'),
@@ -298,14 +322,14 @@ pub fn post_terms(c: &Connection, post_id: i64) -> (Vec<String>, Vec<String>) {
      terms_for(c, "tags", "post_tags", "tag_id", post_id))
 }
 
-const POST_COLS: &str = "id,slug,title,content,kind,status,author_id,publish_at";
+const POST_COLS: &str = "id,slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description";
 
 fn row_post(r: &rusqlite::Row) -> rusqlite::Result<Post> {
     Ok(Post {
         id: r.get(0)?, slug: r.get(1)?, title: r.get(2)?, content: r.get(3)?,
         kind: r.get(4)?, status: r.get(5)?, author_id: r.get(6)?,
         categories: vec![], tags: vec![], publish_at: r.get(7)?,
-        meta: Default::default(),
+        meta: Default::default(), seo_title: r.get(8)?, seo_description: r.get(9)?,
     })
 }
 
@@ -478,6 +502,32 @@ pub fn list_revisions(c: &Connection, post_id: i64) -> Vec<Revision> {
         id: r.get(0)?, title: r.get(1)?, content: r.get(2)?,
         slug: r.get(3)?, status: r.get(4)?, publish_at: r.get(5)?, created_at: r.get(6)?,
     })).map(|rows| rows.filter_map(|x| x.ok()).collect()).unwrap_or_default()
+}
+
+/// Canonical base URL from settings (no trailing slash), '' if unset.
+/// Re-validated so a poisoned DB value cannot inject into SEO tags.
+pub fn site_url(c: &Connection) -> String {
+    let raw = get_setting(c, "site_url").unwrap_or_default();
+    let raw = raw.trim().trim_end_matches('/');
+    if valid_site_url(raw) { raw.to_string() } else { String::new() }
+}
+
+pub fn valid_site_url(s: &str) -> bool {
+    if s.is_empty() { return true; }
+    if s.len() > 500 || s.chars().any(|c| c.is_whitespace() || c.is_control()
+        || matches!(c, '"' | '\'' | '<' | '>' | '\\')) { return false; }
+    let rest = match s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) {
+        Some(r) => r, None => return false,
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    !host.is_empty() && !host.contains('@')
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+}
+
+/// Redirect lookup for a normalized path (no query, leading slash).
+pub fn redirect_for(c: &Connection, path: &str) -> Option<(String, i64)> {
+    c.query_row("SELECT target,code FROM redirects WHERE source=?1", [path],
+                |r| Ok((r.get(0)?, r.get(1)?))).ok()
 }
 
 /// Replace a post's categories/tags from comma-separated names (created if new).

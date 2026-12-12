@@ -35,7 +35,7 @@ label{font-weight:800;font-size:14px}.muted{color:#8a7468}.err{background:#fdece
 .inline{display:inline}.actions form{display:inline-block;margin-right:6px}
 "#;
 
-fn layout(title: &str, user: Option<&User>, csrf: &str, body: &str) -> Html<String> {
+pub(crate) fn layout(title: &str, user: Option<&User>, csrf: &str, body: &str) -> Html<String> {
     let nav = match user {
         Some(u) => format!(
             r#"<a href="/admin">Dashboard</a><a href="/admin/posts?kind=post">Posts</a>
@@ -48,7 +48,7 @@ fn layout(title: &str, user: Option<&User>, csrf: &str, body: &str) -> Html<Stri
                  <input type="hidden" name="csrf" value="{csrf}">
                  <button class="btn ghost" type="submit">Log out</button></form>"#,
             if u.can_manage_terms() { r#"<a href="/admin/menus">Menus</a>"# } else { "" },
-            if u.is_admin() { r#"<a href="/admin/themes">Themes</a><a href="/admin/customizer">Customizer</a><a href="/admin/users">Users</a><a href="/admin/settings">Settings</a>"# } else { "" },
+            if u.is_admin() { r#"<a href="/admin/themes">Themes</a><a href="/admin/customizer">Customizer</a><a href="/admin/forms">Forms</a><a href="/admin/redirects">Redirects</a><a href="/admin/import">Import</a><a href="/admin/backup">Backup</a><a href="/admin/users">Users</a><a href="/admin/settings">Settings</a>"# } else { "" },
             esc(&u.email), esc(&u.username), esc(&u.role)),
         None => String::new(),
     };
@@ -63,17 +63,17 @@ fn layout(title: &str, user: Option<&User>, csrf: &str, body: &str) -> Html<Stri
         <main>{body}</main><script src="/admin.js"></script></body></html>"#, esc(title)))
 }
 
-fn redirect(to: &str) -> Response { Redirect::to(to).into_response() }
-fn forbidden(msg: &str) -> Response {
+pub(crate) fn redirect(to: &str) -> Response { Redirect::to(to).into_response() }
+pub(crate) fn forbidden(msg: &str) -> Response {
     (StatusCode::FORBIDDEN, Html(format!("<h1>403</h1><p>{}</p><p><a href=\"/admin\">← Admin</a></p>", esc(msg)))).into_response()
 }
 
 /// Returns the session or a redirect-to-login response.
-fn require(state: &AppState, headers: &HeaderMap) -> Result<auth::Session, Response> {
+pub(crate) fn require(state: &AppState, headers: &HeaderMap) -> Result<auth::Session, Response> {
     let c = state.db();
     auth::current_session(&c, headers).ok_or_else(|| redirect("/admin/login"))
 }
-fn check_csrf(s: &auth::Session, given: &str) -> Result<(), Response> {
+pub(crate) fn check_csrf(s: &auth::Session, given: &str) -> Result<(), Response> {
     if auth::ct_eq(given, &s.csrf) { Ok(()) } else { Err(forbidden("Bad CSRF token. Reload the form and try again.")) }
 }
 
@@ -118,7 +118,7 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, Form(f): F
 }
 
 #[derive(Deserialize)]
-pub struct CsrfForm { #[serde(default)] csrf: String }
+pub struct CsrfForm { #[serde(default)] pub csrf: String }
 
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap, Form(f): Form<CsrfForm>) -> Response {
     if let Ok(s) = require(&state, &headers) {
@@ -255,6 +255,10 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
       <input name="tags" value="{}" placeholder="cms, wasm">
       <label>Publish at <span class="muted">(UTC, blank = immediately; future date = scheduled)</span></label>
       <input name="publish_at" type="datetime-local" value="{}">
+      <label>SEO title <span class="muted">(blank = post title)</span></label>
+      <input name="seo_title" maxlength="300" value="{}">
+      <label>SEO description <span class="muted">(blank = excerpt)</span></label>
+      <textarea name="seo_description" rows="2" maxlength="500">{}</textarea>
       <label>Custom fields <span class="muted">(one key=value per line; keys starting with _ stay private)</span></label>
       <textarea name="meta" rows="4" placeholder="price=49\n_internal_note=secret">{}</textarea>
       <button class="btn" type="submit">Save {kind}</button>
@@ -262,7 +266,10 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
       </form></div>{rev_html}"#,
         s.csrf, esc(&title), esc(&slug), esc(&content),
         sel("publish"), sel("draft"), esc(&cats), esc(&tags),
-        esc(&publish_at), esc(&meta_text))
+        esc(&publish_at),
+        esc(p.map(|p| p.seo_title.as_str()).unwrap_or("")),
+        esc(p.map(|p| p.seo_description.as_str()).unwrap_or("")),
+        esc(&meta_text))
 }
 
 pub async fn new_post_form(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<KindQuery>) -> Response {
@@ -278,6 +285,8 @@ pub struct PostForm {
     /// None (field absent) preserves the stored value on update; Some("") clears.
     #[serde(default)] publish_at: Option<String>,
     #[serde(default)] meta: Option<String>,
+    #[serde(default)] seo_title: Option<String>,
+    #[serde(default)] seo_description: Option<String>,
 }
 
 fn clean_kind(state: &AppState, k: &str) -> String {
@@ -340,6 +349,12 @@ fn validate_post(f: &PostForm) -> Result<(), Response> {
     if f.title.chars().count() > 300 { return Err(forbidden("Title is too long (max 300 characters).")); }
     if f.content.len() > 1_000_000 { return Err(forbidden("Content is too large (max 1 MB).")); }
     if f.slug.chars().count() > 200 { return Err(forbidden("Slug is too long.")); }
+    if f.seo_title.as_deref().is_some_and(|v| v.chars().count() > 300) {
+        return Err(forbidden("SEO title is too long (max 300 characters)."));
+    }
+    if f.seo_description.as_deref().is_some_and(|v| v.chars().count() > 500) {
+        return Err(forbidden("SEO description is too long (max 500 characters)."));
+    }
     Ok(())
 }
 
@@ -359,8 +374,10 @@ pub async fn create_post(State(state): State<AppState>, headers: HeaderMap, Form
         let c = state.db();
         let base = if f.slug.trim().is_empty() { db::slugify(&f.title) } else { db::slugify(&f.slug) };
         let slug = db::unique_slug(&c, &base, 0);
-        if c.execute("INSERT INTO posts(slug,title,content,kind,status,author_id,publish_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                  rusqlite::params![slug, f.title.trim(), db::sanitize_html(&f.content), kind, clean_status(&f.status), s.user.id, publish_at]).is_err() {
+        if c.execute("INSERT INTO posts(slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                  rusqlite::params![slug, f.title.trim(), db::sanitize_html(&f.content), kind, clean_status(&f.status), s.user.id, publish_at,
+                      f.seo_title.as_deref().unwrap_or("").trim(),
+                      f.seo_description.as_deref().unwrap_or("").trim()]).is_err() {
             return forbidden("Could not save the post.");
         }
         let id = c.last_insert_rowid();
@@ -425,8 +442,12 @@ pub async fn update_post(State(state): State<AppState>, headers: HeaderMap, Path
             || existing.publish_at != new_publish {
             db::save_revision(&c, &existing);
         }
-        if c.execute("UPDATE posts SET slug=?1,title=?2,content=?3,status=?4,publish_at=?5,updated_at=datetime('now') WHERE id=?6",
-                  rusqlite::params![slug, new_title, new_content, new_status, new_publish, id]).is_err() {
+        let new_seo_title = f.seo_title.as_deref().map(|v| v.trim().to_string())
+            .unwrap_or_else(|| existing.seo_title.clone());
+        let new_seo_desc = f.seo_description.as_deref().map(|v| v.trim().to_string())
+            .unwrap_or_else(|| existing.seo_description.clone());
+        if c.execute("UPDATE posts SET slug=?1,title=?2,content=?3,status=?4,publish_at=?5,seo_title=?6,seo_description=?7,updated_at=datetime('now') WHERE id=?8",
+                  rusqlite::params![slug, new_title, new_content, new_status, new_publish, new_seo_title, new_seo_desc, id]).is_err() {
             return forbidden("Could not save the post.");
         }
         db::assign_terms(&c, id, &f.categories, &f.tags);
@@ -718,18 +739,21 @@ pub async fn create_user(State(state): State<AppState>, headers: HeaderMap, Form
 pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
     if !s.user.is_admin() { return forbidden("Only admins change settings."); }
-    let title = { let c = state.db(); db::site_title(&c) };
+    let (title, site_url) = { let c = state.db(); (db::site_title(&c), db::site_url(&c)) };
     layout("Settings", Some(&s.user), &s.csrf, &format!(
         r#"<h1>Settings</h1><div class="card">
            <form method="post" action="/admin/settings">
              <input type="hidden" name="csrf" value="{}">
              <label>Site title</label><input name="site_title" required value="{}">
+             <label>Site URL <span class="muted">(for canonical links + sitemap, e.g. https://example.com — blank = relative)</span></label>
+             <input name="site_url" value="{}" placeholder="https://example.com">
              <button class="btn" type="submit">Save settings</button></form></div>"#,
-        s.csrf, esc(&title))).into_response()
+        s.csrf, esc(&title), esc(&site_url))).into_response()
 }
 
 #[derive(Deserialize)]
-pub struct SettingsForm { #[serde(default)] csrf: String, site_title: String }
+pub struct SettingsForm { #[serde(default)] csrf: String, site_title: String,
+    #[serde(default)] site_url: Option<String> }
 
 pub async fn save_settings(State(state): State<AppState>, headers: HeaderMap, Form(f): Form<SettingsForm>) -> Response {
     let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
@@ -739,8 +763,15 @@ pub async fn save_settings(State(state): State<AppState>, headers: HeaderMap, Fo
     if title.is_empty() || title.chars().count() > 200 {
         return forbidden("Site title is required (max 200 characters).");
     }
+    let site_url = f.site_url.as_deref().map(|v| v.trim().trim_end_matches('/').to_string());
+    if let Some(url) = &site_url {
+        if !db::valid_site_url(url) {
+            return forbidden("Site URL must look like https://example.com (or be blank).");
+        }
+    }
     let c = state.db();
     db::set_setting(&c, "site_title", title);
+    if let Some(url) = &site_url { db::set_setting(&c, "site_url", url); }
     redirect("/admin/settings")
 }
 
@@ -1135,7 +1166,7 @@ pub async fn delete_type(State(state): State<AppState>, headers: HeaderMap, Path
 }
 
 // ---------- themes + customizer (admin only, chunk 3) ----------
-fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<auth::Session, Response> {
+pub(crate) fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<auth::Session, Response> {
     let s = require(state, headers)?;
     if s.user.is_admin() { Ok(s) }
     else { Err(forbidden("Only admins manage themes, plugins and the customizer.")) }
@@ -1202,7 +1233,7 @@ pub async fn activate_theme(State(state): State<AppState>, headers: HeaderMap,
 
 /// Zip upload: buffer with a hard cap, verify CSRF, return the bytes.
 /// Field order is attacker-controlled, so nothing persists pre-CSRF.
-async fn read_zip_upload(s: &auth::Session, mut mp: Multipart) -> Result<Vec<u8>, Response> {
+pub(crate) async fn read_upload(s: &auth::Session, mut mp: Multipart, max_bytes: usize, what: &str) -> Result<Vec<u8>, Response> {
     let (mut csrf_ok, mut pending): (bool, Option<Vec<u8>>) = (false, None);
     loop {
         let field = match mp.next_field().await {
@@ -1216,14 +1247,14 @@ async fn read_zip_upload(s: &auth::Session, mut mp: Multipart) -> Result<Vec<u8>
                     .map(|t| auth::ct_eq(&t, &s.csrf)).unwrap_or(false);
             }
             Some("file") => {
-                if pending.is_some() { return Err(forbidden("Upload one zip at a time.")); }
+                if pending.is_some() { return Err(forbidden("Upload one file at a time.")); }
                 let mut field = field;
                 let mut data = Vec::new();
                 loop {
                     match field.chunk().await {
                         Ok(Some(chunk)) => {
-                            if data.len() + chunk.len() > 10 * 1024 * 1024 {
-                                return Err(forbidden("Zip is over 10 MB."));
+                            if data.len() + chunk.len() > max_bytes {
+                                return Err(forbidden(&format!("{what} is too large.")));
                             }
                             data.extend_from_slice(&chunk);
                         }
@@ -1238,13 +1269,13 @@ async fn read_zip_upload(s: &auth::Session, mut mp: Multipart) -> Result<Vec<u8>
         }
     }
     if !csrf_ok { return Err(forbidden("Bad CSRF token. Reload the form and try again.")); }
-    pending.ok_or_else(|| forbidden("No zip was uploaded."))
+    pending.ok_or_else(|| forbidden("No file was uploaded."))
 }
 
 pub async fn upload_theme(State(state): State<AppState>, headers: HeaderMap,
                           mp: Multipart) -> Response {
     let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
-    let data = match read_zip_upload(&s, mp).await { Ok(d) => d, Err(r) => return r };
+    let data = match read_upload(&s, mp, 10 * 1024 * 1024, "Zip").await { Ok(d) => d, Err(r) => return r };
     match theme::install_zip(&state.themes, &data) {
         Ok(_slug) => redirect("/admin/themes"),
         Err(msg) => forbidden(&msg),
@@ -1347,7 +1378,7 @@ pub async fn deactivate_plugin(State(state): State<AppState>, headers: HeaderMap
 pub async fn upload_plugin(State(state): State<AppState>, headers: HeaderMap,
                            mp: Multipart) -> Response {
     let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
-    let data = match read_zip_upload(&s, mp).await { Ok(d) => d, Err(r) => return r };
+    let data = match read_upload(&s, mp, 10 * 1024 * 1024, "Zip").await { Ok(d) => d, Err(r) => return r };
     match plugin::install_zip(&state.plugins, &data) {
         Ok(_slug) => redirect("/admin/plugins"),
         Err(msg) => forbidden(&msg),
