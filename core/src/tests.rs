@@ -2880,3 +2880,509 @@ async fn example_hello_rusty_plugin_works() {
     let (_, _, body) = get(&a, "/hello", None).await;
     assert!(body.contains("view #2"), "settings counter must persist");
 }
+
+// ---------------- chunk 5: WXR / SEO / forms / backup ----------------
+use crate::{backup, tools, wxr};
+
+fn wxr_fixture() -> String {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:wp="http://wordpress.org/export/1.2/"
+     xmlns:content="http://purl.org/rss/1.0/modules/content/"
+     xmlns:dc="http://purl.org/dc/elements/1.1/">
+<channel><title>Old WP Site</title>
+<wp:author><wp:author_login>alice</wp:author_login>
+  <wp:author_email>alice@example.com</wp:author_email></wp:author>
+<wp:author><wp:author_login>admin</wp:author_login>
+  <wp:author_email>admin@example.com</wp:author_email></wp:author>
+<item><title>Imported &amp; Proud</title><guid>https://old.example/?p=10</guid>
+  <dc:creator>alice</dc:creator>
+  <content:encoded><![CDATA[<p>Hello <strong>WP</strong></p><script>alert(1)</script>]]></content:encoded>
+  <wp:post_id>10</wp:post_id><wp:post_name>hello</wp:post_name>
+  <wp:status>publish</wp:status><wp:post_type>post</wp:post_type>
+  <wp:post_date_gmt>2024-03-01 10:00:00</wp:post_date_gmt>
+  <category domain="category" nicename="news">News</category>
+  <category domain="post_tag" nicename="rust">rust</category>
+  <wp:postmeta><wp:meta_key>price</wp:meta_key><wp:meta_value>49</wp:meta_value></wp:postmeta>
+  <wp:postmeta><wp:meta_key>_secret</wp:meta_key><wp:meta_value>shh</wp:meta_value></wp:postmeta>
+  <wp:postmeta><wp:meta_key>_yoast_wpseo_title</wp:meta_key><wp:meta_value>SEO Title!</wp:meta_value></wp:postmeta>
+  <wp:comment><wp:comment_author>Bob</wp:comment_author>
+    <wp:comment_author_email>bob@example.com</wp:comment_author_email>
+    <wp:comment_content>Nice &lt;post&gt;</wp:comment_content>
+    <wp:comment_approved>1</wp:comment_approved>
+    <wp:comment_date_gmt>2024-03-02 09:00:00</wp:comment_date_gmt></wp:comment>
+  <wp:comment><wp:comment_author>Spammy</wp:comment_author>
+    <wp:comment_author_email>s@example.com</wp:comment_author_email>
+    <wp:comment_content>buy stuff</wp:comment_content>
+    <wp:comment_approved>spam</wp:comment_approved></wp:comment>
+</item>
+<item><title>Secret Page</title><guid>https://old.example/?p=11</guid>
+  <dc:creator>admin</dc:creator><content:encoded><p>hidden</p></content:encoded>
+  <wp:post_id>11</wp:post_id><wp:post_name>secret-page</wp:post_name>
+  <wp:status>private</wp:status><wp:post_type>page</wp:post_type>
+  <wp:post_date_gmt>2024-03-01 11:00:00</wp:post_date_gmt></item>
+<item><title>Widget</title><guid>https://old.example/?p=12</guid>
+  <dc:creator>alice</dc:creator><content:encoded><p>A widget.</p></content:encoded>
+  <wp:post_id>12</wp:post_id><wp:post_name>widget</wp:post_name>
+  <wp:status>publish</wp:status><wp:post_type>product</wp:post_type>
+  <wp:post_date_gmt>2024-03-01 12:00:00</wp:post_date_gmt></item>
+<item><title>Photo</title><guid>https://old.example/?p=13</guid>
+  <wp:post_id>13</wp:post_id><wp:post_name>photo</wp:post_name>
+  <wp:status>inherit</wp:status><wp:post_type>attachment</wp:post_type></item>
+</channel></rss>"#.to_string()
+}
+
+#[tokio::test]
+async fn wxr_dry_run_then_import_full() {
+    let a = app();
+    let doc = wxr::parse_wxr(wxr_fixture().as_bytes()).unwrap();
+    assert_eq!(doc.site_title, "Old WP Site");
+    let dry = wxr::import_wxr(&a.state, &doc, true, ADMIN).unwrap();
+    assert_eq!((dry.posts, dry.pages, dry.custom, dry.comments), (1, 1, 1, 1));
+    assert_eq!(dry.authors_created, 1, "alice new, admin exists");
+    assert_eq!(dry.types_created, 1);
+    assert_eq!(dry.skipped_other, 1, "attachment skipped");
+    // Dry run changed nothing.
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts"), 6);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM users"), 4);
+
+    let report = wxr::import_wxr(&a.state, &doc, false, ADMIN).unwrap();
+    assert_eq!((report.posts, report.pages, report.custom), (1, 1, 1));
+    // Slug collision with existing /hello gets suffixed, not overwritten.
+    let (st, _, body) = get(&a, "/hello-2", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("Imported &amp; Proud"));
+    assert!(!body.contains("<script>alert"), "imported content sanitized");
+    assert!(body.contains("<title>SEO Title!</title>"), "yoast title mapped: {body:.400}");
+    assert!(body.contains("Nice &lt;post&gt;"), "approved comment imported");
+    assert!(!body.contains("buy stuff"), "spam comment dropped");
+    assert!(body.contains("in News") && body.contains("tagged rust"));
+    // Private page became a draft (never public), CPT registered.
+    assert_eq!(get(&a, "/secret-page", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&a, "/type/product", None).await.0, StatusCode::OK);
+    assert_eq!(get(&a, "/widget", None).await.0, StatusCode::OK);
+    // Author created as author role; private meta kept private.
+    let role: String = a.state.db().query_row(
+        "SELECT role FROM users WHERE username='alice'", [], |r| r.get(0)).unwrap();
+    assert_eq!(role, "author");
+    let (_, _, rest) = get(&a, "/wp-json/wp/v2/posts", None).await;
+    assert!(rest.contains("\"price\":\"49\""), "public meta in REST");
+    assert!(!rest.contains("_secret") && !rest.contains("shh"), "private meta hidden");
+    // Idempotent re-import: everything skipped by guid.
+    let again = wxr::import_wxr(&a.state, &doc, false, ADMIN).unwrap();
+    assert_eq!(again.skipped_duplicates, 3);
+    assert_eq!(again.posts + again.pages + again.custom, 0);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM comments"), 1);
+}
+
+#[tokio::test]
+async fn wxr_rejects_xxe_entities_and_garbage() {
+    let xxe = r#"<?xml version="1.0"?><!DOCTYPE rss [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
+        <rss><channel><title>&xxe;</title></channel></rss>"#;
+    assert!(wxr::parse_wxr(xxe.as_bytes()).unwrap_err().contains("XXE"));
+    let laughs = r#"<!DOCTYPE lolz [<!ENTITY lol "lol">]><rss><channel/></rss>"#;
+    assert!(wxr::parse_wxr(laughs.as_bytes()).is_err());
+    let unknown = "<rss><channel><title>&madeup;</title></channel></rss>";
+    assert!(wxr::parse_wxr(unknown.as_bytes()).is_err());
+    assert!(wxr::parse_wxr(b"not xml at all").is_err());
+    assert!(wxr::parse_wxr(b"<html><body>x</body></html>").is_err());
+    assert!(wxr::parse_wxr(&vec![b'x'; wxr::MAX_WXR_BYTES + 1]).is_err());
+    let unclosed = "<rss><channel><item><title>x</title></channel></rss>";
+    assert!(wxr::parse_wxr(unclosed.as_bytes()).is_err());
+}
+
+#[tokio::test]
+async fn wxr_import_admin_only_and_csrf() {
+    let a = app();
+    let (cookie, _csrf) = session(&a, EDITOR);
+    assert_eq!(get(&a, "/admin/import", Some(&cookie)).await.0, StatusCode::FORBIDDEN);
+    let (cookie, csrf) = session(&a, ADMIN);
+    let (st, _, body) = get(&a, "/admin/import", Some(&cookie)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("dry run"));
+    // Bad CSRF upload rejected, nothing staged/imported.
+    let (st, _, _) = call(&a, Method::POST, "/admin/import", Some(&cookie),
+        Some(multipart("wrong", "export.xml", "text/xml", wxr_fixture().as_bytes()))).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    // Good upload = dry-run report with confirm token; still nothing imported.
+    let (st, _, body) = call(&a, Method::POST, "/admin/import", Some(&cookie),
+        Some(multipart(&csrf, "export.xml", "text/xml", wxr_fixture().as_bytes()))).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("Dry run") && body.contains("Old WP Site"));
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts"), 6);
+    let token = body.split("name=\"token\" value=\"").nth(1).unwrap()
+        .split('"').next().unwrap().to_string();
+    // Confirm with bad CSRF fails; with good CSRF imports; token single-use.
+    let bad = form(&[("csrf", "wrong"), ("token", &token)]);
+    assert_eq!(post_form(&a, "/admin/import/confirm", Some(&cookie), bad).await.0,
+               StatusCode::FORBIDDEN);
+    let good = form(&[("csrf", &csrf), ("token", &token)]);
+    let (st, _, body) = post_form(&a, "/admin/import/confirm", Some(&cookie), good.clone()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("Import complete"));
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts"), 9);
+    assert_eq!(post_form(&a, "/admin/import/confirm", Some(&cookie), good).await.0,
+               StatusCode::FORBIDDEN, "token is single-use");
+    // Path traversal token refused.
+    let evil = form(&[("csrf", &csrf), ("token", "../../etc/passwd")]);
+    assert_eq!(post_form(&a, "/admin/import/confirm", Some(&cookie), evil).await.0,
+               StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn seo_tags_canonical_og_and_escaping() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    // Site URL setting (validated).
+    let body = form(&[("csrf", &csrf), ("site_title", "Test Site"),
+                      ("site_url", "https://example.com/")]);
+    assert_eq!(post_form(&a, "/admin/settings", Some(&cookie), body).await.0,
+               StatusCode::SEE_OTHER);
+    let bad = form(&[("csrf", &csrf), ("site_title", "Test Site"),
+                     ("site_url", "javascript:alert(1)")]);
+    assert_eq!(post_form(&a, "/admin/settings", Some(&cookie), bad).await.0,
+               StatusCode::FORBIDDEN);
+    // Post with SEO fields containing XSS attempts.
+    let body = form(&[("csrf", &csrf), ("kind", "post"), ("title", "SEO Post"),
+        ("slug", "seo-post"), ("content", "<p>Body text here</p>"), ("status", "publish"),
+        ("categories", ""), ("tags", ""),
+        ("seo_title", "\"><script>alert(1)</script>"),
+        ("seo_description", "Desc \"quoted\" & <b>bold</b>")]);
+    assert_eq!(post_form(&a, "/admin/posts/new", Some(&cookie), body).await.0,
+               StatusCode::SEE_OTHER);
+    let (_, _, page) = get(&a, "/seo-post", None).await;
+    assert!(page.contains(r#"<link rel="canonical" href="https://example.com/seo-post">"#), "{page:.600}");
+    assert!(page.contains(r#"property="og:title""#));
+    assert!(page.contains(r#"name="twitter:card" content="summary""#));
+    assert!(!page.contains("<script>alert"), "seo title escaped");
+    assert!(page.contains("&quot;&gt;&lt;script&gt;"));
+    assert!(page.contains("Desc &quot;quoted&quot; &amp; &lt;b&gt;"));
+    // Breadcrumbs on single.
+    assert!(page.contains("breadcrumbs") && page.contains("SEO Post"));
+    // Default SEO (no fields): title · site, excerpt description.
+    let (_, _, page) = get(&a, "/hello", None).await;
+    assert!(page.contains("<title>Hello World · Test Site</title>"));
+    assert!(page.contains(r#"href="https://example.com/hello""#));
+}
+
+#[tokio::test]
+async fn sitemap_and_robots_no_draft_leak() {
+    let a = app();
+    {
+        let c = a.state.db();
+        db::set_setting(&c, "site_url", "https://example.com");
+        c.execute("INSERT INTO posts(slug,title,content,kind,status,publish_at)
+                   VALUES('future-post','Future','x','post','publish',datetime('now','+1 day'))",
+                  []).unwrap();
+    }
+    let (st, h, body) = get(&a, "/sitemap.xml", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(h[header::CONTENT_TYPE].to_str().unwrap().contains("xml"));
+    assert!(body.contains("<loc>https://example.com/hello</loc>"));
+    assert!(body.contains("<loc>https://example.com/about</loc>"));
+    assert!(!body.contains("secret-draft") && !body.contains("future-post")
+            && !body.contains("draft-page"), "drafts/scheduled leak: {body}");
+    let (st, _, body) = get(&a, "/robots.txt", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("Disallow: /admin"));
+    assert!(body.contains("Sitemap: https://example.com/sitemap.xml"));
+}
+
+#[tokio::test]
+async fn redirects_crud_loops_and_open_redirect() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    let add = |src: &str, tgt: &str, code: &str| form(&[
+        ("csrf", &csrf), ("source", src), ("target", tgt), ("code", code)]);
+    assert_eq!(post_form(&a, "/admin/redirects", Some(&cookie),
+        add("/old-page", "/about", "301")).await.0, StatusCode::SEE_OTHER);
+    let (st, h, _) = get(&a, "/old-page", None).await;
+    assert_eq!(st, StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(h[header::LOCATION], "/about");
+    // Trailing slash normalized.
+    assert_eq!(get(&a, "/old-page/", None).await.0, StatusCode::MOVED_PERMANENTLY);
+    // Multi-segment source via fallback.
+    assert_eq!(post_form(&a, "/admin/redirects", Some(&cookie),
+        add("/blog/2020/post", "/hello", "302")).await.0, StatusCode::SEE_OTHER);
+    let (st, h, _) = get(&a, "/blog/2020/post", None).await;
+    assert_eq!(st, StatusCode::FOUND);
+    assert_eq!(h[header::LOCATION], "/hello");
+    // Loop, self, dangerous targets, reserved source all rejected.
+    for (src, tgt) in [("/about", "/old-page"), ("/self", "/self"),
+                       ("/x1", "//evil.example/phish"), ("/x2", "javascript:alert(1)"),
+                       ("/x3", "data:text/html,hi"), ("/admin/evil", "/hello"),
+                       ("/x4", "https://"), ("/old-page", "/hello")] {
+        let (st, _, _) = post_form(&a, "/admin/redirects", Some(&cookie),
+            add(src, tgt, "301")).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{src} -> {tgt} must be rejected");
+    }
+    // External https target allowed (explicit).
+    assert_eq!(post_form(&a, "/admin/redirects", Some(&cookie),
+        add("/partner", "https://partner.example/landing", "302")).await.0,
+        StatusCode::SEE_OTHER);
+    // Editor cannot manage redirects; bad CSRF rejected.
+    let (ecookie, _ecsrf) = session(&a, EDITOR);
+    assert_eq!(get(&a, "/admin/redirects", Some(&ecookie)).await.0, StatusCode::FORBIDDEN);
+    let bad = form(&[("csrf", "wrong"), ("source", "/y"), ("target", "/hello"), ("code", "301")]);
+    assert_eq!(post_form(&a, "/admin/redirects", Some(&cookie), bad).await.0,
+               StatusCode::FORBIDDEN);
+    // Delete works.
+    let id: i64 = a.state.db().query_row(
+        "SELECT id FROM redirects WHERE source='/old-page'", [], |r| r.get(0)).unwrap();
+    assert_eq!(post_form(&a, &format!("/admin/redirects/{id}/delete"),
+        Some(&cookie), form(&[("csrf", &csrf)])).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(get(&a, "/old-page", None).await.0, StatusCode::NOT_FOUND);
+}
+
+async fn make_contact_form(a: &App) -> (String, String) {
+    let (cookie, csrf) = session(a, ADMIN);
+    let body = form(&[("csrf", &csrf), ("name", "Contact"), ("slug", "contact"),
+        ("fields", "name | Your name | text | required\nemail | Email | email | required\ntopic | Topic | select | required | Sales, Support\nsubscribe | Subscribe | checkbox\nmessage | Message | textarea | required")]);
+    assert_eq!(post_form(a, "/admin/forms", Some(&cookie), body).await.0,
+               StatusCode::SEE_OTHER);
+    (cookie, csrf)
+}
+
+#[tokio::test]
+async fn forms_embed_submit_inbox_csv() {
+    let a = app();
+    let (cookie, csrf) = make_contact_form(&a).await;
+    // Embed in a page.
+    let body = form(&[("csrf", &csrf), ("kind", "page"), ("title", "Contact us"),
+        ("slug", "contact-us"), ("content", "<p>Write us:</p>[form contact]"),
+        ("status", "publish"), ("categories", ""), ("tags", "")]);
+    assert_eq!(post_form(&a, "/admin/posts/new", Some(&cookie), body).await.0,
+               StatusCode::SEE_OTHER);
+    let (st, h, page) = get(&a, "/contact-us", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(page.contains(r#"action="/forms/contact/submit""#));
+    assert!(page.contains("Your name") && page.contains("Sales"));
+    assert!(!page.contains("[form contact]"), "embed expanded");
+    // Form CSRF cookie issued; extract token from hidden field.
+    let set_cookies: Vec<String> = h.get_all(header::SET_COOKIE).iter()
+        .map(|v| v.to_str().unwrap().to_string()).collect();
+    assert!(set_cookies.iter().any(|c| c.starts_with("rustywp_form_csrf=")));
+    let token = page.split("name=\"csrf\" value=\"").nth(1).unwrap()
+        .split('"').next().unwrap().to_string();
+    let fcookie = format!("rustywp_form_csrf={token}");
+    // Valid submission (with CSV-formula + XSS payloads in values).
+    let sub = form(&[("csrf", &token), ("name", "=2+5+cmd|' /C calc'!A0"),
+        ("email", "visitor@example.com"), ("topic", "Sales"),
+        ("message", "<script>alert(1)</script> hello")]);
+    let (st, _, body) = post_form(&a, "/forms/contact/submit", Some(&fcookie), sub).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("Thanks"));
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM form_submissions"), 1);
+    // Inbox escapes payloads.
+    let form_id: i64 = a.state.db().query_row("SELECT id FROM forms", [], |r| r.get(0)).unwrap();
+    let (_, _, inbox) = get(&a, &format!("/admin/forms/{form_id}/submissions"),
+                            Some(&cookie)).await;
+    assert!(inbox.contains("&lt;script&gt;"));
+    assert!(!inbox.contains("<script>alert"));
+    // CSV: formula injection neutralized, quotes doubled.
+    let (st, h, csv) = get(&a, &format!("/admin/forms/{form_id}/submissions.csv"),
+                           Some(&cookie)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(h[header::CONTENT_TYPE].to_str().unwrap().contains("text/csv"));
+    assert!(csv.contains("\"'=2+5"), "formula cell prefixed: {csv}");
+    assert!(csv.contains("visitor@example.com"));
+}
+
+#[tokio::test]
+async fn forms_validation_spam_and_csrf() {
+    let a = app();
+    make_contact_form(&a).await;
+    // Get a form CSRF token via a page embed.
+    {
+        let c = a.state.db();
+        c.execute("UPDATE posts SET content='[form contact]' WHERE slug='about'", []).unwrap();
+    }
+    let (_, _, page) = get(&a, "/about", None).await;
+    let token = page.split("name=\"csrf\" value=\"").nth(1).unwrap()
+        .split('"').next().unwrap().to_string();
+    let fcookie = format!("rustywp_form_csrf={token}");
+    let good = |email: &str| form(&[("csrf", &token), ("name", "V"),
+        ("email", email), ("topic", "Sales"), ("message", "hi")]);
+    // No/wrong CSRF.
+    assert_eq!(post_form(&a, "/forms/contact/submit", None, good("a@example.com")).await.0,
+               StatusCode::FORBIDDEN);
+    // Missing required, bad email, invalid select choice.
+    for body in [
+        form(&[("csrf", &token), ("name", ""), ("email", "a@example.com"),
+               ("topic", "Sales"), ("message", "hi")]),
+        good("not-an-email"),
+        form(&[("csrf", &token), ("name", "V"), ("email", "a@example.com"),
+               ("topic", "Hacking"), ("message", "hi")]),
+    ] {
+        assert_eq!(post_form(&a, "/forms/contact/submit", Some(&fcookie), body).await.0,
+                   StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM form_submissions"), 0);
+    // Honeypot: pretend success, store nothing.
+    let bot = form(&[("csrf", &token), ("name", "Bot"), ("email", "b@example.com"),
+        ("topic", "Sales"), ("message", "spam"), ("website", "http://spam.example")]);
+    assert_eq!(post_form(&a, "/forms/contact/submit", Some(&fcookie), bot).await.0,
+               StatusCode::OK);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM form_submissions"), 0);
+    // Rate limit: 5 ok, 6th 429 (same email).
+    for _ in 0..5 {
+        assert_eq!(post_form(&a, "/forms/contact/submit", Some(&fcookie),
+            good("flood@example.com")).await.0, StatusCode::OK);
+    }
+    assert_eq!(post_form(&a, "/forms/contact/submit", Some(&fcookie),
+        good("flood@example.com")).await.0, StatusCode::TOO_MANY_REQUESTS);
+    // Unknown form 404.
+    assert_eq!(post_form(&a, "/forms/nope/submit", Some(&fcookie),
+        good("x@example.com")).await.0, StatusCode::NOT_FOUND);
+    // Editor cannot manage forms.
+    let (ecookie, _) = session(&a, EDITOR);
+    assert_eq!(get(&a, "/admin/forms", Some(&ecookie)).await.0, StatusCode::FORBIDDEN);
+    // Invalid field definitions rejected.
+    let (cookie, csrf) = session(&a, ADMIN);
+    for fields in ["x | X | password", "csrf | CSRF | text", "a | A | select",
+                   "a | A | text\na | Again | text", ""] {
+        let body = form(&[("csrf", &csrf), ("name", "Bad"), ("slug", "bad-form"),
+                          ("fields", fields)]);
+        assert_eq!(post_form(&a, "/admin/forms", Some(&cookie), body).await.0,
+                   StatusCode::FORBIDDEN, "fields={fields:?}");
+    }
+}
+
+#[tokio::test]
+async fn backup_export_restore_roundtrip() {
+    let a = app();
+    make_contact_form(&a).await;
+    // Media file on disk + row.
+    std::fs::write(a.uploads.join("pic.png"), b"\x89PNG-fake").unwrap();
+    {
+        let c = a.state.db();
+        c.execute("INSERT INTO media(filename,original_name,mime,size,uploaded_by)
+                   VALUES('pic.png','pic.png','image/png',9,1)", []).unwrap();
+        c.execute("INSERT INTO redirects(source,target,code) VALUES('/old','/hello',301)", []).unwrap();
+    }
+    let zip = backup::export(&a.state).unwrap();
+    assert!(zip.starts_with(b"PK"));
+    // Mutate the site, then restore.
+    {
+        let c = a.state.db();
+        c.execute("DELETE FROM posts WHERE slug='hello'", []).unwrap();
+        c.execute("INSERT INTO posts(slug,title,content,kind,status) VALUES('junk','Junk','x','post','publish')", []).unwrap();
+        db::set_setting(&c, "site_title", "Changed");
+    }
+    std::fs::remove_file(a.uploads.join("pic.png")).unwrap();
+    let (posts, media) = backup::restore(&a.state, &zip, ADMIN, None).unwrap();
+    assert_eq!((posts, media), (6, 1));
+    assert_eq!(get(&a, "/hello", None).await.0, StatusCode::OK);
+    assert_eq!(get(&a, "/junk", None).await.0, StatusCode::NOT_FOUND);
+    assert!(a.uploads.join("pic.png").exists(), "media file restored");
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM forms"), 1);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM redirects"), 1);
+    let title = { let c = a.state.db(); db::site_title(&c) };
+    assert_eq!(title, "Test Site");
+}
+
+#[tokio::test]
+async fn backup_restore_rejects_attacks_and_preserves_admin() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    // Zip with traversal entry.
+    let evil = make_zip(&[("../evil.txt", b"x"), ("backup.json", b"{}")]);
+    assert!(backup::restore(&a.state, &evil, ADMIN, None).is_err());
+    // Unknown entry, bad json, wrong version.
+    assert!(backup::restore(&a.state, &make_zip(&[("shell.php", b"x")]), ADMIN, None).is_err());
+    assert!(backup::restore(&a.state, &make_zip(&[("backup.json", b"not json")]), ADMIN, None).is_err());
+    assert!(backup::restore(&a.state,
+        &make_zip(&[("backup.json", br#"{"version":99}"#)]), ADMIN, None).is_err());
+    // Dangling FK (comment for missing post) aborts, site untouched.
+    let dangling = make_zip(&[("backup.json",
+        br#"{"version":1,"comments":[{"id":1,"post_id":999,"author_name":"x","author_email":"","body":"y","status":"approved","created_at":"2024-01-01 00:00:00"}]}"#)]);
+    assert!(backup::restore(&a.state, &dangling, ADMIN, None).is_err());
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts"), 6, "nothing changed");
+    // Backup without the restoring admin: account + session preserved.
+    let no_admin = make_zip(&[("backup.json",
+        br#"{"version":1,"settings":[["site_title","Restored"]],
+             "posts":[{"id":50,"slug":"only","title":"Only","content":"<p>x</p><script>alert(1)</script>",
+                        "kind":"post","status":"publish","author_id":null,"publish_at":null}]}"#)]);
+    let keep = { let c = a.state.db();
+        let mut h = HeaderMap::new();
+        h.insert(header::COOKIE, cookie.parse().unwrap());
+        auth::session_row(&c, &h) };
+    backup::restore(&a.state, &no_admin, ADMIN, keep).unwrap();
+    assert_eq!(get(&a, "/admin", Some(&cookie)).await.0, StatusCode::OK,
+               "operator session survives restore");
+    let (_, _, page) = get(&a, "/only", None).await;
+    assert!(!page.contains("<script>alert"), "restored content re-sanitized");
+    // Admin-only + CSRF on export/restore endpoints. (Restore replaced
+    // users, so re-create the editor first.)
+    {
+        let c = a.state.db();
+        c.execute("INSERT INTO users(id,username,email,password_hash,role)
+                   VALUES(2,'editor','editor@example.com',?1,'editor')",
+                  [shared_hash()]).unwrap();
+    }
+    let (ecookie, ecsrf) = session(&a, EDITOR);
+    assert_eq!(get(&a, "/admin/backup", Some(&ecookie)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post_form(&a, "/admin/backup/export", Some(&ecookie),
+        form(&[("csrf", &ecsrf)])).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post_form(&a, "/admin/backup/export", Some(&cookie),
+        form(&[("csrf", "wrong")])).await.0, StatusCode::FORBIDDEN);
+    let (st, h, _) = post_form(&a, "/admin/backup/export", Some(&cookie),
+        form(&[("csrf", &csrf)])).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(h[header::CONTENT_DISPOSITION].to_str().unwrap().contains("rustywp-backup-"));
+}
+
+fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    for (name, data) in entries {
+        zip.start_file(*name, opts).unwrap();
+        zip.write_all(data).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[test]
+fn chunk5_pure_helpers() {
+    assert_eq!(tools::normalize_redirect_source("old-page").as_deref(), Some("/old-page"));
+    assert_eq!(tools::normalize_redirect_source("/old/").as_deref(), Some("/old"));
+    assert!(tools::normalize_redirect_source("/admin/x").is_none());
+    assert!(tools::normalize_redirect_source("/a b").is_none());
+    assert!(tools::valid_redirect_target("/new"));
+    assert!(tools::valid_redirect_target("https://example.com/x"));
+    assert!(!tools::valid_redirect_target("//evil.example"));
+    assert!(!tools::valid_redirect_target("javascript:alert(1)"));
+    assert_eq!(tools::csv_cell("=SUM(A1)"), "\"'=SUM(A1)\"");
+    assert_eq!(tools::csv_cell("say \"hi\""), "\"say \"\"hi\"\"\"");
+    assert_eq!(tools::csv_cell("plain"), "\"plain\"");
+    let fields = tools::parse_field_lines(
+        "email | Email | email | required\ntopic | Topic | select | | A, B").unwrap();
+    assert_eq!(fields.len(), 2);
+    assert!(fields[0].required && fields[1].options.len() == 2);
+}
+
+#[tokio::test]
+async fn form_submitted_hook_fires_for_plugins() {
+    let a = app();
+    make_contact_form(&a).await;
+    write_plugin(&a, "form-logger",
+        &plugin_manifest("Form Logger", &[]),
+        &guest_wasm(Some(r#"{"method":"log","params":{"message":"form hook fired"}}"#), None));
+    crate::plugin::set_active(&a.state, "form-logger", true).unwrap();
+    {
+        let c = a.state.db();
+        c.execute("UPDATE posts SET content='[form contact]' WHERE slug='about'", []).unwrap();
+    }
+    let (_, _, page) = get(&a, "/about", None).await;
+    let token = page.split("name=\"csrf\" value=\"").nth(1).unwrap()
+        .split('"').next().unwrap().to_string();
+    let fcookie = format!("rustywp_form_csrf={token}");
+    let sub = form(&[("csrf", &token), ("name", "V"), ("email", "v@example.com"),
+                     ("topic", "Support"), ("message", "hello")]);
+    assert_eq!(post_form(&a, "/forms/contact/submit", Some(&fcookie), sub).await.0,
+               StatusCode::OK);
+    // >=1: the plugin has no hooks allowlist, so page_render also logs.
+    assert!(db_count(&a,
+        "SELECT COUNT(*) FROM plugin_logs WHERE slug='form-logger' AND message LIKE '%form hook fired%'")
+        >= 1, "form_submitted hook must reach active plugins");
+}

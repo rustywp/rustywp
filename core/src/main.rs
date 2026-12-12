@@ -3,11 +3,16 @@
 //! revisions, scheduled publishing, custom post types, custom fields.
 //! Chunk 3: theme system (hierarchy, child themes, customizer, zip install).
 //! Chunk 4: WASM plugins (wasmtime sandbox, manifest permissions, hooks).
+//! Chunk 5: WXR import, SEO (meta/canonical/OG/sitemap/robots/redirects/
+//! breadcrumbs), built-in forms, full-site backup/restore.
 //! Single binary, SQLite.
 //! This is the target the WP2Rust converter converts INTO.
 //! Modules: db (schema/state), auth (argon2 + sessions), admin (UI),
 //! theme (minijinja templates, autoescaping on).
 mod admin;
+mod backup;
+mod tools;
+mod wxr;
 #[cfg(test)]
 mod tests;
 mod auth;
@@ -55,11 +60,49 @@ async fn home(State(state): State<AppState>) -> Html<String> {
         context! { page_title => title, posts => posts }))
 }
 
+fn seo_value(state: &AppState, p: &Post) -> minijinja::Value {
+    let (base, custom) = {
+        let c = state.db();
+        (db::site_url(&c), theme::load_customizer(&c))
+    };
+    let title = if p.seo_title.trim().is_empty() {
+        format!("{} · {}", p.title, custom.title)
+    } else { p.seo_title.clone() };
+    let description = if p.seo_description.trim().is_empty() {
+        theme::excerpt(&p.content)
+    } else { p.seo_description.clone() };
+    context! {
+        title => title,
+        description => description,
+        canonical => minijinja::Value::from_safe_string(
+            format!("{base}/{}", p.slug)),
+        type => if p.kind == "page" { "website" } else { "article" },
+        image => minijinja::Value::from_safe_string(custom.logo),
+    }
+}
+
+fn breadcrumbs_value(state: &AppState, p: &Post) -> Vec<minijinja::Value> {
+    let mut crumbs = vec![context! {
+        label => "Home", url => minijinja::Value::from_safe_string("/".to_string()) }];
+    if p.kind != "post" && p.kind != "page" {
+        let label = { let c = state.db(); db::kind_label(&c, &p.kind) };
+        crumbs.push(context! {
+            label => label,
+            url => minijinja::Value::from_safe_string(format!("/type/{}", p.kind)) });
+    }
+    crumbs.push(context! { label => p.title.clone(), url => "" });
+    crumbs
+}
+
 fn render_single(state: &AppState, p: &Post, notice: Option<&str>) -> Response {
     // page_render filter: active plugins may append sanitized HTML.
     let extra = plugin::page_render_extra(state, serde_json::json!({
         "post": {"id": p.id, "slug": p.slug, "title": p.title, "kind": p.kind}}));
+    let form_token = auth::random_token();
     let mut post = p.clone();
+    let (content, form_swaps) = tools::expand_form_embeds(
+        state, &db::sanitize_html(&post.content), &form_token);
+    post.content = content;
     if !extra.is_empty() { post.content.push_str(&extra); }
     let p = &post;
     let comments: Vec<minijinja::Value> = {
@@ -68,16 +111,24 @@ fn render_single(state: &AppState, p: &Post, notice: Option<&str>) -> Response {
     };
     // Comment CSRF: double-submit cookie (anonymous form, no session).
     let token = auth::random_token();
-    let html = theme::render(state, &theme::candidates_single(&p.kind), context! {
+    let mut html = theme::render(state, &theme::candidates_single(&p.kind), context! {
         page_title => p.title.clone(),
         post => theme::post_value(p),
         comments => comments,
         comment_csrf => token.clone(),
         notice => notice.unwrap_or(""),
+        seo => seo_value(state, p),
+        breadcrumbs => breadcrumbs_value(state, p),
     });
+    for (token, form_html) in &form_swaps {
+        html = html.replacen(token, form_html, 1);
+    }
     let mut r = Html(html).into_response();
     r.headers_mut().insert(header::SET_COOKIE,
         format!("rustywp_comment_csrf={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600")
+            .parse().unwrap());
+    r.headers_mut().append(header::SET_COOKIE,
+        format!("rustywp_form_csrf={form_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600")
             .parse().unwrap());
     r
 }
@@ -90,7 +141,8 @@ async fn single(State(state): State<AppState>, Path(slug): Path<String>,
             if q.commented.is_some() {
                 Some("Thanks! Your comment is waiting for moderation. 🦀")
             } else { None }),
-        None => not_found(&state),
+        None => redirect_response(&state, &format!("/{slug}"))
+            .unwrap_or_else(|| not_found(&state)),
     }
 }
 
@@ -135,8 +187,13 @@ async fn type_archive(State(state): State<AppState>, Path(kind): Path<String>) -
     let Some((label, posts)) = found else { return not_found(&state) };
     Html(theme::render(&state, &theme::candidates_archive(&kind), context! {
         page_title => label.clone(),
-        archive_label => label,
+        archive_label => label.clone(),
         posts => posts,
+        breadcrumbs => vec![
+            context! { label => "Home",
+                       url => minijinja::Value::from_safe_string("/".to_string()) },
+            context! { label => label, url => "" },
+        ],
     })).into_response()
 }
 
@@ -209,6 +266,66 @@ async fn submit_comment(State(state): State<AppState>, headers: HeaderMap,
                     "status": "pending"},
         "post": {"id": post.id, "slug": post.slug, "title": post.title}}));
     Redirect::to(&format!("/{slug}?commented=1#comments")).into_response()
+}
+
+// ---------- SEO: sitemap, robots, redirects ----------
+async fn sitemap(State(state): State<AppState>) -> Response {
+    let (base, entries) = {
+        let c = state.db();
+        let base = db::site_url(&c);
+        let mut entries: Vec<(String, String)> = vec![("/".into(), String::new())];
+        for t in db::list_types(&c) {
+            entries.push((format!("/type/{}", t.slug), String::new()));
+        }
+        // Visible only — drafts/scheduled never leak into the sitemap.
+        let mut st = c.prepare(&format!(
+            "SELECT slug,substr(updated_at,1,10) FROM posts WHERE {} ORDER BY id",
+            db::VISIBLE)).unwrap();
+        let rows: Vec<(String, String)> = st.query_map([],
+            |r| Ok((format!("/{}", r.get::<_, String>(0)?), r.get::<_, String>(1)?)))
+            .unwrap().filter_map(|x| x.ok()).collect();
+        entries.extend(rows);
+        (base, entries)
+    };
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
+    for (path, lastmod) in entries {
+        xml += &format!("<url><loc>{}{}</loc>", db::esc(&base), db::esc(&path));
+        if lastmod.len() == 10 {
+            xml += &format!("<lastmod>{}</lastmod>", db::esc(&lastmod));
+        }
+        xml += "</url>\n";
+    }
+    xml += "</urlset>\n";
+    ([(header::CONTENT_TYPE, "application/xml; charset=utf-8")], xml).into_response()
+}
+
+async fn robots(State(state): State<AppState>) -> Response {
+    let base = { let c = state.db(); db::site_url(&c) };
+    let mut body = "User-agent: *\nDisallow: /admin\nDisallow: /wp-json/\n".to_string();
+    if !base.is_empty() {
+        body += &format!("Sitemap: {base}/sitemap.xml\n");
+    }
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
+}
+
+/// Redirect check for a request path; Some(response) if a rule matches.
+fn redirect_response(state: &AppState, path: &str) -> Option<Response> {
+    let normalized = tools::normalize_redirect_source(path)?;
+    let (target, code) = { let c = state.db(); db::redirect_for(&c, &normalized)? };
+    if !tools::valid_redirect_target(&target) { return None; }
+    let status = if code == 302 { StatusCode::FOUND } else { StatusCode::MOVED_PERMANENTLY };
+    let mut r = (status, "").into_response();
+    if let Ok(loc) = target.parse() {
+        r.headers_mut().insert(header::LOCATION, loc);
+    }
+    Some(r)
+}
+
+/// Fallback: redirects for multi-segment paths, else themed 404.
+async fn fallback(State(state): State<AppState>, uri: axum::http::Uri) -> Response {
+    if let Some(r) = redirect_response(&state, uri.path()) { return r; }
+    not_found(&state)
 }
 
 /// WP-style REST: /wp-json/wp/v2/posts | pages | {custom-type-slug}.
@@ -287,6 +404,9 @@ fn router(state: AppState) -> Router {
         .route("/up", get(health))
         .route("/admin.js", get(admin_js))
         .route("/search", get(search))
+        .route("/sitemap.xml", get(sitemap))
+        .route("/robots.txt", get(robots))
+        .route("/forms/{slug}/submit", post(tools::submit_form))
         .route("/type/{kind}", get(type_archive))
         .route("/type/{kind}/{slug}", get(type_single))
         .route("/wp-json/wp/v2/{kind}", get(api_kind))
@@ -325,11 +445,25 @@ fn router(state: AppState) -> Router {
         .route("/admin/plugins/upload", post(admin::upload_plugin))
         .route("/admin/plugins/{slug}/activate", post(admin::activate_plugin))
         .route("/admin/plugins/{slug}/deactivate", post(admin::deactivate_plugin))
+        .route("/admin/import", get(tools::import_page).post(tools::import_upload))
+        .route("/admin/import/confirm", post(tools::import_confirm))
+        .route("/admin/redirects", get(tools::redirects_page).post(tools::create_redirect))
+        .route("/admin/redirects/{id}/delete", post(tools::delete_redirect))
+        .route("/admin/forms", get(tools::forms_page).post(tools::create_form))
+        .route("/admin/forms/{id}/edit", get(tools::edit_form_page).post(tools::update_form))
+        .route("/admin/forms/{id}/delete", post(tools::delete_form))
+        .route("/admin/forms/{id}/submissions", get(tools::submissions_page))
+        .route("/admin/forms/{id}/submissions.csv", get(tools::submissions_csv))
+        .route("/admin/forms/{id}/submissions/{sid}/delete", post(tools::delete_submission))
+        .route("/admin/backup", get(tools::backup_page))
+        .route("/admin/backup/export", post(tools::backup_export))
+        .route("/admin/backup/restore", post(tools::backup_restore))
         .route("/theme-assets/{*rel}", get(theme_assets))
+        .fallback(fallback)
         // Public slug routes last so they never shadow /admin, /search, etc.
         .route("/{slug}/comments", post(submit_comment))
         .route("/{slug}", get(single))
-        .layer(DefaultBodyLimit::max(12 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024)) // handlers cap tighter per upload
         .layer(axum::middleware::from_fn(security_headers))
         .with_state(state)
 }

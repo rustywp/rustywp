@@ -32,7 +32,7 @@ pub fn ct_eq(a: &str, b: &str) -> bool {
 }
 
 /// Session tokens are stored hashed, so a DB leak yields no usable sessions.
-fn token_hash(token: &str) -> String {
+pub(crate) fn token_hash(token: &str) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -115,6 +115,15 @@ pub fn session_cookie_header(token: &str) -> String {
 }
 pub const CLEAR_COOKIE: &str = "rustywp_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0";
 
+/// Current session row (hashed token, csrf, expiry) — used to preserve
+/// the operator's login across a backup restore.
+pub fn session_row(c: &Connection, headers: &HeaderMap) -> Option<(String, String, String)> {
+    let token = cookie(headers, "rustywp_session")?;
+    c.query_row(
+        "SELECT token,csrf,expires_at FROM sessions WHERE token=?1 AND expires_at > datetime('now')",
+        [token_hash(&token)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,3 +150,4 @@ mod tests {
         assert!(current_session(&c, &headers).is_none());
     }
 }
+

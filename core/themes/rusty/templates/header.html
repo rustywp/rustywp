@@ -3,8 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{ page_title }} · {{ site.title }}</title>
-{% if site.tagline %}<meta name="description" content="{{ site.tagline }}">{% endif %}
+<title>{% if seo and seo.title %}{{ seo.title }}{% else %}{{ page_title }} · {{ site.title }}{% endif %}</title>
+{% if seo and seo.description %}<meta name="description" content="{{ seo.description }}">{% elif site.tagline %}<meta name="description" content="{{ site.tagline }}">{% endif %}
+{% if seo and seo.canonical %}<link rel="canonical" href="{{ seo.canonical }}">{% endif %}
+{% if seo %}<meta property="og:title" content="{{ seo.title }}">
+<meta property="og:description" content="{{ seo.description }}">
+<meta property="og:type" content="{{ seo.type }}">
+<meta property="og:url" content="{{ seo.canonical }}">
+{% if seo.image %}<meta property="og:image" content="{{ seo.image }}">{% endif %}
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="{{ seo.title }}">
+<meta name="twitter:description" content="{{ seo.description }}">{% endif %}
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;800&amp;family=Nunito:wght@400;700;800&amp;display=swap" rel="stylesheet">
