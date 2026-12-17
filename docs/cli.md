@@ -24,8 +24,8 @@ existing folder and never overwrites. The plugin starter builds with
 `cargo build --release --target wasm32-unknown-unknown`; the theme
 starter activates as-is. Each scaffold's README has the exact next steps.
 
-Not yet (honest): no `rustywp plugin install` (upload in Admin or drop
-the folder in `plugins/`).
+Install from the registry: `rustywp registry list|install <slug>`
+(see [registry](registry.md)).
 
 ## status / doctor / backup (chunk 8)
 
@@ -63,3 +63,14 @@ rustywp cache clear [--json]          # running server drops pages too
 sanitized, author defaults to the first admin. `cache clear` bumps a
 cache-epoch setting that changes the server's content fingerprint, so a
 running server invalidates cached pages on its next request.
+
+## Registry (chunk 10)
+
+```sh
+rustywp registry list [--type plugin|theme] [--search q] [--json]
+rustywp registry install <slug> [--type plugin|theme] [--json]
+rustywp registry list --registry ./registry.json
+```
+
+Downloads are HTTPS-only and sha256-verified; installed plugins start
+inactive. See [registry](registry.md).

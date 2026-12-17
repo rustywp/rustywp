@@ -10,6 +10,7 @@
 //! Chunk 8: DB connection pool (WAL), HTTP caching/compression, CLI
 //! status/doctor/backup, release pipeline. See docs/scaling.md.
 //! Chunk 9: block editor, REST write, CLI content commands.
+//! Chunk 10: plugin/theme registry (sha256-verified installs).
 //! Single binary, SQLite.
 //! This is the target the WP2Rust converter converts INTO.
 //! Modules: db (schema/state), auth (argon2 + sessions), admin (UI),
@@ -19,6 +20,7 @@ mod blocks;
 mod rest;
 mod cli;
 mod mcp;
+mod registry;
 mod backup;
 mod tools;
 mod wxr;
@@ -590,6 +592,9 @@ fn router(state: AppState) -> Router {
         .route("/admin/backup", get(tools::backup_page))
         .route("/admin/backup/export", post(tools::backup_export))
         .route("/admin/backup/restore", post(tools::backup_restore))
+        .route("/admin/registry", get(admin::registry_page))
+        .route("/admin/registry/install", post(admin::registry_install))
+        .route("/admin/registry/source", post(admin::registry_save_source))
         .route("/admin/api-keys", get(admin::api_keys_page).post(admin::create_api_key))
         .route("/admin/api-keys/{id}/revoke", post(admin::revoke_api_key))
         .route("/mcp", post(mcp::mcp_endpoint).get(mcp::mcp_get))

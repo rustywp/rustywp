@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "name": "Hello Rusty",
+      "slug": "hello-rusty",
+      "type": "plugin",
+      "version": "0.1.0",
+      "description": "Example plugin: appends a greeting to every page, logs publishes, remembers a counter in its own settings.",
+      "author": "RustyWP",
+      "download_url": "https://raw.githubusercontent.com/rustywp/rustywp/main/registry/dist/hello-rusty.zip",
+      "sha256": "b0e0b01772c8a6a6087a4174f707afbc430afc2d70b5a8ec27ea9b7dd8df2e49",
+      "permissions": [
+        "settings"
+      ],
+      "example": true
+    },
+    {
+      "name": "Rusty Starter",
+      "slug": "rusty-starter",
+      "type": "theme",
+      "version": "0.1.0",
+      "description": "Starter child theme of the built-in Rusty theme: copy it, change the accent, override only the templates you need.",
+      "author": "RustyWP",
+      "download_url": "https://raw.githubusercontent.com/rustywp/rustywp/main/registry/dist/rusty-starter.zip",
+      "sha256": "3ed38dd1b1dfc7eb33c1938fe992f54a8a842ce2466797b7da771e6e50f539ca",
+      "permissions": [],
+      "example": true
+    }
+  ]
+}

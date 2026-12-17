@@ -27,6 +27,10 @@ Usage:
   rustywp plugin list|activate <slug>|deactivate <slug>
   rustywp theme list|activate <slug>
   rustywp cache clear          drop cached pages (running server too)
+  rustywp registry list [--type plugin|theme] [--search q]
+                      [--registry <https-url|file>]  list registry entries
+  rustywp registry install <slug> [--type plugin|theme]
+                      [--registry <https-url|file>]  sha256-verified install
   rustywp version              print version
   rustywp help                 this help
 
@@ -325,7 +329,7 @@ pub fn run(args: &[String]) -> Action {
         ["doctor"] => doctor(json),
         ["backup", rest @ ..] => backup_cmd(rest, json),
         ["post", ..] | ["user", ..] | ["plugin", ..] | ["theme", ..]
-        | ["cache", ..] => {
+        | ["cache", ..] | ["registry", ..] => {
             let state = state_from_env();
             let (code, out) = content_cmd(&state, &args, json);
             if code == 0 || json { println!("{out}"); } else { eprintln!("{out}"); }
@@ -648,6 +652,66 @@ pub fn content_cmd(state: &crate::db::AppState, args: &[&str], json: bool)
             ok(serde_json::json!({"slug": slug, "active": true}),
                format!("🦀 Theme {slug} activated"))
         }
+        ["registry", "list"] | ["registry", "install", ..] => {
+            let policy = crate::registry::Policy::from_env();
+            let source = flag("--registry")
+                .unwrap_or_else(|| crate::registry::registry_source(state));
+            let index = match crate::registry::fetch_index(&source, policy) {
+                Ok(i) => i,
+                Err(e) => return err(&e),
+            };
+            if positional[1] == "list" {
+                let kind = flag("--type");
+                if let Some(k) = &kind {
+                    if k != "plugin" && k != "theme" {
+                        return err("--type must be plugin or theme");
+                    }
+                }
+                let q = flag("--search").unwrap_or_default().to_ascii_lowercase();
+                let entries: Vec<_> = index.entries.iter()
+                    .filter(|e| kind.as_deref().is_none_or(|k| e.kind == k))
+                    .filter(|e| q.is_empty()
+                        || e.name.to_ascii_lowercase().contains(&q)
+                        || e.slug.contains(&q)
+                        || e.description.to_ascii_lowercase().contains(&q))
+                    .collect();
+                let human = entries.iter().map(|e| format!(
+                    "{}\t{}\tv{}\t{}\t{}", e.slug, e.kind, e.version,
+                    if crate::registry::is_installed(state, e) { "installed" } else { "" },
+                    e.name)).collect::<Vec<_>>().join("\n");
+                ok(serde_json::json!({"source": source, "entries": entries.iter()
+                    .map(|e| serde_json::json!({
+                        "slug": e.slug, "name": e.name, "type": e.kind,
+                        "version": e.version, "description": e.description,
+                        "author": e.author, "permissions": e.permissions,
+                        "example": e.example,
+                        "installed": crate::registry::is_installed(state, e)}))
+                    .collect::<Vec<_>>() }),
+                   if human.is_empty() { "No registry entries match.".into() } else { human })
+            } else {
+                let slug = positional[2];
+                let kind = flag("--type");
+                let matches: Vec<_> = index.entries.iter()
+                    .filter(|e| e.slug == slug
+                        && kind.as_deref().is_none_or(|k| e.kind == k))
+                    .collect();
+                let entry = match matches.as_slice() {
+                    [one] => *one,
+                    [] => return err(&format!("no registry entry '{slug}'")),
+                    _ => return err(&format!(
+                        "'{slug}' exists as plugin and theme; pass --type")),
+                };
+                match crate::registry::install_entry(state, entry, policy) {
+                    Ok(installed) => ok(serde_json::json!({
+                            "slug": installed, "type": entry.kind,
+                            "version": entry.version, "installed": true,
+                            "active": false}),
+                        format!("🦀 Installed {} {} v{} (not activated — review, then activate)",
+                            entry.kind, installed, entry.version)),
+                    Err(e) => err(&e),
+                }
+            }
+        }
         ["cache", "clear"] => {
             // Page cache is in-process; bumping the epoch setting changes
             // the content fingerprint, so a running server drops cached
@@ -664,6 +728,6 @@ pub fn content_cmd(state: &crate::db::AppState, args: &[&str], json: bool)
                "🦀 Cache cleared (running server picks it up next request)".into())
         }
         _ => err("usage: rustywp post list|create|publish · user list · \
-                  plugin list|activate|deactivate · theme list|activate · cache clear"),
+                  plugin list|activate|deactivate · theme list|activate · cache clear · registry list|install"),
     }
 }

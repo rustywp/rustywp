@@ -1,0 +1,9 @@
+{% include "header.html" %}
+<main class="wrap">
+  <article>
+    <h1>{{ post.title }}</h1>
+    <div class="content">{{ post.content }}</div>
+  </article>
+  {% include "comments.html" %}
+</main>
+{% include "footer.html" %}
