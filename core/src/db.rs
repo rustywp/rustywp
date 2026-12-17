@@ -127,7 +127,8 @@ impl AppState {
 pub fn sanitize_html(html: &str) -> String {
     ammonia::Builder::default()
         .add_tags(["h1","h2","h3","h4","pre","code","blockquote","figure","figcaption"])
-        .add_tag_attributes("a", ["href","title"])
+        .add_tag_attributes("a", ["href","title","class"])
+        .add_tag_attributes("div", ["class"])
         .add_tag_attributes("img", ["src","alt","title","width","height"])
         .url_schemes(["http","https","mailto"].into_iter().collect())
         .clean(html).to_string()
@@ -150,6 +151,10 @@ pub struct Post {
     pub meta: std::collections::BTreeMap<String, String>,
     pub seo_title: String,
     pub seo_description: String,
+    /// Structured block-editor JSON (chunk 9); '' for raw-HTML posts.
+    /// Rendered HTML is cached in `content`. Not part of public REST.
+    #[serde(skip_serializing)]
+    pub blocks_json: String,
 }
 
 impl Post {
@@ -371,7 +376,8 @@ pub fn migrate(c: &Connection) {
     ).expect("migrate");
     // Upgrade path for the chunk-0 skeleton DB (posts without author/timestamps).
     for col in ["author_id INTEGER", "created_at TEXT", "updated_at TEXT", "publish_at TEXT",
-                "seo_title TEXT NOT NULL DEFAULT ''", "seo_description TEXT NOT NULL DEFAULT ''"] {
+                "seo_title TEXT NOT NULL DEFAULT ''", "seo_description TEXT NOT NULL DEFAULT ''",
+                "blocks_json TEXT NOT NULL DEFAULT ''"] {
         let name = col.split(' ').next().unwrap();
         let exists: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('posts') WHERE name=?1)",
@@ -435,7 +441,7 @@ pub fn post_terms(c: &Connection, post_id: i64) -> (Vec<String>, Vec<String>) {
      terms_for(c, "tags", "post_tags", "tag_id", post_id))
 }
 
-const POST_COLS: &str = "id,slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description";
+const POST_COLS: &str = "id,slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description,blocks_json";
 
 fn row_post(r: &rusqlite::Row) -> rusqlite::Result<Post> {
     Ok(Post {
@@ -443,6 +449,7 @@ fn row_post(r: &rusqlite::Row) -> rusqlite::Result<Post> {
         kind: r.get(4)?, status: r.get(5)?, author_id: r.get(6)?,
         categories: vec![], tags: vec![], publish_at: r.get(7)?,
         meta: Default::default(), seo_title: r.get(8)?, seo_description: r.get(9)?,
+        blocks_json: r.get(10)?,
     })
 }
 

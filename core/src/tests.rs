@@ -4054,3 +4054,349 @@ fn pool_concurrent_readers_and_writer_no_deadlock() {
     assert_eq!(n, 50);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---------------- chunk 9: block editor, REST write, CLI content ----------------
+async fn rest_call(a: &App, method: Method, uri: &str, key: Option<&str>,
+                   body: &str) -> (StatusCode, serde_json::Value, String) {
+    let mut req = Request::builder().method(method).uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(k) = key {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {k}"));
+    }
+    let res = a.router.clone().oneshot(
+        req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024).await.unwrap();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    (status, serde_json::from_str(&text).unwrap_or(serde_json::Value::Null), text)
+}
+fn write_key(a: &App, user: i64) -> String {
+    crate::mcp::create_key(&a.state.db(), "rest test", "write", user).unwrap().1
+}
+
+#[test]
+fn blocks_render_all_types_and_neutralize_xss() {
+    let blocks = crate::blocks::parse_blocks(r#"[
+      {"type":"paragraph","text":"Hello <script>alert(1)</script><b>bold</b>"},
+      {"type":"heading","level":3,"text":"<img src=x onerror=alert(1)>Title"},
+      {"type":"image","url":"/uploads/pic.png","alt":"a\"b","caption":"Cap <b>x</b>"},
+      {"type":"image","url":"javascript:alert(1)","alt":"evil"},
+      {"type":"list","ordered":true,"items":["one","<script>x</script>two"]},
+      {"type":"quote","text":"wise\nwords","cite":"Rusty <i>crab</i>"},
+      {"type":"code","text":"if (a<b) { go(); }"},
+      {"type":"button","text":"Click <b>me</b>","url":"https://example.com/?a=1&b=2"},
+      {"type":"button","text":"Evil","url":"//evil.example/phish"},
+      {"type":"columns","columns":[[{"type":"paragraph","text":"Left"}],
+                                    [{"type":"heading","level":2,"text":"Right"}]]},
+      {"type":"form","slug":"contact"}
+    ]"#).unwrap();
+    let html = crate::blocks::render_blocks(&blocks);
+    assert!(html.contains("<b>bold</b>"), "inline formatting kept: {html}");
+    assert!(!html.contains("<script") && !html.contains("<img src=x onerror")
+            && !html.contains("javascript:") && !html.contains("evil.example"),
+            "XSS neutralized: {html}");
+    assert!(html.contains("<h3>") && html.contains("&lt;img"), "{html}");
+    assert!(html.contains("<figure><img src=\"/uploads/pic.png\""), "{html}");
+    assert!(html.contains("<ol>") && html.contains("<li>one</li>"), "{html}");
+    assert!(html.contains("<blockquote>") && html.contains("<cite>"), "{html}");
+    assert!(html.contains("a&lt;b"), "code escaped: {html}");
+    assert!(html.contains("class=\"btn\"") && html.contains("example.com"), "{html}");
+    assert!(html.contains("class=\"columns\"") && html.contains("Left")
+            && html.contains("Right"), "{html}");
+    assert!(html.contains("[form contact]"), "form token survives: {html}");
+}
+
+#[test]
+fn blocks_validation_and_corruption_fallback() {
+    for (raw, why) in [
+        ("not json", "invalid JSON"),
+        (r#"{"type":"paragraph"}"#, "not an array"),
+        (r#"[{"type":"video","text":"x"}]"#, "unknown type"),
+        (r#"[{"type":"heading","level":9,"text":"x"}]"#, "bad heading level"),
+        (r#"[{"type":"list","items":"nope"}]"#, "list items not array"),
+        (r#"[{"type":"form","slug":"Bad Slug!"}]"#, "bad form slug"),
+        (r#"[{"type":"columns","columns":[[{"type":"columns","columns":[[{"type":"paragraph","text":"x"}]]}]]}]"#,
+         "nested columns"),
+        (r#"[42]"#, "block not object"),
+    ] {
+        assert!(crate::blocks::parse_blocks(raw).is_err(), "{why} must be rejected");
+    }
+    let many = serde_json::to_string(&vec![
+        serde_json::json!({"type":"paragraph","text":"x"}); 201]).unwrap();
+    assert!(crate::blocks::parse_blocks(&many).is_err(), "block cap");
+    // Corrupt stored JSON: editor derives paragraphs from content, no loss.
+    let derived = crate::blocks::editor_blocks("{corrupt", "<p>First</p><p>Second</p>");
+    assert_eq!(derived.len(), 2);
+    assert_eq!(derived[0]["text"], "First");
+    // Valid stored blocks win over content.
+    let stored = crate::blocks::editor_blocks(
+        r#"[{"type":"heading","level":2,"text":"Stored"}]"#, "<p>Other</p>");
+    assert_eq!(stored[0]["type"], "heading");
+    // Legacy plain content opens as one paragraph.
+    assert_eq!(crate::blocks::blocks_from_content("just words").len(), 1);
+    assert_eq!(crate::blocks::blocks_from_content("")[0]["text"], "");
+}
+
+#[tokio::test]
+async fn admin_block_editor_saves_blocks_and_fallbacks() {
+    let a = app();
+    let (cookie, csrf) = session(&a, AUTHOR);
+    // Edit page carries the editor, media picker options and JS.
+    a.state.db().execute(
+        "INSERT INTO media(filename,original_name,mime,size) VALUES('pic.png','Pic','image/png',10)",
+        []).unwrap();
+    let (_, _, page) = get(&a, "/admin/posts/4/edit", Some(&cookie)).await;
+    assert!(page.contains("id=\"block-editor\"") && page.contains("admin-editor.js")
+            && page.contains("/uploads/pic.png") && page.contains("Add block"),
+            "editor UI present");
+    let (_, _, js) = get(&a, "/admin-editor.js", None).await;
+    assert!(js.contains("Move block up") && js.contains("media-options"));
+    // Create via blocks: HTML cached + JSON stored, draft stays draft.
+    let blocks = r#"[{"type":"heading","level":2,"text":"Blocky"},{"type":"paragraph","text":"Hi <script>x</script>there"}]"#;
+    let body = form(&[("csrf",&csrf),("kind","post"),("title","Block Post"),
+        ("slug",""),("content","<p>fallback</p>"),("status","draft"),
+        ("categories",""),("tags",""),("editor_mode","blocks"),
+        ("blocks_json",blocks)]);
+    assert_eq!(post_form(&a, "/admin/posts/new", Some(&cookie), body).await.0,
+               StatusCode::SEE_OTHER);
+    let p = db::list_posts(&a.state.db(), false).into_iter()
+        .find(|p| p.title == "Block Post").unwrap();
+    assert!(p.content.contains("<h2>Blocky</h2>") && !p.content.contains("<script"));
+    assert!(p.blocks_json.contains("heading") && p.status == "draft");
+    assert_eq!(get(&a, &format!("/{}", p.slug), None).await.0, StatusCode::NOT_FOUND);
+    // Corrupt blocks on update: raw HTML kept, blocks cleared, no data loss.
+    let body = form(&[("csrf",&csrf),("kind","post"),("title","Block Post"),
+        ("slug",""),("content","<p>raw kept</p>"),("status","draft"),
+        ("categories",""),("tags",""),("editor_mode","blocks"),
+        ("blocks_json","{corrupt json")]);
+    assert_eq!(post_form(&a, &format!("/admin/posts/{}/edit", p.id),
+                         Some(&cookie), body).await.0, StatusCode::SEE_OTHER);
+    let p2 = db::get_post(&a.state.db(), p.id).unwrap();
+    assert_eq!(p2.content, "<p>raw kept</p>");
+    assert_eq!(p2.blocks_json, "");
+    // Bad CSRF: no mutation.
+    let before = db_count(&a, "SELECT COUNT(*) FROM posts");
+    let body = form(&[("csrf","wrong"),("kind","post"),("title","Nope"),
+        ("slug",""),("content","x"),("status","draft"),("categories",""),
+        ("tags",""),("editor_mode","blocks"),("blocks_json","[]")]);
+    assert_eq!(post_form(&a, "/admin/posts/new", Some(&cookie), body).await.0,
+               StatusCode::FORBIDDEN);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts"), before);
+    // Raw-mode save with unchanged content preserves stored blocks (no-JS).
+    let body = form(&[("csrf",&csrf),("kind","post"),("title","Block Post 2"),
+        ("slug",""),("content",&p2.content),("status","draft"),
+        ("categories",""),("tags","")]);
+    assert_eq!(post_form(&a, &format!("/admin/posts/{}/edit", p.id),
+                         Some(&cookie), body).await.0, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn rest_write_auth_scope_and_draft_default() {
+    let a = app();
+    // No key -> WP-shaped 401. Read key -> 403. Bad key -> 401.
+    let (st, v, _) = rest_call(&a, Method::POST, "/wp-json/wp/v2/posts", None,
+        r#"{"title":"X"}"#).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(v["code"], "rest_not_logged_in");
+    assert_eq!(v["data"]["status"], 401);
+    let read = crate::mcp::create_key(&a.state.db(), "reader", "read", AUTHOR).unwrap().1;
+    let (st, v, _) = rest_call(&a, Method::POST, "/wp-json/wp/v2/posts", Some(&read),
+        r#"{"title":"X"}"#).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(v["code"], "rest_forbidden");
+    assert_eq!(rest_call(&a, Method::POST, "/wp-json/wp/v2/posts",
+        Some("rwp_notarealkey123456"), r#"{"title":"X"}"#).await.0,
+        StatusCode::UNAUTHORIZED);
+    let key = write_key(&a, AUTHOR);
+    // Draft by default, WP shape, author = key creator, XSS sanitized.
+    let (st, v, _) = rest_call(&a, Method::POST, "/wp-json/wp/v2/posts", Some(&key),
+        r#"{"title":"REST Draft","content":"<p>hi</p><script>alert(1)</script>",
+            "categories":["News"],"tags":["api"]}"#).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    assert_eq!(v["status"], "draft");
+    assert_eq!(v["author"], AUTHOR);
+    assert_eq!(v["title"]["rendered"], "REST Draft");
+    assert!(!v["content"]["rendered"].as_str().unwrap().contains("<script"));
+    assert_eq!(v["categories"][0], "News");
+    let id = v["id"].as_i64().unwrap();
+    assert_eq!(get(&a, &format!("/{}", v["slug"].as_str().unwrap()), None).await.0,
+               StatusCode::NOT_FOUND, "draft not public");
+    // Explicit publish works and goes live.
+    let (st, v, _) = rest_call(&a, Method::POST, "/wp-json/wp/v2/pages", Some(&key),
+        r#"{"title":{"raw":"Live Page"},"status":"publish","content":{"rendered":"<p>live</p>"}}"#).await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(v["status"], "publish");
+    assert_eq!(get(&a, "/live-page", None).await.0, StatusCode::OK);
+    // Validation: missing title, bad status, bad JSON, unknown kind.
+    assert_eq!(rest_call(&a, Method::POST, "/wp-json/wp/v2/posts", Some(&key),
+        r#"{"content":"x"}"#).await.1["code"], "rest_missing_callback_param");
+    assert_eq!(rest_call(&a, Method::POST, "/wp-json/wp/v2/posts", Some(&key),
+        r#"{"title":"X","status":"private"}"#).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(rest_call(&a, Method::POST, "/wp-json/wp/v2/posts", Some(&key),
+        "{not json").await.1["code"], "rest_invalid_json");
+    assert_eq!(rest_call(&a, Method::POST, "/wp-json/wp/v2/widgets", Some(&key),
+        r#"{"title":"X"}"#).await.0, StatusCode::NOT_FOUND);
+    // Blocks via REST render + store.
+    let (st, v, _) = rest_call(&a, Method::POST, "/wp-json/wp/v2/posts", Some(&key),
+        r#"{"title":"Block REST","blocks":[{"type":"quote","text":"wise"}]}"#).await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert!(v["content"]["rendered"].as_str().unwrap().contains("<blockquote>"));
+    let stored = db::get_post(&a.state.db(), v["id"].as_i64().unwrap()).unwrap();
+    assert!(stored.blocks_json.contains("quote"));
+    assert!(id > 0);
+    // Audit rows exist for REST writes.
+    assert!(db_count(&a, "SELECT COUNT(*) FROM mcp_audit WHERE method='rest' AND ok=1") >= 3);
+}
+
+#[tokio::test]
+async fn rest_update_delete_ownership_and_get_one() {
+    let a = app();
+    let author_key = write_key(&a, AUTHOR);
+    let other_key = write_key(&a, AUTHOR2);
+    let editor_key = write_key(&a, EDITOR);
+    // Author creates own draft (id from create).
+    let (_, v, _) = rest_call(&a, Method::POST, "/wp-json/wp/v2/posts",
+        Some(&author_key), r#"{"title":"Mine"}"#).await;
+    let id = v["id"].as_i64().unwrap();
+    // Other author: update/delete/get-draft all 404 (no leak), no mutation.
+    for (m, uri) in [(Method::PUT, format!("/wp-json/wp/v2/posts/{id}")),
+                     (Method::DELETE, format!("/wp-json/wp/v2/posts/{id}")),
+                     (Method::GET, format!("/wp-json/wp/v2/posts/{id}"))] {
+        assert_eq!(rest_call(&a, m, &uri, Some(&other_key),
+            r#"{"title":"Hijack","status":"publish"}"#).await.0,
+            StatusCode::NOT_FOUND);
+    }
+    assert_eq!(db::get_post(&a.state.db(), id).unwrap().title, "Mine");
+    // Anonymous draft get: 404. Owner get: 200. Wrong kind: 404.
+    assert_eq!(rest_call(&a, Method::GET, &format!("/wp-json/wp/v2/posts/{id}"),
+        None, "").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(rest_call(&a, Method::GET, &format!("/wp-json/wp/v2/posts/{id}"),
+        Some(&author_key), "").await.0, StatusCode::OK);
+    assert_eq!(rest_call(&a, Method::GET, &format!("/wp-json/wp/v2/pages/{id}"),
+        Some(&author_key), "").await.0, StatusCode::NOT_FOUND);
+    // Owner updates + publishes explicitly; revision saved.
+    let (st, v, _) = rest_call(&a, Method::PATCH,
+        &format!("/wp-json/wp/v2/posts/{id}"), Some(&author_key),
+        r#"{"title":"Mine v2","status":"publish"}"#).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["status"], "publish");
+    assert_eq!(db_count(&a, &format!(
+        "SELECT COUNT(*) FROM revisions WHERE post_id={id}")), 1);
+    assert_eq!(get(&a, "/mine", None).await.0, StatusCode::OK);
+    // Editor key may update/delete anyone's entry.
+    assert_eq!(rest_call(&a, Method::PUT, &format!("/wp-json/wp/v2/posts/{id}"),
+        Some(&editor_key), r#"{"title":"Editor edit"}"#).await.0, StatusCode::OK);
+    let (st, v, _) = rest_call(&a, Method::DELETE,
+        &format!("/wp-json/wp/v2/posts/{id}"), Some(&editor_key), "").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["deleted"], true);
+    assert_eq!(v["previous"]["title"]["rendered"], "Editor edit");
+    assert!(db::get_post(&a.state.db(), id).is_none());
+    // SQLi in title is inert data.
+    let (st, v, _) = rest_call(&a, Method::POST, "/wp-json/wp/v2/posts",
+        Some(&author_key),
+        r#"{"title":"x'); DROP TABLE posts;--"}"#).await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert!(db_count(&a, "SELECT COUNT(*) FROM posts") > 6);
+    let _ = v;
+}
+
+#[tokio::test]
+async fn rest_rate_limit_and_revoked_key() {
+    let a = app();
+    let key = write_key(&a, AUTHOR);
+    let key_id: i64 = a.state.db().query_row(
+        "SELECT id FROM api_keys ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+    for _ in 0..60 {
+        a.state.db().execute(
+            "INSERT INTO mcp_audit(key_id,method,tool,ok) VALUES(?1,'rest','create',1)",
+            [key_id]).unwrap();
+    }
+    assert_eq!(rest_call(&a, Method::POST, "/wp-json/wp/v2/posts", Some(&key),
+        r#"{"title":"Too fast"}"#).await.0, StatusCode::TOO_MANY_REQUESTS);
+    // Revoked key: 401 even for write.
+    let key2 = write_key(&a, AUTHOR);
+    let id2: i64 = a.state.db().query_row(
+        "SELECT id FROM api_keys ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+    crate::mcp::revoke_key(&a.state.db(), id2);
+    assert_eq!(rest_call(&a, Method::POST, "/wp-json/wp/v2/posts", Some(&key2),
+        r#"{"title":"Nope"}"#).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn cli_content_commands_all() {
+    let a = app();
+    let run = |args: &[&str]| crate::cli::content_cmd(&a.state, args, true);
+    // post list + filters + bad kind/status
+    let (code, out) = run(&["post", "list"]);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["ok"], true);
+    assert!(v["posts"].as_array().unwrap().len() >= 6);
+    let (_, out) = run(&["post", "list", "--status", "draft", "--kind", "post"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(v["posts"].as_array().unwrap().iter()
+        .all(|p| p["status"] == "draft" && p["kind"] == "post"));
+    assert_eq!(run(&["post", "list", "--kind", "nope"]).0, 2);
+    assert_eq!(run(&["post", "list", "--status", "private"]).0, 2);
+    // post create: draft default, XSS sanitized, author + terms
+    let (code, out) = run(&["post", "create", "--title", "CLI Post",
+        "--content", "<p>hi</p><script>x</script>", "--author", "author",
+        "--categories", "News", "--tags", "cli"]);
+    assert_eq!(code, 0, "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["status"], "draft");
+    assert_eq!(v["author_id"], AUTHOR);
+    let id = v["id"].as_i64().unwrap();
+    let p = db::get_post(&a.state.db(), id).unwrap();
+    assert!(!p.content.contains("<script") && p.categories == vec!["News"]);
+    assert_eq!(run(&["post", "create"]).0, 2, "title required");
+    assert_eq!(run(&["post", "create", "--title", "X", "--author", "ghost"]).0, 2);
+    assert_eq!(run(&["post", "create", "--title", "X", "--status", "private"]).0, 2);
+    // post publish by slug, then idempotent-ish, unknown target errors
+    let (code, out) = run(&["post", "publish", "cli-post"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(db::get_post(&a.state.db(), id).unwrap().status, "publish");
+    assert_eq!(run(&["post", "publish", &id.to_string()]).0, 0);
+    assert_eq!(run(&["post", "publish", "no-such"]).0, 2);
+    // user list: no password hashes ever
+    let (code, out) = run(&["user", "list"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("admin") && !out.contains("password") && !out.contains("$argon2"));
+    // plugin list/activate/deactivate: missing + invalid refuse
+    let (code, out) = run(&["plugin", "list"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("\"plugins\":[]"), "{out}");
+    assert_eq!(run(&["plugin", "activate", "ghost"]).0, 2);
+    assert_eq!(run(&["plugin", "deactivate", "ghost"]).0, 2);
+    // Real example plugin activates via CLI.
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples/hello-rusty");
+    let dst = a.plugins.join("hello-rusty");
+    std::fs::create_dir_all(&dst).unwrap();
+    for f in ["plugin.toml", "plugin.wasm"] {
+        std::fs::copy(src.join(f), dst.join(f)).unwrap();
+    }
+    assert_eq!(run(&["plugin", "activate", "hello-rusty"]).0, 0);
+    let (_, out) = run(&["plugin", "list"]);
+    assert!(out.contains("\"active\":true"), "{out}");
+    assert_eq!(run(&["plugin", "deactivate", "hello-rusty"]).0, 0);
+    // theme list/activate: built-in ok, ghost refuses
+    let (code, out) = run(&["theme", "list"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("rusty"));
+    assert_eq!(run(&["theme", "activate", "rusty"]).0, 0);
+    assert_eq!(run(&["theme", "activate", "ghost-theme"]).0, 2);
+    // cache clear bumps epoch (running server invalidates via fingerprint)
+    let (code, out) = run(&["cache", "clear"]);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["cache_epoch"], 1);
+    assert_eq!(run(&["cache", "clear"]).0, 0);
+    assert_eq!(db::get_setting(&a.state.db(), "cache_epoch").unwrap(), "2");
+    // Human mode + unknown command
+    let (code, out) = crate::cli::content_cmd(&a.state, &["post", "list"], false);
+    assert_eq!(code, 0);
+    assert!(out.contains("hello"));
+    assert_eq!(run(&["post", "explode"]).0, 2);
+}

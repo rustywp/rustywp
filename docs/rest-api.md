@@ -1,8 +1,9 @@
 # REST API reference
 
 Verified against the router in `core/src/main.rs`. Everything below is
-implemented today; anything not listed does not exist yet (no write API,
-no auth'd REST, no GraphQL — agents use [MCP](mcp-and-ai-agents.md)).
+implemented today; anything not listed does not exist yet (no GraphQL,
+no pagination/filtering yet — agents may also use
+[MCP](mcp-and-ai-agents.md)).
 
 ## Public read API (no auth, visible content only)
 
@@ -26,9 +27,35 @@ Entry shape:
 }
 ```
 
-Private (`_`-prefixed) custom fields are stripped. There is no pagination,
-filtering, or single-entry endpoint yet — fetch the collection or use MCP
-`get_post`.
+Private (`_`-prefixed) custom fields are stripped. No pagination or
+filtering yet.
+
+### `GET /wp-json/wp/v2/posts/<id>` (also `pages`, custom types)
+
+Single entry, WP-shaped (`title.rendered`, `content.rendered`, …).
+Published entries are public; drafts return `404` unless the request
+carries a **write-scope** API key whose creator may touch the entry.
+
+## Write API (API key, write scope)
+
+Same keys as MCP (Admin → API Keys), sent as
+`Authorization: Bearer rwp_…`. Read keys get `403 rest_forbidden`;
+no/bad key `401 rest_not_logged_in`. Rate limit 60/min/key, every call
+audit-logged. Errors are WP-shaped: `{code, message, data:{status}}`.
+
+| Endpoint | What |
+|---|---|
+| `POST /wp-json/wp/v2/posts` | Create (also `pages`, custom types) → `201` |
+| `PUT`/`PATCH /wp-json/wp/v2/posts/<id>` | Update (revision saved) |
+| `DELETE /wp-json/wp/v2/posts/<id>` | Delete → `{deleted:true, previous:{…}}` |
+
+Body fields: `title` (string or `{raw}`), `content` (string or
+`{rendered}`, sanitized), `blocks` (block-editor JSON array — rendered
+and stored, wins over `content`), `status`, `slug`, `categories`/`tags`
+(name arrays). **Draft by default** — publish only with explicit
+`"status":"publish"`. Author is the key's creator; authors can only
+update/delete their own entries, editors/admins any (others get `404`,
+no existence leak).
 
 ## Other public endpoints
 

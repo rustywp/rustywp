@@ -9,11 +9,14 @@
 //! Chunk 7b: WP-style filters, CLI scaffolds, extended MCP, skills pack.
 //! Chunk 8: DB connection pool (WAL), HTTP caching/compression, CLI
 //! status/doctor/backup, release pipeline. See docs/scaling.md.
+//! Chunk 9: block editor, REST write, CLI content commands.
 //! Single binary, SQLite.
 //! This is the target the WP2Rust converter converts INTO.
 //! Modules: db (schema/state), auth (argon2 + sessions), admin (UI),
 //! theme (minijinja templates, autoescaping on).
 mod admin;
+mod blocks;
+mod rest;
 mod cli;
 mod mcp;
 mod backup;
@@ -380,6 +383,10 @@ async fn admin_js() -> Response {
         .into_response()
 }
 
+async fn admin_editor_js() -> Response {
+    ([(header::CONTENT_TYPE, "text/javascript")], admin::EDITOR_JS).into_response()
+}
+
 async fn security_headers(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let mut r = next.run(req).await;
     let h = r.headers_mut();
@@ -524,13 +531,17 @@ fn router(state: AppState) -> Router {
         .route("/", get(home))
         .route("/up", get(health))
         .route("/admin.js", get(admin_js))
+        .route("/admin-editor.js", get(admin_editor_js))
         .route("/search", get(search))
         .route("/sitemap.xml", get(sitemap))
         .route("/robots.txt", get(robots))
         .route("/forms/{slug}/submit", post(tools::submit_form))
         .route("/type/{kind}", get(type_archive))
         .route("/type/{kind}/{slug}", get(type_single))
-        .route("/wp-json/wp/v2/{kind}", get(api_kind))
+        .route("/wp-json/wp/v2/{kind}", get(api_kind).post(rest::create))
+        .route("/wp-json/wp/v2/{kind}/{id}",
+               get(rest::get_one).put(rest::update).patch(rest::update)
+                   .delete(rest::delete))
         .route("/uploads/{name}", get(serve_upload))
         .route("/admin/login", get(admin::login_form).post(admin::login))
         .route("/admin/logout", post(admin::logout))

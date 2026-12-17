@@ -94,7 +94,7 @@ pub fn recent_audit(c: &rusqlite::Connection, limit: i64) -> Vec<AuditRow> {
     })).map(|rows| rows.filter_map(|x| x.ok()).collect()).unwrap_or_default()
 }
 
-fn audit(c: &rusqlite::Connection, key_id: Option<i64>, method: &str,
+pub(crate) fn audit(c: &rusqlite::Connection, key_id: Option<i64>, method: &str,
          tool: &str, ok: bool, detail: &str) {
     let detail: String = detail.chars().take(300).collect();
     c.execute(
@@ -106,7 +106,7 @@ fn audit(c: &rusqlite::Connection, key_id: Option<i64>, method: &str,
 }
 
 /// Resolve the Authorization header to a live (non-revoked) key.
-fn authenticate(c: &rusqlite::Connection, headers: &HeaderMap) -> Option<ApiKey> {
+pub(crate) fn authenticate(c: &rusqlite::Connection, headers: &HeaderMap) -> Option<ApiKey> {
     let raw = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
         .map(|s| s.trim().to_string())
@@ -122,6 +122,15 @@ fn authenticate(c: &rusqlite::Connection, headers: &HeaderMap) -> Option<ApiKey>
             created_by: r.get(4)?, created_at: r.get(5)?, last_used_at: r.get(6)?,
             revoked_at: r.get(7)?,
         })).ok()
+}
+
+/// Shared per-key rate limit (MCP + REST write), counted from audit log.
+pub(crate) fn rate_ok(c: &rusqlite::Connection, key_id: i64) -> bool {
+    let recent: i64 = c.query_row(
+        "SELECT COUNT(*) FROM mcp_audit WHERE key_id=?1
+         AND created_at > datetime('now','-1 minute')",
+        [key_id], |r| r.get(0)).unwrap_or(0);
+    recent < RATE_LIMIT_PER_MIN
 }
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
@@ -541,11 +550,7 @@ pub async fn mcp_endpoint(State(state): State<AppState>, headers: HeaderMap,
     // Rate limit per key, counted from the audit log (single source).
     {
         let c = state.db();
-        let recent: i64 = c.query_row(
-            "SELECT COUNT(*) FROM mcp_audit WHERE key_id=?1
-             AND created_at > datetime('now','-1 minute')",
-            [key.id], |r| r.get(0)).unwrap_or(0);
-        if recent >= RATE_LIMIT_PER_MIN {
+        if !rate_ok(&c, key.id) {
             audit(&c, Some(key.id), "rate_limit", "", false, "rate limit exceeded");
             return (StatusCode::TOO_MANY_REQUESTS,
                     Json(rpc_error(req.get("id").cloned().unwrap_or(Value::Null),

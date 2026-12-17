@@ -61,3 +61,19 @@ with `_` are **private**: admin-only, stripped from REST, themes and MCP.
 sessions are DB-backed cookies (HttpOnly, SameSite=Lax, 7 days, token hashed
 at rest); every admin form is CSRF-protected; login is throttled.
 Not yet: password reset, 2FA, social login, SSO (spec'd, not built).
+
+## Block editor (chunk 9)
+
+The post form edits **blocks**: paragraph, heading (H2–H4), image (media
+library picker or URL), list, quote, code, button, columns (simple,
+1–3), and form-embed blocks. Blocks are stored as structured JSON in
+`posts.blocks_json`; rendered HTML is cached in `posts.content` and
+sanitized at render (every field escaped or scheme-validated — a
+`javascript:` button/image URL renders nothing). Move blocks with the
+↑/↓ buttons (keyboard friendly, no drag required). **Raw HTML** toggle
+is the fallback editor and works with JavaScript off; existing
+(pre-block) posts open as paragraph blocks, and corrupt block JSON
+falls back to the raw HTML instead of losing words. REST write accepts
+the same `blocks` array. Honest limits: no rich-text toolbar inside
+paragraphs (inline HTML allowed), columns edit as paragraph columns,
+no reusable blocks/patterns yet.

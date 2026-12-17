@@ -2,6 +2,7 @@
 //! users, settings. Brand: coral #FF6B4A / ink #2B211F, Baloo 2 + Nunito.
 use crate::auth;
 use crate::db::{self, esc, AppState, Post, User};
+use crate::blocks;
 use crate::plugin;
 use crate::theme;
 use axum::{
@@ -33,6 +34,12 @@ label{font-weight:800;font-size:14px}.muted{color:#8a7468}.err{background:#fdece
 .card{overflow-x:auto}.badge{display:inline-block;background:var(--mist);border-radius:999px;padding:1px 10px;font-size:12px;font-weight:800}
 .badge.pending{background:#fde68a}.badge.approved{background:#a7f3d0}.badge.spam{background:#fecaca}.badge.scheduled{background:#bfdbfe}
 .inline{display:inline}.actions form{display:inline-block;margin-right:6px}
+.block{border:1px solid #f0e2da;border-left:4px solid var(--coral);border-radius:12px;padding:12px;margin:10px 0;background:#fffdfb}
+.block-head{display:flex;gap:6px;align-items:center;margin-bottom:6px}.block-head b{flex:1;text-transform:capitalize}
+.block-head button{border:1px solid var(--mist);background:#fff;border-radius:8px;padding:3px 10px;cursor:pointer;font-family:inherit;font-weight:800}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid var(--teal);outline-offset:1px}
+.block textarea,.block input,.block select{margin:4px 0 8px}.editor-bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0}
+.editor-bar select{width:auto;margin:0}
 "#;
 
 pub(crate) fn layout(title: &str, user: Option<&User>, csrf: &str, body: &str) -> Html<String> {
@@ -211,7 +218,7 @@ fn capitalize(s: &str) -> String {
     ch.next().map(|c| c.to_ascii_uppercase().to_string() + ch.as_str()).unwrap_or_default()
 }
 
-fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::Revision]) -> String {
+fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::Revision], media: &[(String, String)]) -> String {
     let (action, title, slug, content, status, cats, tags, heading) = match p {
         Some(p) => (format!("/admin/posts/{}/edit", p.id), p.title.clone(), p.slug.clone(),
                     p.content.clone(), p.status.clone(), p.categories.join(", "),
@@ -240,13 +247,41 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
         }
         _ => String::new(),
     };
+    let initial_blocks = serde_json::to_string(&blocks::editor_blocks(
+        p.map(|p| p.blocks_json.as_str()).unwrap_or(""), &content))
+        .unwrap_or_else(|_| "[]".into());
+    let media_options: String = media.iter().map(|(file, name)| format!(
+        r#"<option value="/uploads/{}">{}</option>"#, esc(file), esc(name))).collect();
     format!(r#"<h1>{heading}</h1><div class="card">
       <form method="post" action="{action}">
       <input type="hidden" name="csrf" value="{}"><input type="hidden" name="kind" value="{kind}">
       <label>Title</label><input name="title" required value="{}">
       <label>Slug <span class="muted">(blank = from title)</span></label><input name="slug" value="{}">
-      <label>Content <span class="muted">(HTML allowed)</span></label>
-      <textarea name="content" rows="12">{}</textarea>
+      <label>Content</label>
+      <input type="hidden" name="editor_mode" id="editor-mode" value="raw">
+      <input type="hidden" name="blocks_json" id="blocks-json" value="{}">
+      <div id="block-editor" hidden>
+        <div id="blocks"></div>
+        <div class="editor-bar">
+          <label for="add-block-type">Add block</label>
+          <select id="add-block-type">
+            <option value="paragraph">Paragraph</option><option value="heading">Heading</option>
+            <option value="image">Image</option><option value="list">List</option>
+            <option value="quote">Quote</option><option value="code">Code</option>
+            <option value="button">Button</option><option value="columns">Columns</option>
+            <option value="form">Form embed</option></select>
+          <button class="btn ghost" type="button" id="add-block">+ Add</button>
+          <button class="btn ghost" type="button" id="toggle-raw">Raw HTML</button>
+        </div>
+        <p class="muted">Blocks are stored as structured JSON; rendered HTML is cached and sanitized. Move blocks with ↑ ↓ buttons (keyboard friendly).</p>
+      </div>
+      <div id="raw-wrap">
+        <label>Raw HTML <span class="muted">(fallback editor; used when JavaScript is off)</span></label>
+        <textarea name="content" id="raw-content" rows="12">{}</textarea>
+        <button class="btn ghost" type="button" id="toggle-blocks" hidden>Block editor</button>
+      </div>
+      <select id="media-options" hidden aria-hidden="true"><option value="">Choose from media library…</option>{}</select>
+      <script src="/admin-editor.js"></script>
       <label>Status</label><select name="status">
         <option value="publish"{}>Publish</option><option value="draft"{}>Draft</option></select>
       <label>Categories <span class="muted">(comma separated)</span></label>
@@ -264,7 +299,7 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
       <button class="btn" type="submit">Save {kind}</button>
       <a class="btn ghost" href="/admin/posts?kind={kind}">Cancel</a>
       </form></div>{rev_html}"#,
-        s.csrf, esc(&title), esc(&slug), esc(&content),
+        s.csrf, esc(&title), esc(&slug), esc(&initial_blocks), esc(&content), media_options,
         sel("publish"), sel("draft"), esc(&cats), esc(&tags),
         esc(&publish_at),
         esc(p.map(|p| p.seo_title.as_str()).unwrap_or("")),
@@ -275,7 +310,38 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
 pub async fn new_post_form(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<KindQuery>) -> Response {
     let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
     let kind = kind_of(&state, &q);
-    layout(&format!("New {kind}"), Some(&s.user), &s.csrf, &post_form(&s, &kind, None, &[])).into_response()
+    let media = media_options(&state);
+    layout(&format!("New {kind}"), Some(&s.user), &s.csrf, &post_form(&s, &kind, None, &[], &media)).into_response()
+}
+
+fn media_options(state: &AppState) -> Vec<(String, String)> {
+    let c = state.db();
+    let mut st = match c.prepare(
+        "SELECT filename,original_name FROM media ORDER BY id DESC LIMIT 200") {
+        Ok(s) => s, Err(_) => return vec![],
+    };
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map(|rows| rows.filter_map(|x| x.ok()).collect()).unwrap_or_default()
+}
+
+/// Resolve submitted content: block mode renders validated blocks and
+/// caches HTML; corrupt blocks JSON falls back to the raw HTML field so
+/// words are never lost. Raw mode clears blocks unless content is
+/// unchanged (no-JS save of other fields keeps the block structure).
+fn resolve_content(f: &PostForm, existing: Option<&Post>) -> (String, String) {
+    if f.editor_mode.as_deref() == Some("blocks") {
+        if let Some(raw) = f.blocks_json.as_deref().filter(|b| !b.trim().is_empty()) {
+            if let Ok(parsed) = blocks::parse_blocks(raw) {
+                let normalized = serde_json::to_string(&parsed).unwrap_or_default();
+                return (blocks::render_blocks(&parsed), normalized);
+            }
+        }
+        return (db::sanitize_html(&f.content), String::new());
+    }
+    let html = db::sanitize_html(&f.content);
+    let keep = existing.filter(|p| p.content == html)
+        .map(|p| p.blocks_json.clone()).unwrap_or_default();
+    (html, keep)
 }
 
 #[derive(Deserialize)]
@@ -287,6 +353,8 @@ pub struct PostForm {
     #[serde(default)] meta: Option<String>,
     #[serde(default)] seo_title: Option<String>,
     #[serde(default)] seo_description: Option<String>,
+    #[serde(default)] editor_mode: Option<String>,
+    #[serde(default)] blocks_json: Option<String>,
 }
 
 fn clean_kind(state: &AppState, k: &str) -> String {
@@ -348,6 +416,9 @@ fn validate_post(f: &PostForm) -> Result<(), Response> {
     if f.title.trim().is_empty() { return Err(forbidden("Title is required.")); }
     if f.title.chars().count() > 300 { return Err(forbidden("Title is too long (max 300 characters).")); }
     if f.content.len() > 1_000_000 { return Err(forbidden("Content is too large (max 1 MB).")); }
+    if f.blocks_json.as_deref().is_some_and(|b| b.len() > blocks::MAX_BLOCKS_JSON) {
+        return Err(forbidden("Blocks are too large (max 512 KB)."));
+    }
     if f.slug.chars().count() > 200 { return Err(forbidden("Slug is too long.")); }
     if f.seo_title.as_deref().is_some_and(|v| v.chars().count() > 300) {
         return Err(forbidden("SEO title is too long (max 300 characters)."));
@@ -374,10 +445,11 @@ pub async fn create_post(State(state): State<AppState>, headers: HeaderMap, Form
         let c = state.db();
         let base = if f.slug.trim().is_empty() { db::slugify(&f.title) } else { db::slugify(&f.slug) };
         let slug = db::unique_slug(&c, &base, 0);
-        if c.execute("INSERT INTO posts(slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                  rusqlite::params![slug, f.title.trim(), db::sanitize_html(&f.content), kind, clean_status(&f.status), s.user.id, publish_at,
+        let (content_html, blocks_json) = resolve_content(&f, None);
+        if c.execute("INSERT INTO posts(slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description,blocks_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                  rusqlite::params![slug, f.title.trim(), content_html, kind, clean_status(&f.status), s.user.id, publish_at,
                       f.seo_title.as_deref().unwrap_or("").trim(),
-                      f.seo_description.as_deref().unwrap_or("").trim()]).is_err() {
+                      f.seo_description.as_deref().unwrap_or("").trim(), blocks_json]).is_err() {
             return forbidden("Could not save the post.");
         }
         let id = c.last_insert_rowid();
@@ -401,9 +473,10 @@ pub async fn edit_post_form(State(state): State<AppState>, headers: HeaderMap, P
         let c = state.db();
         (db::get_post(&c, id), db::list_revisions(&c, id))
     };
+    let media = media_options(&state);
     match post {
         Some(p) if s.user.can_edit_post(p.author_id) =>
-            layout("Edit", Some(&s.user), &s.csrf, &post_form(&s, &p.kind.clone(), Some(&p), &revisions)).into_response(),
+            layout("Edit", Some(&s.user), &s.csrf, &post_form(&s, &p.kind.clone(), Some(&p), &revisions, &media)).into_response(),
         Some(_) => (StatusCode::NOT_FOUND, Html("<h1>404</h1>".to_string())).into_response(),
         None => (StatusCode::NOT_FOUND, Html("<h1>404</h1>".to_string())).into_response(),
     }
@@ -433,7 +506,7 @@ pub async fn update_post(State(state): State<AppState>, headers: HeaderMap, Path
         let base = if f.slug.trim().is_empty() { db::slugify(&f.title) } else { db::slugify(&f.slug) };
         let slug = db::unique_slug(&c, &base, id);
         let new_title = f.title.trim().to_string();
-        let new_content = db::sanitize_html(&f.content);
+        let (new_content, new_blocks) = resolve_content(&f, Some(&existing));
         let new_status = clean_status(&f.status);
         let new_publish = publish_at.clone().unwrap_or_else(|| existing.publish_at.clone());
         // Snapshot the previous version as a revision when anything changed.
@@ -446,8 +519,8 @@ pub async fn update_post(State(state): State<AppState>, headers: HeaderMap, Path
             .unwrap_or_else(|| existing.seo_title.clone());
         let new_seo_desc = f.seo_description.as_deref().map(|v| v.trim().to_string())
             .unwrap_or_else(|| existing.seo_description.clone());
-        if c.execute("UPDATE posts SET slug=?1,title=?2,content=?3,status=?4,publish_at=?5,seo_title=?6,seo_description=?7,updated_at=datetime('now') WHERE id=?8",
-                  rusqlite::params![slug, new_title, new_content, new_status, new_publish, new_seo_title, new_seo_desc, id]).is_err() {
+        if c.execute("UPDATE posts SET slug=?1,title=?2,content=?3,status=?4,publish_at=?5,seo_title=?6,seo_description=?7,blocks_json=?8,updated_at=datetime('now') WHERE id=?9",
+                  rusqlite::params![slug, new_title, new_content, new_status, new_publish, new_seo_title, new_seo_desc, new_blocks, id]).is_err() {
             return forbidden("Could not save the post.");
         }
         db::assign_terms(&c, id, &f.categories, &f.tags);
@@ -797,7 +870,7 @@ pub async fn restore_revision(
     let slug = db::unique_slug(&c, &rev.slug, id);
     let status = clean_status(&rev.status);
     if c.execute(
-        "UPDATE posts SET slug=?1,title=?2,content=?3,status=?4,publish_at=?5,updated_at=datetime('now') WHERE id=?6",
+        "UPDATE posts SET slug=?1,title=?2,content=?3,status=?4,publish_at=?5,blocks_json='',updated_at=datetime('now') WHERE id=?6",
         rusqlite::params![slug, rev.title, db::sanitize_html(&rev.content), status, rev.publish_at, id],
     ).is_err() {
         return forbidden("Could not restore the revision.");
@@ -1560,3 +1633,110 @@ pub async fn revoke_api_key(State(state): State<AppState>, headers: HeaderMap,
     { let c = state.db(); crate::mcp::revoke_key(&c, id); }
     redirect("/admin/api-keys")
 }
+
+/// Block editor JS (chunk 9): vanilla, no deps, CSP-safe external file.
+/// State = blocks array; hidden #blocks-json is the submit payload;
+/// #raw-content stays as the no-JS / corruption fallback.
+pub const EDITOR_JS: &str = r#"
+(function(){
+var mode=document.getElementById('editor-mode'),hidden=document.getElementById('blocks-json'),
+raw=document.getElementById('raw-content'),wrap=document.getElementById('block-editor'),
+rawWrap=document.getElementById('raw-wrap'),list=document.getElementById('blocks');
+if(!mode||!hidden||!raw||!wrap)return;
+var blocks=[];
+try{blocks=JSON.parse(hidden.value||'[]');}catch(e){blocks=[];}
+if(!Array.isArray(blocks)||!blocks.length)blocks=[{type:'paragraph',text:raw.value||''}];
+var rawAtToggle=null;
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function sync(){hidden.value=JSON.stringify(blocks);
+  raw.value=blocks.map(function(b){return b.text?'<p>'+esc(b.text)+'</p>':'';}).join('\n');}
+function el(tag,text){var e=document.createElement(tag);if(text)e.textContent=text;return e;}
+function field(label,input){var w=el('div');var l=el('label',label);l.appendChild(input);w.appendChild(l);return w;}
+function textInput(val,on){var i=el('input');i.value=val||'';i.addEventListener('input',function(){on(i.value);sync();});return i;}
+function textArea(val,rows,on){var i=el('textarea');i.rows=rows;i.value=val||'';
+  i.addEventListener('input',function(){on(i.value);sync();});return i;}
+function colText(col){return (col||[]).map(function(b){
+  return b.text||(b.items||[]).join('\n')||'';}).join('\n\n');}
+function render(focusIdx){
+  list.innerHTML='';
+  blocks.forEach(function(b,idx){
+    var card=el('div');card.className='block';
+    var head=el('div');head.className='block-head';
+    head.appendChild(el('b',b.type));
+    [['↑','Move block up',function(){if(idx>0){var t=blocks[idx-1];blocks[idx-1]=blocks[idx];blocks[idx]=t;sync();render(idx-1);}}],
+     ['↓','Move block down',function(){if(idx<blocks.length-1){var t=blocks[idx+1];blocks[idx+1]=blocks[idx];blocks[idx]=t;sync();render(idx+1);}}],
+     ['Delete','Delete block',function(){blocks.splice(idx,1);if(!blocks.length)blocks=[{type:'paragraph',text:''}];sync();render(Math.max(0,idx-1));}]
+    ].forEach(function(spec){var btn=el('button',spec[0]);btn.type='button';
+      btn.setAttribute('aria-label',spec[1]);btn.addEventListener('click',spec[2]);head.appendChild(btn);});
+    card.appendChild(head);
+    if(b.type==='paragraph'||b.type==='quote'||b.type==='code'){
+      card.appendChild(field(b.type==='code'?'Code':'Text',
+        textArea(b.text,b.type==='code'?6:4,function(v){b.text=v;})));
+      if(b.type==='quote')card.appendChild(field('Cite',
+        textInput(b.cite,function(v){b.cite=v;})));
+    }else if(b.type==='heading'){
+      var sel=el('select');[2,3,4].forEach(function(n){var o=el('option','H'+n);o.value=n;
+        if((b.level||2)===n)o.selected=true;sel.appendChild(o);});
+      sel.addEventListener('change',function(){b.level=parseInt(sel.value,10);sync();});
+      card.appendChild(field('Level',sel));
+      card.appendChild(field('Text',textInput(b.text,function(v){b.text=v;})));
+    }else if(b.type==='image'){
+      var picker=el('select');var src=document.getElementById('media-options');
+      if(src)picker.innerHTML=src.innerHTML;
+      picker.setAttribute('aria-label','Choose image from media library');
+      var url=textInput(b.url,function(v){b.url=v;});
+      picker.addEventListener('change',function(){if(picker.value){b.url=picker.value;url.value=picker.value;sync();}});
+      card.appendChild(field('Media library',picker));
+      card.appendChild(field('Image URL',url));
+      card.appendChild(field('Alt text',textInput(b.alt,function(v){b.alt=v;})));
+      card.appendChild(field('Caption',textInput(b.caption,function(v){b.caption=v;})));
+    }else if(b.type==='list'){
+      card.appendChild(field('Items (one per line)',
+        textArea((b.items||[]).join('\n'),5,function(v){
+          b.items=v.split('\n').filter(function(x){return x.trim();});})));
+      var chk=el('input');chk.type='checkbox';chk.checked=!!b.ordered;
+      chk.addEventListener('change',function(){b.ordered=chk.checked;sync();});
+      card.appendChild(field('Numbered list',chk));
+    }else if(b.type==='button'){
+      card.appendChild(field('Button text',textInput(b.text,function(v){b.text=v;})));
+      card.appendChild(field('Link URL',textInput(b.url,function(v){b.url=v;})));
+    }else if(b.type==='columns'){
+      b.columns=b.columns||[[{type:'paragraph',text:''}],[{type:'paragraph',text:''}]];
+      b.columns.forEach(function(col,ci){
+        card.appendChild(field('Column '+(ci+1),
+          textArea(colText(col),4,function(v){
+            b.columns[ci]=[{type:'paragraph',text:v}];})));
+      });
+    }else if(b.type==='form'){
+      card.appendChild(field('Form slug',textInput(b.slug,function(v){b.slug=v.trim();})));
+    }
+    list.appendChild(card);
+  });
+  if(focusIdx!=null&&list.children[focusIdx]){
+    var btn=list.children[focusIdx].querySelector('button');
+    if(btn)btn.focus();
+  }
+}
+document.getElementById('add-block').addEventListener('click',function(){
+  var t=document.getElementById('add-block-type').value;
+  var b={type:t};
+  if(t==='list')b.items=[''];
+  if(t==='columns')b.columns=[[{type:'paragraph',text:''}],[{type:'paragraph',text:''}]];
+  if(t==='heading')b.level=2;
+  blocks.push(b);sync();render(blocks.length-1);
+});
+function showBlocks(){mode.value='blocks';wrap.hidden=false;rawWrap.hidden=true;render();}
+function showRaw(){sync();rawAtToggle=raw.value;mode.value='raw';
+  wrap.hidden=true;rawWrap.hidden=false;
+  document.getElementById('toggle-blocks').hidden=false;raw.focus();}
+document.getElementById('toggle-raw').addEventListener('click',showRaw);
+document.getElementById('toggle-blocks').addEventListener('click',function(){
+  if(rawAtToggle!==null&&raw.value!==rawAtToggle){
+    blocks=[{type:'paragraph',text:raw.value}];sync();
+  }
+  showBlocks();
+});
+raw.form.addEventListener('submit',function(){if(mode.value==='blocks')sync();});
+showBlocks();sync();
+})();
+"#;
