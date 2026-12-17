@@ -10,8 +10,8 @@ smaller.
 | WordPress | RustyWP | Honest difference |
 |---|---|---|
 | `add_action('publish_post', …)` | `post_published` hook in a WASM plugin | JSON payload, sandboxed, declare it in `plugin.toml` |
-| `add_filter('the_content', …)` | `page_render` hook returning HTML to append | Append-only for now; output is sanitized; no mutating core HTML yet |
-| Other actions/filters | `comment_submitted`, `form_submitted` | Only 4 hooks today — see [hooks.md](hooks.md); more via RFC |
+| `add_filter('the_content', …)` | `the_content` filter (+ `the_title`, `excerpt`, `menu_items`), `priority` in manifest | Value in → JSON value out, priority order; content re-sanitized, titles escaped, menu URLs re-validated. `page_render` hook still appends HTML |
+| Other actions/filters | `comment_submitted`, `form_submitted` + 4 filters | 4 hooks + 4 filters today — see [hooks.md](hooks.md); more via RFC |
 | Plugin = PHP folder, full server access | Plugin = `plugin.toml` + `plugin.wasm`, declared permissions | No filesystem/network/WASI; crash or loop = killed + logged, site stays up |
 | `register_post_type()` | Custom post types in Admin → Types | Same idea: own archive `/type/{slug}`, own REST collection |
 | Custom fields / post meta | Custom fields (`key=value`, `_key` = private) | Private keys never reach public pages or REST |
@@ -33,7 +33,7 @@ smaller.
 | Form plugins (CF7 etc.) | Forms built in | Fields, inbox, CSV export, `form_submitted` hook |
 | Backup plugins | Backup export/restore built in | Content + media zip; themes/plugins folders not included yet |
 | `wp-config.php` | Environment variables | `RUSTYWP_ADMIN_USER/PASS`, `PORT`, `RUSTYWP_DB`… see [deployment.md](deployment.md) |
-| WP-CLI | Not yet | Admin + MCP + REST today; CLI is planned (chunk 7) |
+| WP-CLI | `rustywp new site\|plugin\|theme`, `rustywp dev` | Scaffolds + dev mode + `--json` for agents; no content/DB commands yet — Admin/MCP/REST for those. See [cli.md](cli.md) |
 | Multisite | Not yet | Data model is multisite-ready; UI is not shipped |
 | WooCommerce / Elementor | Not supported | Honest no. Converter labels these manual today |
 
@@ -49,6 +49,8 @@ version = "0.1.0"
 permissions = ["settings"]        # read_posts, write_posts, read_media,
                                   # send_email, http_fetch, settings
 hooks = ["page_render"]
+filters = ["the_title"]   # the_content, the_title, excerpt, menu_items
+priority = 10             # lower runs first, like WP
 ```
 
 `write_posts` can only create **drafts** — a human publishes, always.
@@ -73,7 +75,8 @@ then export WXR from WordPress and import at **Admin → Import**
 
 ## For your AI agent
 
-Point it at `llms.txt` on the docs site, `AGENTS.md` + `SKILL.md` in
-the repo, and give it an MCP key (Admin → API Keys). It can read
-published content and create drafts; it cannot publish. See
+Point it at `llms.txt` on the docs site, `AGENTS.md` + `SKILL.md` +
+`skills/` in the repo, and give it an MCP key (Admin → API Keys). It
+can read published content, draft/update its own drafts, and publish
+only with write scope + explicit `confirm=true` from you. See
 [mcp-and-ai-agents.md](mcp-and-ai-agents.md).

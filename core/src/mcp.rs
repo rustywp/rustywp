@@ -1,11 +1,14 @@
 //! MCP server (chunk 6): POST /mcp, JSON-RPC 2.0 (streamable-HTTP style,
 //! request/response only — no SSE). API-key auth, no anonymous access.
 //! Keys are created by an admin (Admin → API Keys), shown once, stored
-//! SHA-256-hashed. Scopes: `read` (list/get/search/media/site info) and
-//! `write` (read + create_draft). Agents can only ever create drafts —
-//! a human publishes. Every call is audit-logged and rate-limited.
+//! SHA-256-hashed. Scopes: `read` (content/themes/plugins/menus/form
+//! submissions with emails redacted) and `write` (read + create/update
+//! own drafts + publish own draft with explicit confirm=true — the
+//! human's instruction, never the agent's whim). Every call is
+//! audit-logged and rate-limited.
 use crate::auth;
 use crate::db::{self, AppState, Post};
+use crate::{plugin, theme};
 use axum::{
     body::Bytes,
     extract::State,
@@ -175,7 +178,33 @@ fn tool_defs() -> Value {
              "title": {"type": "string"}, "content": {"type": "string"},
              "kind": {"type": "string", "default": "post"},
              "categories": {"type": "array", "items": {"type": "string"}},
-             "tags": {"type": "array", "items": {"type": "string"}}}}}
+             "tags": {"type": "array", "items": {"type": "string"}}}}},
+        {"name": "list_themes",
+         "description": "Installed themes (built-in + folders), which is active, validity errors.",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "list_plugins",
+         "description": "Installed WASM plugins: active state, declared permissions, hooks, filters, priority.",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "list_menus",
+         "description": "Menus and their items (label/url/order). Draft-linked items show no target title.",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "form_submissions",
+         "description": "Built-in form submissions, newest first. Email values are redacted unless the key has write scope.",
+         "inputSchema": {"type": "object", "properties": {
+             "form": {"type": "string", "description": "form slug; omit for all forms"},
+             "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}}}},
+        {"name": "update_draft",
+         "description": "Update a draft YOU created (write scope): title, content, categories, tags. Published posts and other authors' drafts cannot be touched.",
+         "inputSchema": {"type": "object", "required": ["id"], "properties": {
+             "id": {"type": "integer"}, "title": {"type": "string"},
+             "content": {"type": "string"},
+             "categories": {"type": "array", "items": {"type": "string"}},
+             "tags": {"type": "array", "items": {"type": "string"}}}}},
+        {"name": "publish_post",
+         "description": "Publish a draft YOU created (write scope). Requires confirm=true — only pass it when the human explicitly asked to publish.",
+         "inputSchema": {"type": "object", "required": ["id", "confirm"], "properties": {
+             "id": {"type": "integer"},
+             "confirm": {"type": "boolean", "description": "must be true, set only on explicit human instruction"}}}}
     ])
 }
 
@@ -190,6 +219,42 @@ fn csv_arg(args: &Value, name: &str) -> String {
         .map(|a| a.iter().filter_map(|v| v.as_str()).take(50)
             .collect::<Vec<_>>().join(","))
         .unwrap_or_default()
+}
+
+/// A draft this key's creator owns. Published posts, scheduled posts and
+/// other authors' drafts are all the same error — no existence leak.
+fn own_draft(c: &rusqlite::Connection, key: &ApiKey, id: i64) -> Result<Post, String> {
+    db::get_post(c, id)
+        .filter(|p| p.status == "draft" && p.author_id.is_some()
+                    && p.author_id == key.created_by)
+        .ok_or_else(|| "not found: no draft with that id owned by this key's creator".to_string())
+}
+
+/// Redact email-looking values (field name mentions mail, or the value
+/// itself looks like an address) for read-scope keys.
+fn redact_emails(fields: &mut Value) {
+    if let Value::Object(map) = fields {
+        for (k, v) in map.iter_mut() {
+            if let Value::String(s) = v {
+                let key_says_email = k.to_ascii_lowercase().contains("mail");
+                let value_is_email = !s.contains(char::is_whitespace)
+                    && s.split_once('@').is_some_and(|(a, b)| !a.is_empty() && b.contains('.'));
+                if key_says_email || value_is_email {
+                    *s = "[redacted]".into();
+                } else if s.contains('@') {
+                    // Scrub email-looking substrings inside free text too.
+                    *s = s.split_whitespace().map(|word| {
+                        let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric()
+                            && !matches!(c, '@' | '.' | '-' | '_' | '+'));
+                        if trimmed.split_once('@').is_some_and(|(a, b)|
+                            !a.is_empty() && b.contains('.')) {
+                            "[redacted]"
+                        } else { word }
+                    }).collect::<Vec<_>>().join(" ");
+                }
+            }
+        }
+    }
 }
 
 /// Run one tool. Err(message) becomes a JSON-RPC error; scope denial is
@@ -297,12 +362,149 @@ fn run_tool(state: &AppState, key: &ApiKey, name: &str, args: &Value)
             Ok(json!({"id": id, "slug": slug, "kind": kind, "status": "draft",
                       "note": "Draft created. A human must review and publish it in admin."}))
         }
+        "list_themes" => {
+            let active = theme::active_slug(state);
+            let themes: Vec<Value> = theme::discover(&state.themes).iter().map(|t| json!({
+                "slug": t.slug, "name": t.display_name(),
+                "version": t.manifest.as_ref().map(|m| m.version.clone()).unwrap_or_default(),
+                "parent": t.manifest.as_ref().and_then(|m| m.parent.clone()),
+                "builtin": t.builtin, "active": t.slug == active && t.is_valid(),
+                "valid": t.is_valid(), "error": t.error,
+            })).collect();
+            Ok(json!({"active_theme": active, "themes": themes}))
+        }
+        "list_plugins" => {
+            let plugins: Vec<Value> = plugin::discover(state).iter().map(|p| json!({
+                "slug": p.slug, "name": p.display_name(),
+                "version": p.manifest.as_ref().map(|m| m.version.clone()).unwrap_or_default(),
+                "active": p.active, "valid": p.is_valid(), "error": p.error,
+                "permissions": p.manifest.as_ref().map(|m| m.permissions.clone()).unwrap_or_default(),
+                "hooks": p.manifest.as_ref().map(|m| m.hooks.clone()).unwrap_or_default(),
+                "filters": p.manifest.as_ref().map(|m| m.filters.clone()).unwrap_or_default(),
+                "priority": p.manifest.as_ref().map(|m| m.priority).unwrap_or(10),
+            })).collect();
+            Ok(json!({"plugins": plugins}))
+        }
+        "list_menus" => {
+            let c = state.db();
+            let mut st = c.prepare(
+                "SELECT id,name,is_primary FROM menus ORDER BY is_primary DESC, id")
+                .map_err(|_| "menus unavailable".to_string())?;
+            let menus: Vec<(i64, String, bool)> = st.query_map([], |r| Ok((
+                r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)))
+                .map(|rows| rows.filter_map(|x| x.ok()).collect()).unwrap_or_default();
+            drop(st);
+            let menus: Vec<Value> = menus.into_iter().map(|(id, name, primary)| {
+                let mut st = c.prepare(
+                    "SELECT mi.label,mi.url,mi.position,p.slug,
+                            (p.id IS NOT NULL AND p.status='publish'
+                             AND (p.publish_at IS NULL OR p.publish_at <= datetime('now')))
+                     FROM menu_items mi LEFT JOIN posts p ON p.id=mi.post_id
+                     WHERE mi.menu_id=?1 ORDER BY mi.position, mi.id").unwrap();
+                let items: Vec<Value> = st.query_map([id], |r| {
+                    let label: String = r.get(0)?;
+                    let url: String = r.get(1)?;
+                    let position: i64 = r.get(2)?;
+                    let slug: Option<String> = r.get(3)?;
+                    let visible: bool = r.get(4)?;
+                    // Linked item: public URL only while target is visible;
+                    // never leak a draft's slug/title through MCP either.
+                    let url = match (&slug, visible) {
+                        (Some(s), true) => format!("/{s}"),
+                        (Some(_), false) => String::new(),
+                        _ => url,
+                    };
+                    Ok(json!({"label": label, "url": url, "position": position}))
+                }).map(|rows| rows.filter_map(|x| x.ok()).collect()).unwrap_or_default();
+                json!({"id": id, "name": name, "primary": primary, "items": items})
+            }).collect();
+            Ok(json!({"menus": menus}))
+        }
+        "form_submissions" => {
+            let form_slug = str_arg(args, "form");
+            let c = state.db();
+            let mut st = c.prepare(
+                "SELECT s.id,f.slug,f.name,s.data_json,s.created_at
+                 FROM form_submissions s JOIN forms f ON f.id=s.form_id
+                 WHERE (?1 IS NULL OR f.slug=?1)
+                 ORDER BY s.id DESC LIMIT ?2")
+                .map_err(|_| "submissions unavailable".to_string())?;
+            let rows: Vec<(i64, String, String, String, String)> = st.query_map(
+                rusqlite::params![form_slug, limit_arg(args) as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .map(|rows| rows.filter_map(|x| x.ok()).collect()).unwrap_or_default();
+            let submissions: Vec<Value> = rows.into_iter().map(|(id, slug, name, data, at)| {
+                let mut fields: Value = serde_json::from_str(&data).unwrap_or_else(|_| json!({}));
+                if !key.can_write() {
+                    redact_emails(&mut fields);
+                }
+                json!({"id": id, "form": slug, "form_name": name,
+                       "fields": fields, "created_at": at})
+            }).collect();
+            Ok(json!({"submissions": submissions,
+                      "emails_redacted": !key.can_write()}))
+        }
+        "update_draft" => {
+            let id = args.get("id").and_then(|v| v.as_i64())
+                .ok_or("update_draft needs the draft id")?;
+            let c = state.db();
+            let post = own_draft(&c, key, id)?;
+            let title = str_arg(args, "title").unwrap_or_else(|| post.title.clone());
+            let title = title.trim();
+            if title.is_empty() || title.chars().count() > 300 {
+                return Err("title is required (max 300 characters)".into());
+            }
+            let content = str_arg(args, "content").unwrap_or_else(|| post.content.clone());
+            if content.len() > 200_000 {
+                return Err("content is too large (max 200 KB)".into());
+            }
+            db::save_revision(&c, &post);
+            c.execute(
+                "UPDATE posts SET title=?1,content=?2,updated_at=datetime('now')
+                 WHERE id=?3 AND status='draft'",
+                rusqlite::params![title, db::sanitize_html(&content), id])
+                .map_err(|_| "could not update draft".to_string())?;
+            if args.get("categories").is_some() || args.get("tags").is_some() {
+                let cats = if args.get("categories").is_some() {
+                    csv_arg(args, "categories") } else { post.categories.join(",") };
+                let tags = if args.get("tags").is_some() {
+                    csv_arg(args, "tags") } else { post.tags.join(",") };
+                db::assign_terms(&c, id, &cats, &tags);
+            }
+            Ok(json!({"id": id, "slug": post.slug, "status": "draft",
+                      "note": "Draft updated. Still unpublished."}))
+        }
+        "publish_post" => {
+            // Explicit human confirmation, enforced server-side: anything
+            // but boolean true is a refusal, and nothing changes.
+            if args.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
+                return Err("publish_post requires confirm=true. Only set it when                             the human explicitly asked you to publish.".into());
+            }
+            let id = args.get("id").and_then(|v| v.as_i64())
+                .ok_or("publish_post needs the draft id")?;
+            let (slug, title, kind) = {
+                let c = state.db();
+                let post = own_draft(&c, key, id)?;
+                c.execute(
+                    "UPDATE posts SET status='publish',publish_at=NULL,
+                     updated_at=datetime('now') WHERE id=?1 AND status='draft'", [id])
+                    .map_err(|_| "could not publish".to_string())?;
+                (post.slug, post.title, post.kind)
+            }; // lock released before hooks
+            plugin::fire_hook(state, "post_published", json!({
+                "post": {"id": id, "slug": slug, "title": title, "kind": kind}}));
+            Ok(json!({"id": id, "slug": slug, "status": "publish",
+                      "url": format!("/{slug}")}))
+        }
         _ => Err(format!("unknown tool '{name}'")),
     }
 }
 
 const KNOWN_TOOLS: &[&str] = &["list_posts", "get_post", "search",
-                               "list_media", "site_info", "create_draft"];
+                               "list_media", "site_info", "create_draft",
+                               "list_themes", "list_plugins", "list_menus",
+                               "form_submissions", "update_draft", "publish_post"];
+const WRITE_TOOLS: &[&str] = &["create_draft", "update_draft", "publish_post"];
 
 /// POST /mcp — the whole MCP surface. Auth first, then JSON-RPC dispatch.
 pub async fn mcp_endpoint(State(state): State<AppState>, headers: HeaderMap,
@@ -390,7 +592,7 @@ fn dispatch(state: &AppState, key: &ApiKey, req: &Value, id: Value)
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "rustywp-core",
                                "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "RustyWP CMS. Read tools return published content only. create_draft (write scope) always creates a draft for human review.",
+                "instructions": "RustyWP CMS. Read tools return published content only; form emails are redacted for read keys. create_draft/update_draft (write scope) touch only your own drafts. publish_post needs write scope AND confirm=true, set only on explicit human instruction.",
             })), String::new(), true, String::new())
         }
         "ping" => (StatusCode::OK, rpc_result(id, json!({})),
@@ -408,10 +610,10 @@ fn dispatch(state: &AppState, key: &ApiKey, req: &Value, id: Value)
                         rpc_error(id, -32602, &format!("unknown tool '{name}'")),
                         name.to_string(), false, "unknown tool".into());
             }
-            if name == "create_draft" && !key.can_write() {
+            if WRITE_TOOLS.contains(&name) && !key.can_write() {
                 return (StatusCode::OK,
                         rpc_error(id, -32003,
-                            "scope denied: create_draft needs a write-scope API key"),
+                            &format!("scope denied: {name} needs a write-scope API key")),
                         name.to_string(), false, "scope denied".into());
             }
             match run_tool(state, key, name, &args) {

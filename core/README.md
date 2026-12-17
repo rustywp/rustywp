@@ -171,3 +171,14 @@ Set `RUSTYWP_SECURE_COOKIE=1` behind HTTPS.
 - Tests: 120 passing (8 new: auth missing/bad/revoked, JSON-RPC errors,
   scope enforcement, draft-only creation, draft-leak checks, XSS/SQLi tool
   args, rate limit, admin key UI role/CSRF/revoke, docs accuracy).
+
+## Chunk 7b: filters, CLI, extended MCP
+
+WP-style filters (`the_content`, `the_title`, `excerpt`, `menu_items`)
+declared in `plugin.toml` with `priority` (default 10); crash/bad output
+keeps the previous value. CLI: `rustywp new site|plugin|theme <name>`
+(`--json` for agents), `rustywp dev`, `rustywp version`. MCP adds
+`list_themes`, `list_plugins`, `list_menus`, `form_submissions`
+(emails redacted on read keys), `update_draft` (own drafts) and
+`publish_post` (write scope + `confirm=true` only). Skills pack in
+repo-root `skills/`. Version 0.8.0.

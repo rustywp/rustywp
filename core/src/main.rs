@@ -6,11 +6,13 @@
 //! Chunk 5: WXR import, SEO (meta/canonical/OG/sitemap/robots/redirects/
 //! breadcrumbs), built-in forms, full-site backup/restore.
 //! Chunk 6: MCP server (/mcp, API keys) + developer docs + AI skills.
+//! Chunk 7b: WP-style filters, CLI scaffolds, extended MCP, skills pack.
 //! Single binary, SQLite.
 //! This is the target the WP2Rust converter converts INTO.
 //! Modules: db (schema/state), auth (argon2 + sessions), admin (UI),
 //! theme (minijinja templates, autoescaping on).
 mod admin;
+mod cli;
 mod mcp;
 mod backup;
 mod tools;
@@ -36,6 +38,17 @@ use rusqlite::Connection;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+/// Post as list-card template data with the_title + excerpt filters
+/// applied (WP-style). Title/excerpt stay plain strings — autoescaped.
+fn filtered_card(state: &AppState, p: &Post) -> minijinja::Value {
+    let ctx = serde_json::json!({"post": {"id": p.id, "slug": p.slug, "kind": p.kind}});
+    let mut post = p.clone();
+    post.title = plugin::apply_string_filter(state, "the_title", &p.title, ctx.clone());
+    let excerpt = plugin::apply_string_filter(
+        state, "excerpt", &theme::excerpt(&p.content), ctx);
+    theme::post_value_excerpt(&post, Some(excerpt))
+}
+
 fn not_found(state: &AppState) -> Response {
     (StatusCode::NOT_FOUND, Html(theme::render(state, &theme::candidates_404(),
         context! { page_title => "Not found" }))).into_response()
@@ -52,11 +65,12 @@ async fn theme_assets(State(state): State<AppState>, Path(rel): Path<String>) ->
 }
 
 async fn home(State(state): State<AppState>) -> Html<String> {
-    let posts: Vec<minijinja::Value> = {
+    let raw: Vec<Post> = {
         let c = state.db();
-        db::list_posts(&c, true).into_iter()
-            .filter(|p| p.kind == "post").map(|p| theme::post_value(&p)).collect()
+        db::list_posts(&c, true).into_iter().filter(|p| p.kind == "post").collect()
     };
+    let posts: Vec<minijinja::Value> =
+        raw.iter().map(|p| filtered_card(&state, p)).collect();
     let title = { let c = state.db(); db::site_title(&c) };
     Html(theme::render(&state, &theme::candidates_home(),
         context! { page_title => title, posts => posts }))
@@ -97,13 +111,20 @@ fn breadcrumbs_value(state: &AppState, p: &Post) -> Vec<minijinja::Value> {
 }
 
 fn render_single(state: &AppState, p: &Post, notice: Option<&str>) -> Response {
-    // page_render filter: active plugins may append sanitized HTML.
-    let extra = plugin::page_render_extra(state, serde_json::json!({
-        "post": {"id": p.id, "slug": p.slug, "title": p.title, "kind": p.kind}}));
-    let form_token = auth::random_token();
+    // WP-style filters first: the_title (plain text, autoescaped later)
+    // and the_content (sanitized before AND after filtering).
+    let ctx = serde_json::json!({"post": {"id": p.id, "slug": p.slug, "kind": p.kind}});
     let mut post = p.clone();
+    post.title = plugin::apply_string_filter(state, "the_title", &p.title, ctx.clone())
+        .chars().take(500).collect();
+    let filtered_content = plugin::apply_string_filter(
+        state, "the_content", &db::sanitize_html(&p.content), ctx);
+    // page_render hook: active plugins may append sanitized HTML.
+    let extra = plugin::page_render_extra(state, serde_json::json!({
+        "post": {"id": p.id, "slug": p.slug, "title": post.title, "kind": p.kind}}));
+    let form_token = auth::random_token();
     let (content, form_swaps) = tools::expand_form_embeds(
-        state, &db::sanitize_html(&post.content), &form_token);
+        state, &db::sanitize_html(&filtered_content), &form_token);
     post.content = content;
     if !extra.is_empty() { post.content.push_str(&extra); }
     let p = &post;
@@ -161,8 +182,8 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
     let results: Vec<minijinja::Value> = if query.is_empty() {
         vec![]
     } else {
-        let c = state.db();
-        db::search_posts(&c, &query).iter().map(theme::post_value).collect()
+        let raw = { let c = state.db(); db::search_posts(&c, &query) };
+        raw.iter().map(|p| filtered_card(&state, p)).collect()
     };
     let page_title = if query.is_empty() { "Search".to_string() }
                      else { format!("Search: {query}") };
@@ -182,11 +203,12 @@ async fn type_archive(State(state): State<AppState>, Path(kind): Path<String>) -
         if db::kind_exists(&c, &kind) && kind != "post" && kind != "page" {
             Some((db::kind_label(&c, &kind),
                   db::list_posts(&c, true).into_iter()
-                      .filter(|p| p.kind == kind)
-                      .map(|p| theme::post_value(&p)).collect::<Vec<_>>()))
+                      .filter(|p| p.kind == kind).collect::<Vec<_>>()))
         } else { None }
     };
-    let Some((label, posts)) = found else { return not_found(&state) };
+    let Some((label, raw)) = found else { return not_found(&state) };
+    let posts: Vec<minijinja::Value> =
+        raw.iter().map(|p| filtered_card(&state, p)).collect();
     Html(theme::render(&state, &theme::candidates_archive(&kind), context! {
         page_title => label.clone(),
         archive_label => label.clone(),
@@ -475,6 +497,10 @@ fn router(state: AppState) -> Router {
 
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let cli::Action::Exit(code) = cli::run(&args) {
+        std::process::exit(code);
+    }
     let db_path = std::env::var("RUSTYWP_DB").unwrap_or_else(|_| "rustywp.db".into());
     let uploads = PathBuf::from(std::env::var("RUSTYWP_UPLOADS").unwrap_or_else(|_| "uploads".into()));
     std::fs::create_dir_all(&uploads).ok();

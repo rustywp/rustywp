@@ -30,6 +30,8 @@ author = "You"
 description = "What it does, in one line."
 permissions = ["settings"]    # see table below; omit for none
 hooks = ["page_render"]       # optional; omit to receive every hook
+filters = ["the_title"]       # optional; declare to filter (empty = none)
+priority = 10                 # filter order, lower first (WP-style)
 # http_domains = ["api.example.com"]  # required iff http_fetch
 ```
 
@@ -56,11 +58,30 @@ Your `hook` export receives `{"hook": "...", "payload": {...}}` as JSON.
 | `post_published`    | a post/page/CPT entry becomes visible  | `post{id,slug,title,kind}` |
 | `comment_submitted` | a comment is stored (pending)          | `comment{id,author_name,body,status}`, `post{...}` (no email — privacy) |
 | `page_render`       | a single post/page is rendered         | `post{id,slug,title,kind}` — return HTML to append (sanitized by core) |
-| `form_submitted`    | reserved for the forms chunk           | — |
+| `form_submitted`    | a form submission is stored            | `form{slug,name}`, `fields{...}` |
 
 Return `0` for no output, or write UTF-8 (HTML for `page_render`) into the
 output buffer and return its length. Negative = error. Output is capped at
 64 KB and HTML is ammonia-sanitized: scripts and event handlers are stripped.
+
+## Filters (WP-style)
+
+Declare `filters = [...]` in the manifest (opt-in; empty = none) and an
+optional `priority` (default 10, lower runs first, slug breaks ties).
+Your `hook` export receives
+`{"hook":"filter:the_title","payload":{"value":…,"context":{…}}}` and
+returns JSON `{"value":…}` of the same type, or `0` to decline. Each
+plugin sees the previous plugin's value; crash/timeout/bad JSON/wrong
+type keeps the previous value and logs — filters never break a page.
+
+| Filter | Value | Safety after filtering |
+|---|---|---|
+| `the_content` | HTML string (single pages) | ammonia-sanitized again |
+| `the_title` | plain text (singles + list cards) | autoescaped |
+| `excerpt` | plain text (list cards) | autoescaped |
+| `menu_items` | `[{label,url},…]` (primary menu) | items re-validated, bad ones dropped |
+
+Scaffold a working plugin with `rustywp new plugin <slug>`.
 
 ## Host API (`rustywp.host_call`)
 

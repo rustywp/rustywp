@@ -1,6 +1,6 @@
 ---
 name: rustywp
-description: Build sites, themes and WASM plugins on RustyWP, and use its MCP server to read published content and create drafts for human review.
+description: Build sites, themes and WASM plugins on RustyWP, and use its MCP server to read published content, draft, and publish only on explicit human confirmation.
 ---
 
 # RustyWP skill 🦀
@@ -15,8 +15,12 @@ Read `llms.txt`, then the doc for your task: `docs/themes.md`,
 `docs/mcp-and-ai-agents.md`, `docs/migration-from-wordpress.md`.
 Verify endpoints/features against docs/code — never invent API surface.
 
+Focused skills live in `skills/` (build-theme, build-plugin,
+migrate-wordpress, deploy-rustywp) — use the matching one for depth.
+
 ## Scaffold a theme
 
+0. Prefer `rustywp new theme <slug> --json` (working child-theme starter).
 1. Create `<slug>/theme.toml` (`name`, `version`, `author`, `description`;
    add `parent = "rusty"` for a child theme — preferred).
 2. Add only the templates you override (`templates/home.html`,
@@ -31,8 +35,10 @@ Verify endpoints/features against docs/code — never invent API surface.
 
 ## Scaffold a plugin
 
-1. Copy `core/examples/hello-rusty/` as the starting point.
-2. `plugin.toml`: minimum `permissions`, explicit `hooks`,
+1. Prefer `rustywp new plugin <slug> --json` (working starter), or copy
+   `core/examples/hello-rusty/`.
+2. `plugin.toml`: minimum `permissions`, explicit `hooks`, explicit
+   `filters` + `priority` (WP-style; empty filters = none),
    `http_domains` iff `http_fetch`.
 3. Implement `memory`/`alloc`/`hook` exports; call host methods via
    `rustywp.host_call` JSON; handle `{"ok":false,...}` gracefully.
@@ -49,9 +55,12 @@ Verify endpoints/features against docs/code — never invent API surface.
    drafting is required). Keep it in secret config, never in git/chat logs.
 2. `POST /mcp` JSON-RPC 2.0, `Authorization: Bearer rwp_…`:
    `initialize` → `tools/list` → `tools/call`.
-3. Read: `list_posts`, `get_post`, `search`, `list_media`, `site_info`
-   (published content only). Write: `create_draft` — always a draft;
-   hand back the slug/id and ask the human to review + publish.
+3. Read: `list_posts`, `get_post`, `search`, `list_media`, `site_info`,
+   `list_themes`, `list_plugins`, `list_menus`, `form_submissions`
+   (published content only; form emails redacted on read keys).
+   Write: `create_draft` / `update_draft` (own drafts only), and
+   `publish_post` — only with `confirm=true` when the human explicitly
+   asked to publish; otherwise hand back the slug/id for review.
 4. Handle `401` (bad/revoked key — stop, ask human), `429` (slow down),
    tool `isError` results (fix args, do not retry blindly).
 

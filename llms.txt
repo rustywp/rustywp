@@ -1,7 +1,7 @@
 # RustyWP 🦀
 > Your WordPress site, rebuilt in Rust. WordPress-familiar, Rust-native CMS:
 > one binary, SQLite, template themes, sandboxed WASM plugins, MCP for AI
-> agents (draft-only writes). Not affiliated with WordPress or Automattic.
+> agents (scoped keys, confirm-to-publish). Not affiliated with WordPress or Automattic.
 
 ## Docs
 - [Install](docs/install.md): install script, source build, Docker — prebuilt releases not published yet
@@ -11,7 +11,8 @@
 - [Themes guide](docs/themes.md): theme folders, child themes, hierarchy, template context
 - [Plugins guide](docs/plugins.md): WASM sandbox overview, permissions, install
 - [Plugin SDK](core/docs/plugin-sdk.md): manifest, hooks, host API, guest ABI, build steps
-- [Hooks reference](docs/hooks.md): post_published, comment_submitted, page_render, form_submitted
+- [Hooks & filters](docs/hooks.md): actions + WP-style filters (the_content, the_title, excerpt, menu_items) with priority
+- [CLI](docs/cli.md): rustywp new site|plugin|theme, dev mode, --json for agents
 - [REST API](docs/rest-api.md): implemented endpoints only (wp-json collections, sitemap, forms, MCP)
 - [MCP + AI agents](docs/mcp-and-ai-agents.md): API keys, scopes, tools, safety model
 - [Migration from WordPress](docs/migration-from-wordpress.md): scanner + WXR import, honest limits
@@ -23,3 +24,7 @@
 ## For agents
 - [AGENTS.md](AGENTS.md): conventions and safety rules for building on RustyWP
 - [SKILL.md](SKILL.md): scaffold theme/plugin, use MCP, migrate — step by step
+- [Build theme skill](skills/build-theme/SKILL.md): child theme, hierarchy, QA
+- [Build plugin skill](skills/build-plugin/SKILL.md): WASM plugin, permissions, hooks/filters, QA
+- [Migrate WordPress skill](skills/migrate-wordpress/SKILL.md): scan, WXR import, honest limits
+- [Deploy skill](skills/deploy-rustywp/SKILL.md): binary, env vars, backups, upgrades

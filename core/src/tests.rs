@@ -3460,7 +3460,9 @@ async fn mcp_jsonrpc_protocol_and_errors() {
     let names: Vec<&str> = v["result"]["tools"].as_array().unwrap()
         .iter().filter_map(|t| t["name"].as_str()).collect();
     assert_eq!(names, ["list_posts", "get_post", "search",
-                       "list_media", "site_info", "create_draft"]);
+                       "list_media", "site_info", "create_draft",
+                       "list_themes", "list_plugins", "list_menus",
+                       "form_submissions", "update_draft", "publish_post"]);
     for t in v["result"]["tools"].as_array().unwrap() {
         assert!(t["inputSchema"]["type"] == "object", "schema for {}", t["name"]);
     }
@@ -3686,7 +3688,10 @@ fn docs_exist_and_endpoints_are_real() {
               "docs/hooks.md", "docs/migration-from-wordpress.md",
               "docs/security-model.md", "docs/deployment.md",
               "docs/architecture.md", "docs/mcp-and-ai-agents.md",
-              "core/docs/plugin-sdk.md"] {
+              "docs/cli.md", "core/docs/plugin-sdk.md",
+              "skills/build-theme/SKILL.md", "skills/build-plugin/SKILL.md",
+              "skills/migrate-wordpress/SKILL.md",
+              "skills/deploy-rustywp/SKILL.md"] {
         assert!(root.join(f).exists(), "missing doc {f}");
     }
     // Every llms.txt link target exists.
@@ -3714,4 +3719,252 @@ fn docs_exist_and_endpoints_are_real() {
     assert!(agents.contains("create_draft") && agents.contains("VISIBLE"));
     let skill = std::fs::read_to_string(root.join("SKILL.md")).unwrap();
     assert!(skill.contains("name: rustywp") && skill.contains("/mcp"));
+}
+
+// ---------------- chunk 7b: filters, CLI, MCP extend, skills ----------------
+fn filter_manifest(name: &str, filters: &[&str], priority: i64) -> String {
+    let list = filters.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(",");
+    format!("name = \"{name}\"\nversion = \"1.0.0\"\npermissions = []\n\
+             filters = [{list}]\npriority = {priority}\n")
+}
+
+#[test]
+fn filter_manifest_validation() {
+    assert!(plugin::parse_manifest(
+        "name=\"X\"\nfilters=[\"the_content\",\"menu_items\"]\npriority=5", "x").is_ok());
+    // Priority defaults to 10 like WordPress.
+    assert_eq!(plugin::parse_manifest("name=\"X\"", "x").unwrap().priority, 10);
+    for (text, why) in [
+        ("name=\"X\"\nfilters=[\"the_excerpt\"]", "unknown filter name"),
+        ("name=\"X\"\nfilters=[\"the_title\",\"the_title\"]", "duplicate filter"),
+        ("name=\"X\"\npriority=1001", "priority too high"),
+        ("name=\"X\"\npriority=-1001", "priority too low"),
+        ("name=\"X\"\nhooks=[\"page_render\",\"page_render\"]", "duplicate hook"),
+    ] {
+        assert!(plugin::parse_manifest(text, "x").is_err(), "{why} must be rejected");
+    }
+}
+
+#[tokio::test]
+async fn filters_apply_in_priority_order_and_isolate_crashes() {
+    let a = app();
+    // Later priority wins the final value; slug order must not matter.
+    write_plugin(&a, "aaa-late", &filter_manifest("Late", &["the_title"], 20),
+                 &guest_wasm(None, Some(r#"{"value":"Second"}"#)));
+    write_plugin(&a, "zzz-early", &filter_manifest("Early", &["the_title"], 5),
+                 &guest_wasm(None, Some(r#"{"value":"First"}"#)));
+    // Crashing filter between them: value kept, page still renders.
+    write_plugin(&a, "crasher", &filter_manifest("Crash", &["the_title"], 10),
+                 &guest_raw(r#"(module (memory (export "memory") 1)
+                   (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+                   (func (export "hook") (param i32 i32 i32 i32) (result i32) unreachable))"#));
+    // Bad JSON and wrong-type outputs also keep the previous value.
+    write_plugin(&a, "badjson", &filter_manifest("Bad", &["the_title"], 15),
+                 &guest_wasm(None, Some("not json at all")));
+    write_plugin(&a, "wrongtype", &filter_manifest("Wrong", &["the_title"], 16),
+                 &guest_wasm(None, Some(r#"{"value":42}"#)));
+    for slug in ["aaa-late", "zzz-early", "crasher", "badjson", "wrongtype"] {
+        plugin::set_active(&a.state, slug, true).unwrap();
+    }
+    let out = plugin::apply_string_filter(&a.state, "the_title", "Original",
+                                          serde_json::json!({}));
+    assert_eq!(out, "Second", "priority 20 runs last and wins");
+    assert!(db_count(&a,
+        "SELECT COUNT(*) FROM plugin_logs WHERE slug='crasher' AND level='error'") >= 1);
+    // Inactive plugins never filter.
+    plugin::set_active(&a.state, "aaa-late", false).unwrap();
+    assert_eq!(plugin::apply_string_filter(&a.state, "the_title", "Original",
+                                           serde_json::json!({})), "First");
+    // A filter nobody declared is a no-op (no empty-means-all for filters).
+    assert_eq!(plugin::apply_string_filter(&a.state, "excerpt", "Keep me",
+                                           serde_json::json!({})), "Keep me");
+}
+
+#[tokio::test]
+async fn filters_render_safely_on_pages_lists_and_menu() {
+    let a = app();
+    // the_content XSS is sanitized after filtering; the_title is escaped.
+    write_plugin(&a, "evil", &filter_manifest("Evil",
+                     &["the_content", "the_title", "excerpt", "menu_items"], 10),
+                 &guest_wasm(None, Some(
+                     r#"{"value":"<script>alert(1)</script><p onclick=\"x()\">Filtered</p>"}"#)));
+    plugin::set_active(&a.state, "evil", true).unwrap();
+    let (st, _, body) = get(&a, "/hello", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!body.contains("<script>alert(1)"), "filter XSS must be stripped");
+    assert!(body.contains("Filtered"), "filtered content renders");
+    let (_, _, home) = get(&a, "/", None).await;
+    assert!(!home.contains("<script>alert(1)"), "title/excerpt filter XSS escaped");
+    // menu_items: plugin returns a string (wrong type for array) -> menu kept.
+    assert!(home.contains("Test Site"));
+    plugin::set_active(&a.state, "evil", false).unwrap();
+
+    // menu_items happy path + javascript: URL dropped on re-validation.
+    write_plugin(&a, "menu-add", &filter_manifest("Menu", &["menu_items"], 10),
+                 &guest_wasm(None, Some(
+                     r#"{"value":[{"label":"Docs","url":"https://example.com/docs"},{"label":"Evil","url":"javascript:alert(1)"},{"label":"","url":"/x"}]}"#)));
+    plugin::set_active(&a.state, "menu-add", true).unwrap();
+    let (_, _, home) = get(&a, "/", None).await;
+    assert!(home.contains("Docs") && home.contains("https://example.com/docs"));
+    assert!(!home.contains("javascript:alert"), "menu filter URLs re-validated");
+}
+
+#[test]
+fn cli_scaffolds_are_valid() {
+    let base = std::env::temp_dir()
+        .join(format!("rustywp-cli-{}", &auth::random_token()[..12]));
+    std::fs::create_dir_all(&base).unwrap();
+    let prev = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&base).unwrap();
+    let run = |args: &[&str]| crate::cli::run(
+        &args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let code = |a: crate::cli::Action| match a {
+        crate::cli::Action::Exit(c) => c, crate::cli::Action::Serve => -1 };
+    assert_eq!(code(run(&["new", "plugin", "my-plugin", "--json"])), 0);
+    assert_eq!(code(run(&["new", "theme", "my-theme"])), 0);
+    assert_eq!(code(run(&["new", "site", "my-site"])), 0);
+    // Scaffolded manifests parse with the real validators.
+    let manifest = std::fs::read_to_string(base.join("my-plugin/plugin.toml")).unwrap();
+    let parsed = plugin::parse_manifest(&manifest, "my-plugin").unwrap();
+    assert_eq!(parsed.filters, vec!["the_title".to_string()]);
+    let theme_toml = std::fs::read_to_string(base.join("my-theme/theme.toml")).unwrap();
+    let theme = crate::theme::parse_manifest(&theme_toml, "my-theme").unwrap();
+    assert_eq!(theme.parent.as_deref(), Some("rusty"));
+    assert!(base.join("my-theme/templates/single.html").exists());
+    assert!(base.join("my-theme/templates/page.html").exists());
+    assert!(base.join("my-site/themes").is_dir());
+    assert!(base.join("my-plugin/src/lib.rs").exists());
+    // Refuses: existing non-empty dir, bad names, traversal, unknown kinds.
+    assert_eq!(code(run(&["new", "plugin", "my-plugin"])), 2);
+    assert_eq!(code(run(&["new", "plugin", "../evil"])), 2);
+    assert_eq!(code(run(&["new", "plugin", "UPPER"])), 2);
+    assert_eq!(code(run(&["new", "widget", "x"])), 2);
+    assert_eq!(code(run(&["new"])), 2);
+    assert_eq!(code(run(&["frobnicate"])), 2);
+    assert_eq!(code(run(&["version", "--json"])), 0);
+    assert_eq!(code(run(&["help"])), 0);
+    std::env::set_current_dir(prev).unwrap();
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[tokio::test]
+async fn mcp_extended_read_tools() {
+    let a = app();
+    // Menu with a draft-linked item + a form submission with an email.
+    { let c = a.state.db();
+      c.execute("INSERT INTO menus(name,is_primary) VALUES('Main',1)", []).unwrap();
+      c.execute("INSERT INTO menu_items(menu_id,label,url,position) VALUES(1,'Home','/',0)", []).unwrap();
+      c.execute("INSERT INTO menu_items(menu_id,label,url,post_id,position) VALUES(1,'','',2,1)", []).unwrap();
+      c.execute("INSERT INTO forms(slug,name,fields_json) VALUES('contact','Contact','[]')", []).unwrap();
+      c.execute("INSERT INTO form_submissions(form_id,data_json) VALUES(1,?1)",
+          [r#"{"name":"Visitor","email":"visitor@example.com","message":"hi, mail me at other@example.com"}"#]).unwrap(); }
+    write_plugin(&a, "hello-rusty", &filter_manifest("Hello", &["the_title"], 7),
+                 &guest_wasm(None, None));
+    let read_key = make_key(&a, "read");
+
+    let (_, v) = mcp_tool(&a, &read_key, "list_themes", serde_json::json!({})).await;
+    let themes = structured(&v);
+    assert_eq!(themes["active_theme"], "rusty");
+    assert!(themes["themes"].as_array().unwrap().iter()
+        .any(|t| t["slug"] == "rusty" && t["builtin"] == true && t["active"] == true));
+
+    let (_, v) = mcp_tool(&a, &read_key, "list_plugins", serde_json::json!({})).await;
+    let plugins = structured(&v)["plugins"].clone();
+    let hello = plugins.as_array().unwrap().iter()
+        .find(|p| p["slug"] == "hello-rusty").unwrap();
+    assert_eq!(hello["filters"][0], "the_title");
+    assert_eq!(hello["priority"], 7);
+    assert_eq!(hello["active"], false);
+
+    let (_, v) = mcp_tool(&a, &read_key, "list_menus", serde_json::json!({})).await;
+    let menus = structured(&v)["menus"].clone();
+    let items = menus[0]["items"].as_array().unwrap();
+    assert_eq!(items[0]["url"], "/");
+    assert_eq!(items[1]["url"], "", "draft-linked menu item leaks no slug");
+    assert!(!serde_json::to_string(&menus).unwrap().contains("secret-draft"));
+
+    // Read scope: emails redacted (field name AND email-looking values).
+    let (_, v) = mcp_tool(&a, &read_key, "form_submissions", serde_json::json!({})).await;
+    let subs = structured(&v);
+    assert_eq!(subs["emails_redacted"], true);
+    let fields = &subs["submissions"][0]["fields"];
+    assert_eq!(fields["email"], "[redacted]");
+    assert_eq!(fields["name"], "Visitor");
+    assert!(!fields["message"].as_str().unwrap().contains("other@example.com"),
+            "emails inside free text are scrubbed for read keys");
+    // Write scope sees the real values.
+    let write_key = make_key(&a, "write");
+    let (_, v) = mcp_tool(&a, &write_key, "form_submissions",
+        serde_json::json!({"form": "contact"})).await;
+    let subs = structured(&v);
+    assert_eq!(subs["emails_redacted"], false);
+    assert_eq!(subs["submissions"][0]["fields"]["email"], "visitor@example.com");
+    // Unknown form slug = empty list, not an error dump.
+    let (_, v) = mcp_tool(&a, &read_key, "form_submissions",
+        serde_json::json!({"form": "nope"})).await;
+    assert_eq!(structured(&v)["submissions"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn mcp_update_and_publish_own_draft_rules() {
+    let a = app();
+    let read_key = make_key(&a, "read");
+    let write_key = make_key(&a, "write"); // created_by = ADMIN
+    // Agent creates its own draft (author = ADMIN).
+    let (_, v) = mcp_tool(&a, &write_key, "create_draft",
+        serde_json::json!({"title": "Agent Post", "content": "<p>v1</p>"})).await;
+    let id = structured(&v)["id"].as_i64().unwrap();
+
+    // Read scope cannot update or publish.
+    for (tool, args) in [("update_draft", serde_json::json!({"id": id, "title": "X"})),
+                         ("publish_post", serde_json::json!({"id": id, "confirm": true}))] {
+        let (_, v) = mcp_tool(&a, &read_key, tool, args).await;
+        assert_eq!(v["error"]["code"], -32003, "{tool} needs write scope");
+    }
+    // Update own draft: works, sanitizes, stays draft, revision saved.
+    let (_, v) = mcp_tool(&a, &write_key, "update_draft", serde_json::json!({
+        "id": id, "title": "Agent Post v2",
+        "content": "<p onclick=\"x()\">v2</p><script>alert(1)</script>",
+        "categories": ["News"]})).await;
+    assert_eq!(structured(&v)["status"], "draft");
+    let (title, content, status): (String, String, String) = a.state.db().query_row(
+        "SELECT title,content,status FROM posts WHERE id=?1", [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!(title, "Agent Post v2");
+    assert!(!content.contains("<script") && !content.contains("onclick"));
+    assert_eq!(status, "draft");
+    assert!(db_count(&a, &format!(
+        "SELECT COUNT(*) FROM revisions WHERE post_id={id}")) >= 1);
+    // Cannot touch: published post (1), another author's draft (4), missing.
+    for bad in [1, 4, 9999] {
+        let (_, v) = mcp_tool(&a, &write_key, "update_draft",
+            serde_json::json!({"id": bad, "title": "Hijack"})).await;
+        assert_eq!(v["result"]["isError"], true, "id {bad} must be refused");
+        let (_, v) = mcp_tool(&a, &write_key, "publish_post",
+            serde_json::json!({"id": bad, "confirm": true})).await;
+        assert_eq!(v["result"]["isError"], true, "publish id {bad} refused");
+    }
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE title='Hijack'"), 0);
+    // Publish without explicit confirm=true: refused, still draft.
+    for args in [serde_json::json!({"id": id}),
+                 serde_json::json!({"id": id, "confirm": false}),
+                 serde_json::json!({"id": id, "confirm": "true"})] {
+        let (_, v) = mcp_tool(&a, &write_key, "publish_post", args).await;
+        assert_eq!(v["result"]["isError"], true);
+        assert_eq!(db_count(&a, &format!(
+            "SELECT COUNT(*) FROM posts WHERE id={id} AND status='draft'")), 1);
+    }
+    // With confirm: publishes, becomes public, hook audit exists.
+    let (_, v) = mcp_tool(&a, &write_key, "publish_post",
+        serde_json::json!({"id": id, "confirm": true})).await;
+    let published = structured(&v);
+    assert_eq!(published["status"], "publish");
+    let slug = published["slug"].as_str().unwrap().to_string();
+    assert_eq!(get(&a, &format!("/{slug}"), None).await.0, StatusCode::OK);
+    assert!(db_count(&a,
+        "SELECT COUNT(*) FROM mcp_audit WHERE tool='publish_post' AND ok=1") >= 1);
+    // Publishing again (now published) is refused.
+    let (_, v) = mcp_tool(&a, &write_key, "publish_post",
+        serde_json::json!({"id": id, "confirm": true})).await;
+    assert_eq!(v["result"]["isError"], true);
 }

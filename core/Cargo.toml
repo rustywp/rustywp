@@ -1,7 +1,12 @@
 [package]
 name = "rustywp-core"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
+
+# Same binary, friendly name: `rustywp new plugin …` (WP-CLI style).
+[[bin]]
+name = "rustywp"
+path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart", "form"] }

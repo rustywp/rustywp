@@ -4,6 +4,16 @@ RustyWP core is a WordPress-familiar, Rust-native CMS: one binary, SQLite,
 server-rendered admin, themes as templates, plugins as sandboxed WASM.
 Not affiliated with WordPress or Automattic.
 
+## Scaffold (optional)
+
+```sh
+rustywp new site my-site     # folder layout + README
+rustywp new plugin my-plugin # working WASM plugin starter
+rustywp new theme my-theme   # child theme starter
+```
+
+See [cli.md](cli.md). Or run core directly:
+
 ## Run it
 
 ```sh

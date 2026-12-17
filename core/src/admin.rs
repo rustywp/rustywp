@@ -1303,11 +1303,17 @@ pub async fn plugins_page(State(state): State<AppState>, headers: HeaderMap) -> 
                         format!(r#"<p class="muted">http domains: <code>{}</code></p>"#,
                                 esc(&m.http_domains.join(", ")))
                     };
+                    let hooks = if m.hooks.is_empty() { "all".to_string() }
+                        else { m.hooks.join(", ") };
+                    let filters = if m.filters.is_empty() { "none".to_string() }
+                        else { format!("{} (priority {})", m.filters.join(", "), m.priority) };
                     format!(r#"<p class="muted">v{} · by {} · slug <code>{}</code></p>
-                               <p>{}</p><p>Permissions: {perms}</p>{domains}"#,
+                               <p>{}</p><p>Permissions: {perms}</p>{domains}
+                               <p class="muted">Hooks: {} · Filters: {}</p>"#,
                         esc(if m.version.is_empty() { "—" } else { &m.version }),
                         esc(if m.author.is_empty() { "unknown" } else { &m.author }),
-                        esc(&p.slug), esc(&m.description))
+                        esc(&p.slug), esc(&m.description),
+                        esc(&hooks), esc(&filters))
                 }
                 None => format!(r#"<p class="muted">slug <code>{}</code></p>"#, esc(&p.slug)),
             };
