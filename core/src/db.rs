@@ -2,12 +2,90 @@
 //! Later chunks (themes/plugins/WXR) build on these tables; keep names stable.
 use rusqlite::Connection;
 use serde::Serialize;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Connection pool (chunk 8): N SQLite connections in WAL mode so readers
+/// run concurrently instead of queueing on one global mutex. SQLite still
+/// allows exactly one writer at a time — `busy_timeout` makes writers queue
+/// briefly instead of failing with SQLITE_BUSY. This is the single-node
+/// scale story; multi-node needs PostgreSQL (docs/scaling.md, honest).
+#[derive(Clone)]
+pub struct DbPool {
+    conns: Arc<Vec<Mutex<Connection>>>,
+    next: Arc<AtomicUsize>,
+}
+
+/// A checked-out connection. Derefs to `Connection`, so call sites read
+/// exactly like the old single-mutex guard.
+pub struct PooledConn<'a>(MutexGuard<'a, Connection>);
+impl std::ops::Deref for PooledConn<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection { &self.0 }
+}
+impl std::ops::DerefMut for PooledConn<'_> {
+    fn deref_mut(&mut self) -> &mut Connection { &mut self.0 }
+}
+
+fn tune(c: &Connection) {
+    // WAL: readers never block the writer and vice versa. busy_timeout:
+    // queue for the single writer instead of erroring. synchronous=NORMAL
+    // is the WAL-safe fast setting. foreign_keys is per-connection.
+    c.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+         PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
+         PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000;",
+    ).ok();
+}
+
+impl DbPool {
+    /// Pool over a database file. Size from RUSTYWP_DB_POOL (default 8,
+    /// clamped 1..=32). Migrations + seed run once on the first connection.
+    pub fn open(path: &Path) -> DbPool {
+        let size = std::env::var("RUSTYWP_DB_POOL").ok()
+            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).clamp(1, 32);
+        let mut conns = Vec::with_capacity(size);
+        for i in 0..size {
+            let c = Connection::open(path).expect("open db");
+            tune(&c);
+            if i == 0 { migrate(&c); seed(&c); }
+            conns.push(Mutex::new(c));
+        }
+        DbPool { conns: Arc::new(conns), next: Arc::new(AtomicUsize::new(0)) }
+    }
+    /// Single-connection pool (tests, in-memory).
+    #[cfg(test)]
+    pub fn single(c: Connection) -> DbPool {
+        tune(&c);
+        DbPool { conns: Arc::new(vec![Mutex::new(c)]),
+                 next: Arc::new(AtomicUsize::new(0)) }
+    }
+    pub fn size(&self) -> usize { self.conns.len() }
+    /// Check out a connection: prefer a free one (try_lock scan from a
+    /// rotating start), else wait on the next in rotation. Poison-recovering
+    /// so one handler panic cannot cascade into a permanent outage.
+    pub fn get(&self) -> PooledConn<'_> {
+        let n = self.conns.len();
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
+        for i in 0..n {
+            if let Ok(g) = self.conns[(start + i) % n].try_lock() {
+                return PooledConn(g);
+            }
+        }
+        PooledConn(self.conns[start].lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// One cached public page: (etag, cache-control, body, content-type, at).
+pub type CachedPage = (String, String, Vec<u8>, String, std::time::Instant, String);
 
 #[derive(Clone)]
 pub struct AppState {
-    pub db: Arc<Mutex<Connection>>,
+    pub db: DbPool,
+    /// Short-TTL public page cache (per site instance, never shared).
+    pub page_cache: Arc<Mutex<std::collections::HashMap<String, CachedPage>>>,
+    pub page_cache_enabled: bool,
     pub uploads: PathBuf,
     /// Directory holding installed themes (folder drop-ins + zip uploads).
     pub themes: PathBuf,
@@ -16,11 +94,32 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Lock the DB, recovering from mutex poisoning instead of cascading
-    /// one handler panic into a permanent outage.
-    pub fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.db.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn new(db: DbPool, uploads: PathBuf, themes: PathBuf, plugins: PathBuf) -> AppState {
+        AppState { db, page_cache: Arc::new(Mutex::new(Default::default())), page_cache_enabled: true,
+                   uploads, themes, plugins }
     }
+    /// Cheap content fingerprint for page-cache validation: any post,
+    /// settings, menu, comment or plugin change (incl. a scheduled post
+    /// becoming visible) changes it, so cached pages never go stale
+    /// beyond the TTL even for direct DB writes.
+    pub fn content_fingerprint(&self) -> String {
+        let c = self.db();
+        c.query_row(
+            "SELECT (SELECT COUNT(*) FROM posts) || ':' ||
+                    (SELECT COALESCE(MAX(updated_at),'') FROM posts) || ':' ||
+                    (SELECT COUNT(*) FROM posts WHERE status='publish'
+                       AND (publish_at IS NULL OR publish_at <= datetime('now'))) || ':' ||
+                    (SELECT COUNT(*) FROM settings) || ':' ||
+                    (SELECT COALESCE(SUM(LENGTH(value)),0) FROM settings) || ':' ||
+                    (SELECT COALESCE(SUM(LENGTH(title)+LENGTH(content)),0) FROM posts) || ':' ||
+                    (SELECT COUNT(*) FROM menu_items) || ':' ||
+                    (SELECT COUNT(*) FROM comments WHERE status='approved') || ':' ||
+                    (SELECT COUNT(*) FROM plugin_state WHERE active=1)",
+            [], |r| r.get::<_, String>(0)).unwrap_or_default()
+    }
+    /// Check out a pooled DB connection. NEVER hold it while rendering,
+    /// firing plugin hooks, or awaiting — that was the chunk-2 deadlock.
+    pub fn db(&self) -> PooledConn<'_> { self.db.get() }
 }
 
 /// Sanitize author-supplied HTML (stored-XSS defence). Allowlist of safe

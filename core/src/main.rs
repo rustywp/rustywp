@@ -7,6 +7,8 @@
 //! breadcrumbs), built-in forms, full-site backup/restore.
 //! Chunk 6: MCP server (/mcp, API keys) + developer docs + AI skills.
 //! Chunk 7b: WP-style filters, CLI scaffolds, extended MCP, skills pack.
+//! Chunk 8: DB connection pool (WAL), HTTP caching/compression, CLI
+//! status/doctor/backup, release pipeline. See docs/scaling.md.
 //! Single binary, SQLite.
 //! This is the target the WP2Rust converter converts INTO.
 //! Modules: db (schema/state), auth (argon2 + sessions), admin (UI),
@@ -34,9 +36,7 @@ use axum::{
 use serde::Deserialize;
 use db::{AppState, Post};
 use minijinja::context;
-use rusqlite::Connection;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
 /// Post as list-card template data with the_title + excerpt filters
 /// applied (WP-style). Title/excerpt stay plain strings — autoescaped.
@@ -422,6 +422,103 @@ async fn serve_upload(State(state): State<AppState>, Path(name): Path<String>) -
     }
 }
 
+
+/// HTTP caching for public GETs (chunk 8): strong ETag from body hash,
+/// If-None-Match -> 304, Cache-Control so browsers/CDNs absorb repeat
+/// traffic. Never caches admin/MCP, non-200, or Set-Cookie responses —
+/// a cached private page would be a leak, not an optimization.
+async fn http_cache(State(state): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    use sha2::{Digest, Sha256};
+    let path = req.uri().path().to_string();
+    if req.method() != axum::http::Method::GET {
+        // Any write (admin save, comment, form, MCP) invalidates cached
+        // pages immediately — freshness beats the 5s TTL.
+        if let Ok(mut map) = state.page_cache.lock() { map.clear(); }
+    }
+    let cacheable = req.method() == axum::http::Method::GET
+        && !path.starts_with("/admin") && path != "/mcp";
+    let if_none = req.headers().get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok()).map(|v| v.to_string());
+    // Fingerprint-validated in-process response cache (30s TTL): a burst of readers for the
+    // same page renders once. Cookie-bearing requests bypass it (personal
+    // notices), admin/MCP never enter it, content changes invalidate via fingerprint.
+    let cache_key = if cacheable && state.page_cache_enabled && !req.headers().contains_key(header::COOKIE) {
+        Some(req.uri().to_string())
+    } else { None };
+    let fingerprint = if cache_key.is_some() {
+        state.content_fingerprint()
+    } else { String::new() };
+    if let Some(key) = &cache_key {
+        if let Some((etag, cc, bytes, ct)) =
+            response_cache_get(&state, key, &fingerprint) {
+            if if_none.as_deref() == Some(etag.as_str()) {
+                return ([(header::ETAG, etag), (header::CACHE_CONTROL, cc)],
+                        StatusCode::NOT_MODIFIED).into_response();
+            }
+            return ([(header::ETAG, etag), (header::CACHE_CONTROL, cc),
+                     (header::CONTENT_TYPE, ct)],
+                    bytes).into_response();
+        }
+    }
+    let r = next.run(req).await;
+    if !cacheable || r.status() != StatusCode::OK
+        || r.headers().contains_key(header::SET_COOKIE) {
+        return r;
+    }
+    let (mut parts, body) = r.into_parts();
+    let bytes = match axum::body::to_bytes(body, 8 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let etag = format!("\"{}\"", hex::encode_short(&Sha256::digest(&bytes)));
+    let cc = if path.starts_with("/uploads/") || path.starts_with("/theme-assets/")
+        || path == "/admin.js" {
+        "public, max-age=3600"
+    } else {
+        "public, max-age=60, s-maxage=300, stale-while-revalidate=600"
+    };
+    parts.headers.insert(header::ETAG, etag.parse().unwrap());
+    parts.headers.insert(header::CACHE_CONTROL, cc.parse().unwrap());
+    if let Some(key) = &cache_key {
+        // Only HTML/JSON/text bodies enter the cache (uploads stream fresh).
+        let ct = parts.headers.get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()).unwrap_or("");
+        if ct.starts_with("text/") || ct.starts_with("application/json") {
+            response_cache_put(&state, key.clone(), etag.clone(), cc.to_string(),
+                               bytes.to_vec(), ct.to_string(), fingerprint.clone());
+        }
+    }
+    if if_none.as_deref() == Some(etag.as_str()) || if_none.as_deref() == Some("*") {
+        parts.status = StatusCode::NOT_MODIFIED;
+        return Response::from_parts(parts, axum::body::Body::empty());
+    }
+    Response::from_parts(parts, axum::body::Body::from(bytes))
+}
+
+
+fn response_cache_get(state: &AppState, key: &str, fingerprint: &str)
+    -> Option<(String, String, Vec<u8>, String)> {
+    let map = state.page_cache.lock().ok()?;
+    let (etag, cc, bytes, ct, at, fp) = map.get(key)?;
+    if fp != fingerprint
+        || at.elapsed() > std::time::Duration::from_secs(30) { return None; }
+    Some((etag.clone(), cc.clone(), bytes.clone(), ct.clone()))
+}
+fn response_cache_put(state: &AppState, key: String, etag: String, cc: String,
+                      bytes: Vec<u8>, ct: String, fingerprint: String) {
+    if bytes.len() > 2 * 1024 * 1024 { return; }
+    if let Ok(mut map) = state.page_cache.lock() {
+        if map.len() > 256 { map.clear(); }
+        map.insert(key, (etag, cc, bytes, ct, std::time::Instant::now(), fingerprint));
+    }
+}
+
+mod hex {
+    pub fn encode_short(bytes: &[u8]) -> String {
+        bytes.iter().take(16).map(|b| format!("{b:02x}")).collect()
+    }
+}
+
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(home))
@@ -491,6 +588,8 @@ fn router(state: AppState) -> Router {
         .route("/{slug}/comments", post(submit_comment))
         .route("/{slug}", get(single))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024)) // handlers cap tighter per upload
+        .layer(axum::middleware::from_fn_with_state(state.clone(), http_cache))
+        .layer(tower_http::compression::CompressionLayer::new().gzip(true).br(true))
         .layer(axum::middleware::from_fn(security_headers))
         .with_state(state)
 }
@@ -508,12 +607,19 @@ async fn main() {
     std::fs::create_dir_all(&themes).ok();
     let plugins = plugin::plugins_dir_from_env();
     std::fs::create_dir_all(&plugins).ok();
-    let conn = Connection::open(&db_path).expect("open db");
-    db::migrate(&conn);
-    db::seed(&conn);
-    let state = AppState { db: Arc::new(Mutex::new(conn)), uploads, themes, plugins };
+    let pool = db::DbPool::open(std::path::Path::new(&db_path));
+    println!("[rustywp] db pool: {} connections (WAL)", pool.size());
+    let state = AppState::new(pool, uploads, themes, plugins);
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
-    println!("RustyWP core on http://127.0.0.1:{port}  (admin: /admin)");
-    let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await.unwrap();
-    axum::serve(listener, router(state)).await.unwrap();
+    // Default loopback (reverse proxy in front). Containers set
+    // RUSTYWP_BIND=0.0.0.0 explicitly — never expose by accident.
+    let bind = std::env::var("RUSTYWP_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    println!("RustyWP core on http://{bind}:{port}  (admin: /admin)");
+    let listener = tokio::net::TcpListener::bind(format!("{bind}:{port}")).await.unwrap();
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            println!("[rustywp] shutting down, finishing in-flight requests…");
+        })
+        .await.unwrap();
 }

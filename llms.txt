@@ -28,3 +28,4 @@
 - [Build plugin skill](skills/build-plugin/SKILL.md): WASM plugin, permissions, hooks/filters, QA
 - [Migrate WordPress skill](skills/migrate-wordpress/SKILL.md): scan, WXR import, honest limits
 - [Deploy skill](skills/deploy-rustywp/SKILL.md): binary, env vars, backups, upgrades
+- [Scaling](docs/scaling.md): pool, caching, load numbers, PostgreSQL roadmap.

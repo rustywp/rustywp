@@ -587,7 +587,14 @@ fn run_compiled(state: &AppState, slug: &str, manifest: &Manifest, module: &Modu
 
 /// Fire a hook on every active plugin. Errors are logged + isolated;
 /// returns (slug, output) for plugins that produced output.
+fn any_active(state: &AppState) -> bool {
+    let c = state.db();
+    c.query_row("SELECT EXISTS(SELECT 1 FROM plugin_state WHERE active=1)",
+                [], |r| r.get::<_, bool>(0)).unwrap_or(false)
+}
+
 pub fn fire_hook(state: &AppState, hook: &str, payload: Value) -> Vec<(String, String)> {
+    if !any_active(state) { return vec![]; }
     let mut outputs = Vec::new();
     for info in discover(state).into_iter().filter(|p| p.active && p.is_valid()) {
         match run_hook(state, &info, hook, &payload) {
@@ -607,6 +614,7 @@ pub fn fire_hook(state: &AppState, hook: &str, payload: Value) -> Vec<(String, S
 /// the previous value and logs — a filter can never break the page.
 /// Callers sanitize/escape the final value for their surface.
 pub fn apply_filters(state: &AppState, filter: &str, value: Value, context: Value) -> Value {
+    if !any_active(state) { return value; }
     let mut plugins: Vec<PluginInfo> = discover(state).into_iter()
         .filter(|p| p.active && p.is_valid()
             && p.manifest.as_ref().is_some_and(|m| m.filters.iter().any(|f| f == filter)))
