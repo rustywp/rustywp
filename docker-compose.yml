@@ -1,0 +1,15 @@
+services:
+  rustywp:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      RUSTYWP_ADMIN_USER: you
+      RUSTYWP_ADMIN_PASS: change-me-long-password
+      RUSTYWP_SECURE_COOKIE: "1"
+    volumes:
+      - rustywp-data:/data
+    restart: unless-stopped
+volumes:
+  rustywp-data:

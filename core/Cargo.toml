@@ -1,6 +1,6 @@
 [package]
 name = "rustywp-core"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 
 # Same binary, friendly name: `rustywp new plugin …` (WP-CLI style).
@@ -21,6 +21,7 @@ sha2 = "0.11.3"
 minijinja = { version = "2", features = ["builtins", "fuel"] }
 toml = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "compression-br"] }
 wasmtime = { version = "36", default-features = false, features = ["runtime", "cranelift", "wat", "parallel-compilation"] }
 
 [dev-dependencies]

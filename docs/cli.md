@@ -26,3 +26,15 @@ starter activates as-is. Each scaffold's README has the exact next steps.
 
 Not yet (honest): no `rustywp plugin install`, no DB/content commands —
 use Admin, MCP, or REST today. Content commands are spec'd for later.
+
+## status / doctor / backup (chunk 8)
+
+```sh
+rustywp status --json    # counts, theme, pool size, active plugins
+rustywp doctor --json    # DB integrity, WAL, dirs, themes/plugins, cookie
+rustywp backup export site.zip
+rustywp backup restore site.zip --force
+```
+
+All commands accept `--json`. Restore refuses without `--force`.
+Backup zips contain password hashes — keep them secret.

@@ -14,10 +14,14 @@ Usage:
   rustywp new site <name>      scaffold a site folder (themes/plugins/uploads)
   rustywp new plugin <name>    scaffold a WASM plugin that builds + filters
   rustywp new theme <name>     scaffold a child theme of the built-in Rusty
+  rustywp status               site status (counts, pool, theme) [--json]
+  rustywp doctor               health checks: DB, dirs, themes, plugins [--json]
+  rustywp backup export <file> export content+media zip (contains secrets!)
+  rustywp backup restore <file> --force   restore a backup zip
   rustywp version              print version
   rustywp help                 this help
 
-Add --json to `new …` for machine-readable output (AI agents).
+Add --json to any command for machine-readable output (AI agents).
 Docs: https://docs.rustywp.com";
 
 /// What main() should do after CLI parsing.
@@ -135,6 +139,139 @@ fn scaffold(kind: &str, name: &str, json: bool) -> Action {
     }
 }
 
+
+/// Build AppState from the same env vars the server uses (CLI parity:
+/// whatever admin/MCP can do, the CLI can inspect — agents need no browser).
+fn state_from_env() -> crate::db::AppState {
+    let db_path = std::env::var("RUSTYWP_DB").unwrap_or_else(|_| "rustywp.db".into());
+    let uploads = PathBuf::from(std::env::var("RUSTYWP_UPLOADS").unwrap_or_else(|_| "uploads".into()));
+    let themes = PathBuf::from(std::env::var("RUSTYWP_THEMES").unwrap_or_else(|_| "themes".into()));
+    let plugins = crate::plugin::plugins_dir_from_env();
+    for d in [&uploads, &themes, &plugins] { std::fs::create_dir_all(d).ok(); }
+    crate::db::AppState::new(
+        crate::db::DbPool::open(Path::new(&db_path)), uploads, themes, plugins)
+}
+
+fn count(c: &rusqlite::Connection, sql: &str) -> i64 {
+    c.query_row(sql, [], |r| r.get(0)).unwrap_or(0)
+}
+
+fn status(json: bool) -> Action {
+    let state = state_from_env();
+    let (posts, pages, users, media, comments_pending, theme, title) = {
+        let c = state.db();
+        (count(&c, "SELECT COUNT(*) FROM posts WHERE kind='post'"),
+         count(&c, "SELECT COUNT(*) FROM posts WHERE kind='page'"),
+         count(&c, "SELECT COUNT(*) FROM users"),
+         count(&c, "SELECT COUNT(*) FROM media"),
+         count(&c, "SELECT COUNT(*) FROM comments WHERE status='pending'"),
+         crate::db::get_setting(&c, "active_theme").unwrap_or_else(|| "rusty".into()),
+         crate::db::site_title(&c))
+    };
+    let plugins_active = crate::plugin::discover(&state).iter().filter(|p| p.active).count();
+    if json {
+        println!("{}", serde_json::json!({"ok": true, "version": env!("CARGO_PKG_VERSION"),
+            "site_title": title, "active_theme": theme, "db_pool": state.db.size(),
+            "posts": posts, "pages": pages, "users": users, "media": media,
+            "comments_pending": comments_pending, "plugins_active": plugins_active}));
+    } else {
+        println!("🦀 {title} — rustywp {}\n   theme {theme} · db pool {} · plugins active {plugins_active}\n   posts {posts} · pages {pages} · users {users} · media {media} · comments pending {comments_pending}",
+            env!("CARGO_PKG_VERSION"), state.db.size());
+    }
+    Action::Exit(0)
+}
+
+fn doctor(json: bool) -> Action {
+    let state = state_from_env();
+    let mut checks: Vec<(String, bool, String)> = Vec::new();
+    {
+        let c = state.db();
+        let integrity: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap_or_else(|_| "error".into());
+        checks.push(("database integrity".into(), integrity == "ok", integrity));
+        let journal: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap_or_default();
+        checks.push(("WAL journal mode".into(), journal == "wal", journal));
+        let admins = count(&c, "SELECT COUNT(*) FROM users WHERE role='admin'");
+        checks.push(("admin user exists".into(), admins > 0, format!("{admins} admin(s)")));
+        let fk = count(&c, "SELECT COUNT(*) FROM pragma_foreign_key_check");
+        checks.push(("foreign keys clean".into(), fk == 0, format!("{fk} violation(s)")));
+    }
+    for (name, dir) in [("uploads", &state.uploads), ("themes", &state.themes),
+                        ("plugins", &state.plugins)] {
+        let probe = dir.join(".rustywp-doctor-probe");
+        let writable = std::fs::write(&probe, b"ok").is_ok();
+        std::fs::remove_file(&probe).ok();
+        checks.push((format!("{name} dir writable"), writable, dir.display().to_string()));
+    }
+    let bad_themes = crate::theme::discover(&state.themes).iter()
+        .filter(|t| t.error.is_some()).count();
+    checks.push(("themes valid".into(), bad_themes == 0,
+                 format!("{bad_themes} invalid theme(s)")));
+    let bad_plugins = crate::plugin::discover(&state).iter()
+        .filter(|p| p.error.is_some()).count();
+    checks.push(("plugins valid".into(), bad_plugins == 0,
+                 format!("{bad_plugins} invalid plugin(s)")));
+    let secure = std::env::var("RUSTYWP_SECURE_COOKIE").is_ok();
+    checks.push(("secure cookie (set behind HTTPS)".into(), secure,
+                 if secure { "on".into() } else { "off — set RUSTYWP_SECURE_COOKIE=1 in production".into() }));
+    let ok = checks.iter().all(|(_, passed, _)| *passed);
+    if json {
+        println!("{}", serde_json::json!({"ok": ok, "checks": checks.iter()
+            .map(|(n, p, d)| serde_json::json!({"name": n, "ok": p, "detail": d}))
+            .collect::<Vec<_>>() }));
+    } else {
+        for (name, passed, detail) in &checks {
+            println!("{} {name} — {detail}", if *passed { "✅" } else { "⚠️" });
+        }
+        println!("{}", if ok { "🦀 All good." } else { "🦀 Some checks need attention." });
+    }
+    Action::Exit(if ok { 0 } else { 1 })
+}
+
+fn backup_cmd(args: &[&str], json: bool) -> Action {
+    match args {
+        ["export", file] => {
+            let state = state_from_env();
+            match crate::backup::export(&state) {
+                Ok(bytes) => match std::fs::write(file, &bytes) {
+                    Ok(()) => {
+                        if json { println!("{}", serde_json::json!({"ok": true,
+                            "file": file, "bytes": bytes.len(),
+                            "warning": "contains password hashes — keep secret"})); }
+                        else { println!("🦀 Backup written to {file} ({} bytes).                             It contains password hashes — keep it secret.", bytes.len()); }
+                        Action::Exit(0)
+                    }
+                    Err(e) => fail(json, &format!("could not write {file}: {e}")),
+                },
+                Err(e) => fail(json, &e),
+            }
+        }
+        ["restore", _file] => fail(json,
+            "restore replaces all content. Re-run with --force if you are sure:              rustywp backup restore <file> --force"),
+        ["restore", file, "--force"] => {
+            let bytes = match std::fs::read(file) {
+                Ok(b) => b,
+                Err(e) => return fail(json, &format!("could not read {file}: {e}")),
+            };
+            let state = state_from_env();
+            let admin_id = { let c = state.db();
+                c.query_row("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1",
+                            [], |r| r.get::<_, i64>(0)).unwrap_or(0) };
+            match crate::backup::restore(&state, &bytes, admin_id, None) {
+                Ok((posts, media)) => {
+                    if json { println!("{}", serde_json::json!({"ok": true,
+                        "posts": posts, "media": media})); }
+                    else { println!("🦀 Restored {posts} posts, {media} media files."); }
+                    Action::Exit(0)
+                }
+                Err(e) => fail(json, &e),
+            }
+        }
+        _ => fail(json, "usage: rustywp backup export <file> | rustywp backup restore <file> --force"),
+    }
+}
+
 /// Parse argv (without program name). Serve = run the CMS.
 pub fn run(args: &[String]) -> Action {
     let json = args.iter().any(|a| a == "--json");
@@ -175,6 +312,9 @@ pub fn run(args: &[String]) -> Action {
             Action::Exit(0)
         }
         ["new", kind, name] => scaffold(kind, name, json),
+        ["status"] => status(json),
+        ["doctor"] => doctor(json),
+        ["backup", rest @ ..] => backup_cmd(rest, json),
         ["new", ..] => fail(json,
             "usage: rustywp new site|plugin|theme <name> [--json]"),
         [other, ..] => fail(json, &format!(

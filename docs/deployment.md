@@ -19,7 +19,9 @@ Cloudflare) in front for TLS and public traffic; set
 
 | Variable | Default | What |
 |---|---|---|
-| `PORT` | `8080` | Listen port (127.0.0.1) |
+| `PORT` | `8080` | Listen port |
+| `RUSTYWP_BIND` | `127.0.0.1` | Bind address (containers: `0.0.0.0`) |
+| `RUSTYWP_DB_POOL` | `8` | SQLite pool size (1–32, WAL) |
 | `RUSTYWP_DB` | `rustywp.db` | SQLite database file |
 | `RUSTYWP_UPLOADS` | `uploads/` | Media files |
 | `RUSTYWP_THEMES` | `themes/` | Installed themes (folder drop-ins) |
@@ -41,10 +43,20 @@ Replace the binary and restart. Schema migrations run on boot and upgrade
 older databases in place. Take a backup first; keep the old binary for
 rollback. There is no built-in auto-updater yet.
 
-## Scaling notes, honestly
+## Docker
 
-SQLite with a single-writer model suits blogs/company/docs sites — the
-launch target. Scheduled posts and comment/form rate limits need no cron
-(checked on read). PostgreSQL, Redis cache/queue, S3 media and multisite
-are in the spec (`docs/core-spec.md`), not built yet; do not plan a
-corporate rollout on them today.
+```sh
+docker compose up -d   # builds the image, data in a named volume
+```
+
+## Releases
+
+Tagging `v*` builds prebuilt binaries
+(`rustywp-{linux|macos}-{x86_64|aarch64}` + `.sha256`) via
+`.github/workflows/release.yml` — what `install.sh` downloads.
+
+## Scaling
+
+See [scaling.md](scaling.md): connection pool, HTTP caching, measured
+load numbers, and the honest PostgreSQL roadmap. SQLite single-node is
+the launch target; do not plan a multi-node corporate rollout yet.

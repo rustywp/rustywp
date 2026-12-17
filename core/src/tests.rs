@@ -5,7 +5,7 @@ use crate::{auth, db, router};
 use axum::{body::Body, http::{header, HeaderMap, Method, Request, StatusCode}, Router};
 use rusqlite::Connection;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 use tower::ServiceExt;
 
 const ADMIN: i64 = 1;
@@ -54,7 +54,8 @@ fn app() -> App {
                   rusqlite::params![slug,title,kind,status,author]).unwrap();
     }
     db::assign_terms(&c, 1, "News", "cms");
-    let state = db::AppState { db: Arc::new(Mutex::new(c)), uploads: uploads.clone(), themes: themes.clone(), plugins: plugins.clone() };
+    let mut state = db::AppState::new(db::DbPool::single(c), uploads.clone(), themes.clone(), plugins.clone());
+    state.page_cache_enabled = false; // tests mutate DB/files directly
     App { router: router(state.clone()), state, uploads, themes, plugins }
 }
 
@@ -3688,7 +3689,7 @@ fn docs_exist_and_endpoints_are_real() {
               "docs/hooks.md", "docs/migration-from-wordpress.md",
               "docs/security-model.md", "docs/deployment.md",
               "docs/architecture.md", "docs/mcp-and-ai-agents.md",
-              "docs/cli.md", "core/docs/plugin-sdk.md",
+              "docs/cli.md", "docs/scaling.md", "core/docs/plugin-sdk.md",
               "skills/build-theme/SKILL.md", "skills/build-plugin/SKILL.md",
               "skills/migrate-wordpress/SKILL.md",
               "skills/deploy-rustywp/SKILL.md"] {
@@ -3967,4 +3968,89 @@ async fn mcp_update_and_publish_own_draft_rules() {
     let (_, v) = mcp_tool(&a, &write_key, "publish_post",
         serde_json::json!({"id": id, "confirm": true})).await;
     assert_eq!(v["result"]["isError"], true);
+}
+
+// ---------------- chunk 8: pool, caching, compression ----------------
+#[tokio::test]
+async fn http_cache_etag_304_and_no_admin_caching() {
+    let mut a = app();
+    a.state.page_cache_enabled = true;
+    a.router = router(a.state.clone());
+    let (st, h, _) = get(&a, "/", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let etag = h.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+    assert!(etag.starts_with('"') && etag.ends_with('"'));
+    let cc = h.get(header::CACHE_CONTROL).unwrap().to_str().unwrap();
+    assert!(cc.contains("public") && cc.contains("s-maxage=300"), "{cc}");
+    // If-None-Match -> 304, empty body.
+    let req = Request::builder().uri("/").header(header::IF_NONE_MATCH, &etag)
+        .body(Body::empty()).unwrap();
+    let res = a.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+    let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+    assert!(bytes.is_empty());
+    // Stale etag -> full 200.
+    let req = Request::builder().uri("/")
+        .header(header::IF_NONE_MATCH, "\"deadbeef\"").body(Body::empty()).unwrap();
+    assert_eq!(a.router.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    // REST is cacheable; admin and 404 are not.
+    let (_, h, _) = get(&a, "/wp-json/wp/v2/posts", None).await;
+    assert!(h.contains_key(header::ETAG));
+    let (cookie, _) = session(&a, ADMIN);
+    let (_, h, _) = get(&a, "/admin", Some(&cookie)).await;
+    assert!(!h.contains_key(header::ETAG), "admin must never be cached");
+    let (st, h, _) = get(&a, "/no-such-page", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(!h.contains_key(header::ETAG));
+    // Content change -> new etag.
+    a.state.db().execute("UPDATE posts SET title='Changed' WHERE slug='hello'", []).unwrap();
+    let (_, h, _) = get(&a, "/", None).await;
+    assert_ne!(h.get(header::ETAG).unwrap().to_str().unwrap(), etag);
+}
+
+#[tokio::test]
+async fn gzip_compression_when_accepted() {
+    let a = app();
+    let req = Request::builder().uri("/")
+        .header(header::ACCEPT_ENCODING, "gzip").body(Body::empty()).unwrap();
+    let res = a.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get(header::CONTENT_ENCODING)
+        .map(|v| v.to_str().unwrap()), Some("gzip"));
+}
+
+#[test]
+fn pool_concurrent_readers_and_writer_no_deadlock() {
+    // File-backed pool: WAL readers + one writer concurrently, no
+    // SQLITE_BUSY failures, no deadlock (regression for global mutex).
+    let dir = std::env::temp_dir().join(format!("rustywp-pool-{}", &auth::random_token()[..12]));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pool = db::DbPool::open(&dir.join("pool.db"));
+    assert!(pool.size() >= 2);
+    {
+        let c = pool.get();
+        let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+    }
+    let mut handles = vec![];
+    for t in 0..8 {
+        let pool = pool.clone();
+        handles.push(std::thread::spawn(move || {
+            for i in 0..50 {
+                if t == 0 {
+                    let c = pool.get();
+                    c.execute("INSERT INTO posts(slug,title,content,kind) VALUES(?1,'T','<p>x</p>','post')",
+                              [format!("pool-{i}")]).unwrap();
+                } else {
+                    let c = pool.get();
+                    let _ = db::list_posts(&c, true);
+                }
+            }
+        }));
+    }
+    for h in handles { h.join().unwrap(); }
+    let n: i64 = pool.get().query_row(
+        "SELECT COUNT(*) FROM posts WHERE slug LIKE 'pool-%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 50);
+    std::fs::remove_dir_all(&dir).ok();
 }
