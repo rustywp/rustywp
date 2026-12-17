@@ -48,30 +48,9 @@ pub struct Session {
 
 /// Verify credentials; on success create a 7-day session. Returns (token, csrf).
 /// Throttled: 10 failures per username in 15 minutes locks further attempts.
+#[allow(dead_code)] // convenience for tests/embedders; admin uses verify+2FA step
 pub fn login(c: &Connection, username: &str, password: &str) -> Option<(String, String)> {
-    let username = username.trim().to_ascii_lowercase();
-    if username.len() > 64 || password.len() > 1024 {
-        verify_password(password, DUMMY_HASH);
-        return None;
-    }
-    let failures: i64 = c.query_row(
-        "SELECT COUNT(*) FROM login_attempts WHERE username=?1 AND attempted_at > datetime('now','-15 minutes')",
-        [&username], |r| r.get(0)).unwrap_or(0);
-    if failures >= 10 { return None; }
-    let found: Option<(i64, String)> = c.query_row(
-        "SELECT id,password_hash FROM users WHERE username=?1", [&username],
-        |r| Ok((r.get(0)?, r.get(1)?))).ok();
-    let ok = match &found {
-        Some((_, hash)) => verify_password(password, hash),
-        None => { verify_password(password, DUMMY_HASH); false }
-    };
-    if !ok {
-        c.execute("INSERT INTO login_attempts(username) VALUES(?1)", [&username]).ok();
-        return None;
-    }
-    let id = found.unwrap().0;
-    c.execute("DELETE FROM login_attempts WHERE username=?1", [&username]).ok();
-    create_session(c, id)
+    create_session(c, verify_credentials(c, username, password)?)
 }
 
 pub(crate) fn create_session(c: &Connection, user_id: i64) -> Option<(String, String)> {
@@ -124,6 +103,34 @@ pub fn session_row(c: &Connection, headers: &HeaderMap) -> Option<(String, Strin
         [token_hash(&token)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok()
 }
 
+
+/// Verify username+password (same throttling/timing as login) WITHOUT
+/// creating a session — for the TOTP second step. Returns user id.
+pub fn verify_credentials(c: &Connection, username: &str, password: &str) -> Option<i64> {
+    let username = username.trim().to_ascii_lowercase();
+    if username.len() > 64 || password.len() > 1024 {
+        verify_password(password, DUMMY_HASH);
+        return None;
+    }
+    let failures: i64 = c.query_row(
+        "SELECT COUNT(*) FROM login_attempts WHERE username=?1 AND attempted_at > datetime('now','-15 minutes')",
+        [&username], |r| r.get(0)).unwrap_or(0);
+    if failures >= 10 { return None; }
+    let found: Option<(i64, String)> = c.query_row(
+        "SELECT id,password_hash FROM users WHERE username=?1", [&username],
+        |r| Ok((r.get(0)?, r.get(1)?))).ok();
+    let ok = match &found {
+        Some((_, hash)) => verify_password(password, hash),
+        None => { verify_password(password, DUMMY_HASH); false }
+    };
+    if !ok {
+        c.execute("INSERT INTO login_attempts(username) VALUES(?1)", [&username]).ok();
+        return None;
+    }
+    c.execute("DELETE FROM login_attempts WHERE username=?1", [&username]).ok();
+    found.map(|(id, _)| id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,4 +157,5 @@ mod tests {
         assert!(current_session(&c, &headers).is_none());
     }
 }
+
 

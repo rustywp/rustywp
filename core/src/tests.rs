@@ -4678,3 +4678,231 @@ async fn registry_admin_role_csrf_listing_and_cli() {
     assert_eq!(v["entries"].as_array().unwrap().len(), 1);
     std::env::remove_var("RUSTYWP_REGISTRY_ALLOW_INSECURE_LOCAL");
 }
+
+// ---------------- chunk 11: medium gaps ----------------
+fn csrf_cookie(headers: &HeaderMap, name: &str) -> String {
+    headers.get_all(header::SET_COOKIE).iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with(&format!("{name}=")))
+        .map(|v| v.split(';').next().unwrap().to_string()).unwrap_or_default()
+}
+fn csrf_value(body: &str) -> String {
+    body.split("name=\"csrf\" value=\"").nth(1)
+        .and_then(|s| s.split('"').next()).unwrap_or("").to_string()
+}
+
+#[tokio::test]
+async fn password_reset_flow_no_enumeration_single_use() {
+    let a = app();
+    // Unknown email: same page, no mail queued, attempt recorded.
+    let (_, h, body) = get(&a, "/admin/forgot-password", None).await;
+    let (cookie, csrf) = (csrf_cookie(&h, "rustywp_login_csrf"), csrf_value(&body));
+    let (st, _, body) = post_form(&a, "/admin/forgot-password", Some(&cookie),
+        form(&[("csrf", &csrf), ("email", "ghost@example.com")])).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("Check your email"));
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM plugin_outbox"), 0);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM reset_attempts"), 1);
+    // Known email: queued mail with link, token hashed at rest.
+    let (_, h, body) = get(&a, "/admin/forgot-password", None).await;
+    let (cookie, csrf) = (csrf_cookie(&h, "rustywp_login_csrf"), csrf_value(&body));
+    let (st, _, body2) = post_form(&a, "/admin/forgot-password", Some(&cookie),
+        form(&[("csrf", &csrf), ("email", "admin@example.com")])).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body2.contains("Check your email"), "identical response");
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM plugin_outbox WHERE status='queued'"), 1);
+    let mail_body: String = a.state.db().query_row(
+        "SELECT body FROM plugin_outbox", [], |r| r.get(0)).unwrap();
+    let token = mail_body.split("token=").nth(1).unwrap()
+        .split_whitespace().next().unwrap().to_string();
+    let stored: String = a.state.db().query_row(
+        "SELECT token_hash FROM password_resets", [], |r| r.get(0)).unwrap();
+    assert_ne!(stored, token, "raw token must never be stored");
+    // Reset works once; replay and old password fail.
+    let (session_cookie, _) = session(&a, ADMIN);
+    let (_, h, body) = get(&a, &format!("/admin/reset-password?token={token}"), None).await;
+    let (cookie, csrf) = (csrf_cookie(&h, "rustywp_login_csrf"), csrf_value(&body));
+    let (st, _, body) = post_form(&a, "/admin/reset-password", Some(&cookie),
+        form(&[("csrf", &csrf), ("token", &token), ("password", "new-password-9")])).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("Password changed"), "{body}");
+    assert_eq!(get(&a, "/admin", Some(&session_cookie)).await.0,
+               StatusCode::SEE_OTHER, "old sessions revoked");
+    let (_, h, body) = get(&a, &format!("/admin/reset-password?token={token}"), None).await;
+    let (cookie, csrf) = (csrf_cookie(&h, "rustywp_login_csrf"), csrf_value(&body));
+    let (_, _, body) = post_form(&a, "/admin/reset-password", Some(&cookie),
+        form(&[("csrf", &csrf), ("token", &token), ("password", "another-pass-9")])).await;
+    assert!(body.contains("did not work"), "token reuse refused: {body}");
+    let c = a.state.db();
+    assert!(auth::verify_credentials(&c, "admin", "new-password-9").is_some());
+    assert!(auth::verify_credentials(&c, "admin", "password123").is_none());
+}
+
+#[tokio::test]
+async fn totp_enroll_login_and_recovery() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    assert_eq!(post_form(&a, "/admin/profile/totp/begin", Some(&cookie),
+        form(&[("csrf", &csrf)])).await.0, StatusCode::SEE_OTHER);
+    let secret: String = a.state.db().query_row(
+        "SELECT totp_secret FROM users WHERE id=1", [], |r| r.get(0)).unwrap();
+    assert!(!secret.is_empty());
+    // Wrong code refused, right code enables + shows recovery codes.
+    let (_, _, body) = post_form(&a, "/admin/profile/totp/confirm", Some(&cookie),
+        form(&[("csrf", &csrf), ("code", "000000")])).await;
+    assert!(!body.contains("2FA is on"));
+    let code = crate::account::code_at(&secret,
+        (crate::account::now_unix() / 30) as u64);
+    let (st, _, body) = post_form(&a, "/admin/profile/totp/confirm", Some(&cookie),
+        form(&[("csrf", &csrf), ("code", &code)])).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("2FA is on") && body.contains("recovery codes"), "{body}");
+    let recovery = body.split("<code>").nth(1).unwrap()
+        .split("</code>").next().unwrap().to_string();
+    // Login now needs second factor.
+    let (_, h, body) = get(&a, "/admin/login", None).await;
+    let (lcookie, lcsrf) = (csrf_cookie(&h, "rustywp_login_csrf"), csrf_value(&body));
+    let (st, h, body) = post_form(&a, "/admin/login", Some(&lcookie),
+        form(&[("csrf", &lcsrf), ("username", "admin"), ("password", "password123")])).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("Two-factor code"), "{body}");
+    let pending = csrf_cookie(&h, "rustywp_totp_pending");
+    let tcsrf = csrf_value(&body);
+    let both = format!("{}; {}", csrf_cookie(&h, "rustywp_login_csrf"), pending);
+    // Wrong code: no session.
+    let (_, _, body) = post_form(&a, "/admin/login/totp", Some(&both),
+        form(&[("csrf", &tcsrf), ("code", "111111")])).await;
+    assert!(body.contains("did not match"));
+    // Recovery code works once.
+    let (st, h, _) = post_form(&a, "/admin/login/totp", Some(&both),
+        form(&[("csrf", &tcsrf), ("code", &recovery)])).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert!(csrf_cookie(&h, "rustywp_session").contains("rustywp_session="));
+    assert!(!crate::account::verify_and_consume(&a.state.db(), ADMIN, &recovery),
+            "recovery code single-use");
+    // Disable needs password.
+    let (_, _, body) = post_form(&a, "/admin/profile/totp/disable", Some(&cookie),
+        form(&[("csrf", &csrf), ("password", "wrong")])).await;
+    assert!(body.contains("2FA stays on"));
+    assert_eq!(post_form(&a, "/admin/profile/totp/disable", Some(&cookie),
+        form(&[("csrf", &csrf), ("password", "password123")])).await.0,
+        StatusCode::SEE_OTHER);
+    assert!(!crate::account::totp_required(&a.state.db(), ADMIN));
+}
+
+#[tokio::test]
+async fn media_thumbnail_and_dimensions() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    // 800x400 PNG generated in-test.
+    let img = image::RgbImage::from_pixel(800, 400, image::Rgb([255, 107, 74]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let (st, _, _) = upload(&a, &cookie, &csrf, "big.png", "image/png", &png.into_inner()).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let (w, h, thumb): (i64, i64, String) = a.state.db().query_row(
+        "SELECT width,height,thumb_filename FROM media", [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!((w, h), (800, 400));
+    assert!(!thumb.is_empty() && a.uploads.join(&thumb).exists());
+    let thumb_img = image::open(a.uploads.join(&thumb)).unwrap();
+    assert!(thumb_img.width() <= 400 && thumb_img.height() <= 400);
+    let (_, _, body) = get(&a, "/admin/media", Some(&cookie)).await;
+    assert!(body.contains("800×400") && body.contains(&thumb), "{body}");
+    // Gallery block renders grid, bad URLs dropped.
+    let blocks = crate::blocks::parse_blocks(
+        r#"[{"type":"gallery","columns":2,"images":[
+            {"url":"/uploads/x.png","alt":"X"},
+            {"url":"https://example.com/y.png","alt":"Y"}]}]"#).unwrap();
+    let html = crate::blocks::render_blocks(&blocks);
+    assert!(html.contains("gallery-columns-2") && html.contains("/uploads/x.png"), "{html}");
+    assert!(crate::blocks::parse_blocks(
+        r#"[{"type":"gallery","images":[{"url":"javascript:alert(1)"}]}]"#).is_err());
+}
+
+#[tokio::test]
+async fn i18n_hreflang_and_switcher() {
+    let a = app();
+    {
+        let c = a.state.db();
+        db::set_setting(&c, "site_url", "https://example.com");
+        db::set_setting(&c, "site_languages", "en,fi");
+        c.execute("UPDATE posts SET lang='en',translation_group='hello' WHERE slug='hello'", []).unwrap();
+        c.execute("INSERT INTO posts(slug,title,content,kind,status,author_id,lang,translation_group)
+                   VALUES('hei','Hei maailma','<p>Hei</p>','post','publish',1,'fi','hello')", []).unwrap();
+        c.execute("INSERT INTO posts(slug,title,content,kind,status,author_id,lang,translation_group)
+                   VALUES('hej','Hej','<p>Hej</p>','post','draft',1,'sv','hello')", []).unwrap();
+    }
+    let (st, _, body) = get(&a, "/hello", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains(r#"hreflang="fi" href="https://example.com/hei""#), "{body}");
+    assert!(body.contains(r#"hreflang="en""#));
+    assert!(!body.contains("hreflang=\"sv\""), "draft translation must not leak");
+    assert!(body.contains("lang-switcher") && body.contains(r#"href="/hei""#));
+    assert!(body.contains(r#"<html lang="en">"#));
+    let (_, _, body) = get(&a, "/hei", None).await;
+    assert!(body.contains(r#"<html lang="fi">"#));
+    assert!(db::valid_lang("pt-BR") && !db::valid_lang("english") && !db::valid_lang("e1"));
+}
+
+#[tokio::test]
+async fn rest_completeness_shapes_and_permissions() {
+    let a = app();
+    let (_, _, body) = get(&a, "/wp-json", None).await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["name"], "Test Site");
+    assert!(v["routes"]["/wp/v2/media"].is_object());
+    for (uri, needle) in [
+        ("/wp-json/wp/v2/categories", "\"News\""),
+        ("/wp-json/wp/v2/tags", "\"cms\""),
+        ("/wp-json/wp/v2/users", "\"admin\""),
+        ("/wp-json/wp/v2/search?search=Hello", "Hello World"),
+        ("/wp-json/wp/v2/media", "[]"),
+    ] {
+        let (st, _, body) = get(&a, uri, None).await;
+        assert_eq!(st, StatusCode::OK, "{uri}");
+        assert!(body.contains(needle), "{uri}: {body}");
+        assert!(!body.contains("example.com"), "no email leak {uri}");
+    }
+    // Settings: anonymous 401, author key 403, admin key 200.
+    assert_eq!(get(&a, "/wp-json/wp/v2/settings", None).await.0,
+               StatusCode::UNAUTHORIZED);
+    let author_key = crate::mcp::create_key(&a.state.db(), "a", "read", AUTHOR).unwrap().1;
+    let req = Request::builder().uri("/wp-json/wp/v2/settings")
+        .header(header::AUTHORIZATION, format!("Bearer {author_key}"))
+        .body(Body::empty()).unwrap();
+    assert_eq!(a.router.clone().oneshot(req).await.unwrap().status(),
+               StatusCode::FORBIDDEN);
+    let admin_key = crate::mcp::create_key(&a.state.db(), "adm", "read", ADMIN).unwrap().1;
+    let req = Request::builder().uri("/wp-json/wp/v2/settings")
+        .header(header::AUTHORIZATION, format!("Bearer {admin_key}"))
+        .body(Body::empty()).unwrap();
+    let res = a.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = String::from_utf8_lossy(
+        &axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).to_string();
+    assert!(body.contains("\"title\":\"Test Site\""), "{body}");
+}
+
+#[tokio::test]
+async fn mail_queue_and_form_notification() {
+    let a = app();
+    // Unconfigured SMTP: drain leaves queue pending, honest report.
+    {
+        let c = a.state.db();
+        let _ = crate::mail::queue(&c, "core", "admin@example.com", "Hi", "Body");
+        let r = crate::mail::drain(&c);
+        if !r.configured {
+            assert_eq!(r.sent, 0);
+            assert!(r.pending >= 1);
+        }
+    }
+    assert!(!crate::mail::valid_email("not-an-email"));
+    assert!(crate::mail::valid_email("a@b.example"));
+    // Updates helpers.
+    assert!(crate::updates::is_newer("v0.12.0", "0.11.0"));
+    assert!(!crate::updates::is_newer("0.11.0", "0.11.0"));
+    assert!(crate::updates::parse_github_release(
+        r#"{"tag_name":"v9.9.9","html_url":"https://github.com/x"}"#).is_some());
+}

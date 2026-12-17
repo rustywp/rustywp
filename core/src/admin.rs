@@ -2,7 +2,7 @@
 //! users, settings. Brand: coral #FF6B4A / ink #2B211F, Baloo 2 + Nunito.
 use crate::auth;
 use crate::db::{self, esc, AppState, Post, User};
-use crate::blocks;
+use crate::{account, blocks, mail, registry, updates};
 use crate::plugin;
 use crate::theme;
 use axum::{
@@ -50,12 +50,13 @@ pub(crate) fn layout(title: &str, user: Option<&User>, csrf: &str, body: &str) -
                <a href="/admin/tags">Tags</a><a href="/admin/media">Media</a>
                <a href="/admin/comments">Comments</a><a href="/admin/types">Types</a>{}
                {}<a href="/" target="_blank">View site ↗</a><span class="spacer"></span>
+               <a href="/admin/profile">Profile</a>
                <span title="{}">{} ({})</span>
                <form method="post" action="/admin/logout" style="display:inline">
                  <input type="hidden" name="csrf" value="{csrf}">
                  <button class="btn ghost" type="submit">Log out</button></form>"#,
             if u.can_manage_terms() { r#"<a href="/admin/menus">Menus</a>"# } else { "" },
-            if u.is_admin() { r#"<a href="/admin/themes">Themes</a><a href="/admin/customizer">Customizer</a><a href="/admin/forms">Forms</a><a href="/admin/redirects">Redirects</a><a href="/admin/import">Import</a><a href="/admin/backup">Backup</a><a href="/admin/registry">Registry</a><a href="/admin/api-keys">API Keys</a><a href="/admin/users">Users</a><a href="/admin/settings">Settings</a>"# } else { "" },
+            if u.is_admin() { r#"<a href="/admin/themes">Themes</a><a href="/admin/customizer">Customizer</a><a href="/admin/forms">Forms</a><a href="/admin/redirects">Redirects</a><a href="/admin/import">Import</a><a href="/admin/backup">Backup</a><a href="/admin/registry">Registry</a><a href="/admin/api-keys">API Keys</a><a href="/admin/users">Users</a><a href="/admin/updates">Updates</a><a href="/admin/settings">Settings</a>"# } else { "" },
             esc(&u.email), esc(&u.username), esc(&u.role)),
         None => String::new(),
     };
@@ -94,7 +95,7 @@ fn login_page(error: bool) -> Response {
         <input type="hidden" name="csrf" value="{token}">
         <label>Username</label><input name="username" required autocomplete="username">
         <label>Password</label><input name="password" type="password" required autocomplete="current-password">
-        <button class="btn" type="submit">Log in</button></form></div>"#)).into_response();
+        <button class="btn" type="submit">Log in</button></form><p><a href="/admin/forgot-password">Forgot password?</a></p></div>"#)).into_response();
     r.headers_mut().insert(header::SET_COOKIE,
         format!("rustywp_login_csrf={token}; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=3600").parse().unwrap());
     r
@@ -114,12 +115,28 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, Form(f): F
         return forbidden("Bad CSRF token. Reload the form and try again.");
     }
     let c = state.db();
-    match auth::login(&c, &f.username, &f.password) {
-        Some((token, _)) => {
-            let mut r = redirect("/admin");
-            r.headers_mut().insert(header::SET_COOKIE, auth::session_cookie_header(&token).parse().unwrap());
+    match auth::verify_credentials(&c, &f.username, &f.password) {
+        Some(user_id) if account::totp_required(&c, user_id) => {
+            // Password ok, second factor pending: short-lived pending token.
+            let token = auth::random_token();
+            c.execute("DELETE FROM totp_pending WHERE user_id=?1", [user_id]).ok();
+            c.execute("INSERT INTO totp_pending(token_hash,user_id,expires_at)
+                       VALUES(?1,?2,datetime('now','+5 minutes'))",
+                      rusqlite::params![auth::token_hash(&token), user_id]).ok();
+            let mut r = totp_page(false);
+            r.headers_mut().append(header::SET_COOKIE,
+                format!("rustywp_totp_pending={token}; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=300")
+                    .parse().unwrap());
             r
         }
+        Some(user_id) => match auth::create_session(&c, user_id) {
+            Some((token, _)) => {
+                let mut r = redirect("/admin");
+                r.headers_mut().insert(header::SET_COOKIE, auth::session_cookie_header(&token).parse().unwrap());
+                r
+            }
+            None => login_page(true),
+        },
         None => login_page(true),
     }
 }
@@ -269,7 +286,7 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
             <option value="image">Image</option><option value="list">List</option>
             <option value="quote">Quote</option><option value="code">Code</option>
             <option value="button">Button</option><option value="columns">Columns</option>
-            <option value="form">Form embed</option></select>
+            <option value="form">Form embed</option><option value="gallery">Gallery</option></select>
           <button class="btn ghost" type="button" id="add-block">+ Add</button>
           <button class="btn ghost" type="button" id="toggle-raw">Raw HTML</button>
         </div>
@@ -294,6 +311,10 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
       <input name="seo_title" maxlength="300" value="{}">
       <label>SEO description <span class="muted">(blank = excerpt)</span></label>
       <textarea name="seo_description" rows="2" maxlength="500">{}</textarea>
+      <label>Language <span class="muted">(e.g. en, fi, sv — must be in Settings → languages)</span></label>
+      <input name="lang" maxlength="8" value="{}">
+      <label>Translation group <span class="muted">(same code on each language version links them; blank = unlinked)</span></label>
+      <input name="translation_group" maxlength="64" value="{}">
       <label>Custom fields <span class="muted">(one key=value per line; keys starting with _ stay private)</span></label>
       <textarea name="meta" rows="4" placeholder="price=49\n_internal_note=secret">{}</textarea>
       <button class="btn" type="submit">Save {kind}</button>
@@ -304,6 +325,8 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
         esc(&publish_at),
         esc(p.map(|p| p.seo_title.as_str()).unwrap_or("")),
         esc(p.map(|p| p.seo_description.as_str()).unwrap_or("")),
+        esc(p.map(|p| p.lang.as_str()).unwrap_or("en")),
+        esc(p.map(|p| p.translation_group.as_str()).unwrap_or("")),
         esc(&meta_text))
 }
 
@@ -355,6 +378,22 @@ pub struct PostForm {
     #[serde(default)] seo_description: Option<String>,
     #[serde(default)] editor_mode: Option<String>,
     #[serde(default)] blocks_json: Option<String>,
+    #[serde(default)] lang: Option<String>,
+    #[serde(default)] translation_group: Option<String>,
+}
+fn clean_lang_group(f: &PostForm, existing: Option<&Post>) -> Result<(String, String), Response> {
+    let lang = f.lang.as_deref().map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| existing.map(|p| p.lang.clone()).unwrap_or_else(|| "en".into()));
+    if !db::valid_lang(&lang) {
+        return Err(forbidden("Language must look like en, fi or pt-BR."));
+    }
+    let group = f.translation_group.as_deref().map(|v| v.trim().to_string())
+        .unwrap_or_else(|| existing.map(|p| p.translation_group.clone()).unwrap_or_default());
+    if group.len() > 64 || !group.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+        return Err(forbidden("Translation group: letters, numbers, - and _ (max 64)."));
+    }
+    Ok((lang, group))
 }
 
 fn clean_kind(state: &AppState, k: &str) -> String {
@@ -446,10 +485,11 @@ pub async fn create_post(State(state): State<AppState>, headers: HeaderMap, Form
         let base = if f.slug.trim().is_empty() { db::slugify(&f.title) } else { db::slugify(&f.slug) };
         let slug = db::unique_slug(&c, &base, 0);
         let (content_html, blocks_json) = resolve_content(&f, None);
-        if c.execute("INSERT INTO posts(slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description,blocks_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        let (lang, group) = match clean_lang_group(&f, None) { Ok(v) => v, Err(r) => return r };
+        if c.execute("INSERT INTO posts(slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description,blocks_json,lang,translation_group) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                   rusqlite::params![slug, f.title.trim(), content_html, kind, clean_status(&f.status), s.user.id, publish_at,
                       f.seo_title.as_deref().unwrap_or("").trim(),
-                      f.seo_description.as_deref().unwrap_or("").trim(), blocks_json]).is_err() {
+                      f.seo_description.as_deref().unwrap_or("").trim(), blocks_json, lang, group]).is_err() {
             return forbidden("Could not save the post.");
         }
         let id = c.last_insert_rowid();
@@ -519,8 +559,9 @@ pub async fn update_post(State(state): State<AppState>, headers: HeaderMap, Path
             .unwrap_or_else(|| existing.seo_title.clone());
         let new_seo_desc = f.seo_description.as_deref().map(|v| v.trim().to_string())
             .unwrap_or_else(|| existing.seo_description.clone());
-        if c.execute("UPDATE posts SET slug=?1,title=?2,content=?3,status=?4,publish_at=?5,seo_title=?6,seo_description=?7,blocks_json=?8,updated_at=datetime('now') WHERE id=?9",
-                  rusqlite::params![slug, new_title, new_content, new_status, new_publish, new_seo_title, new_seo_desc, new_blocks, id]).is_err() {
+        let (lang, group) = match clean_lang_group(&f, Some(&existing)) { Ok(v) => v, Err(r) => return r };
+        if c.execute("UPDATE posts SET slug=?1,title=?2,content=?3,status=?4,publish_at=?5,seo_title=?6,seo_description=?7,blocks_json=?8,lang=?9,translation_group=?10,updated_at=datetime('now') WHERE id=?11",
+                  rusqlite::params![slug, new_title, new_content, new_status, new_publish, new_seo_title, new_seo_desc, new_blocks, lang, group, id]).is_err() {
             return forbidden("Could not save the post.");
         }
         db::assign_terms(&c, id, &f.categories, &f.tags);
@@ -616,22 +657,25 @@ pub async fn delete_tag(State(st): State<AppState>, h: HeaderMap, Path(id): Path
 // ---------- media ----------
 pub async fn media_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
-    let items: Vec<(i64, String, String, String, i64, Option<i64>)> = {
+    #[allow(clippy::type_complexity)]
+    let items: Vec<(i64, String, String, String, i64, Option<i64>, i64, i64, String)> = {
         let c = state.db();
-        let mut st = c.prepare("SELECT id,filename,original_name,mime,size,uploaded_by FROM media ORDER BY id DESC").unwrap();
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+        let mut st = c.prepare("SELECT id,filename,original_name,mime,size,uploaded_by,width,height,thumb_filename FROM media ORDER BY id DESC").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))
             .unwrap().filter_map(|x| x.ok()).collect()
     };
-    let cards: String = items.iter().map(|(id, file, orig, mime, size, owner)| {
+    let cards: String = items.iter().map(|(id, file, orig, mime, size, owner, w, h, thumb)| {
         let preview = if mime.starts_with("image/") {
-            format!(r#"<img src="/uploads/{}" alt="{}">"#, esc(file), esc(orig))
+            let src = if thumb.is_empty() { file } else { thumb };
+            format!(r#"<img src="/uploads/{}" alt="{}" loading="lazy">"#, esc(src), esc(orig))
         } else { r#"<div class="card" style="text-align:center">📄</div>"#.to_string() };
         let del = if s.user.can_edit_post(*owner) { format!(
             r#"<form method="post" action="/admin/media/{id}/delete" data-confirm="Are you sure?">
               <input type="hidden" name="csrf" value="{}">
               <button class="btn danger" type="submit">Delete</button></form>"#, s.csrf) } else { String::new() };
         format!(r#"<div>{preview}<div><a href="/uploads/{f}">{o}</a></div>
-            <div class="muted">{mime} · {size} bytes</div>{del}</div>"#,
+            <div class="muted">{mime} · {size} bytes{}</div>{del}</div>"#,
+            if *w > 0 { format!(" · {w}×{h}") } else { String::new() },
             f = esc(file), o = esc(orig))
     }).collect();
     layout("Media", Some(&s.user), &s.csrf, &format!(
@@ -716,10 +760,30 @@ pub async fn upload_media(State(state): State<AppState>, headers: HeaderMap, mut
     if std::fs::write(state.uploads.join(&filename), &data).is_err() {
         return forbidden("Could not store the file.");
     }
+    // Thumbnail (chunk 11): decode raster images, cap dimensions to stop
+    // decompression bombs, write a max-400px JPEG thumb next to original.
+    let (mut width, mut height, mut thumb_name) = (0i64, 0i64, String::new());
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+        if let Ok(img) = image::load_from_memory(&data) {
+            let (w, h) = (img.width(), img.height());
+            if w <= 12000 && h <= 12000 && (w as u64) * (h as u64) <= 60_000_000 {
+                width = w as i64; height = h as i64;
+                let thumb = img.thumbnail(400, 400);
+                let name = format!("thumb-{filename}.jpg");
+                let mut buf = std::io::Cursor::new(Vec::new());
+                if thumb.write_to(&mut buf, image::ImageFormat::Jpeg).is_ok()
+                    && std::fs::write(state.uploads.join(&name), buf.into_inner()).is_ok() {
+                    thumb_name = name;
+                }
+            }
+        }
+    }
     let c = state.db();
-    if c.execute("INSERT INTO media(filename,original_name,mime,size,uploaded_by) VALUES(?1,?2,?3,?4,?5)",
-              rusqlite::params![filename, original, mime, data.len() as i64, s.user.id]).is_err() {
+    if c.execute("INSERT INTO media(filename,original_name,mime,size,uploaded_by,width,height,thumb_filename) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+              rusqlite::params![filename, original, mime, data.len() as i64, s.user.id,
+                                width, height, thumb_name]).is_err() {
         std::fs::remove_file(state.uploads.join(&filename)).ok();
+        if !thumb_name.is_empty() { std::fs::remove_file(state.uploads.join(&thumb_name)).ok(); }
         return forbidden("Could not store the file.");
     }
     redirect("/admin/media")
@@ -730,13 +794,13 @@ pub async fn delete_media(State(state): State<AppState>, headers: HeaderMap, Pat
     if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
     let filename: Option<String> = {
         let c = state.db();
-        let row: Option<(String, Option<i64>)> = c.query_row(
-            "SELECT filename,uploaded_by FROM media WHERE id=?1", [id],
-            |r| Ok((r.get(0)?, r.get(1)?))).ok();
+        let row: Option<(String, Option<i64>, String)> = c.query_row(
+            "SELECT filename,uploaded_by,thumb_filename FROM media WHERE id=?1", [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok();
         match row {
-            Some((name, owner)) if s.user.can_edit_post(owner) => {
+            Some((name, owner, thumb)) if s.user.can_edit_post(owner) => {
                 c.execute("DELETE FROM media WHERE id=?1", [id]).ok();
-                Some(name)
+                Some(if thumb.is_empty() { name } else { format!("{name}\n{thumb}") })
             }
             Some(_) => return (StatusCode::NOT_FOUND, Html("<h1>404</h1>".to_string())).into_response(),
             None => None,
@@ -744,8 +808,10 @@ pub async fn delete_media(State(state): State<AppState>, headers: HeaderMap, Pat
     };
     if let Some(name) = filename {
         // Defence in depth: never let a stored name escape the uploads dir.
-        if !name.contains('/') && !name.contains('\\') && !name.contains("..") {
-            std::fs::remove_file(state.uploads.join(name)).ok();
+        for name in name.split('\n') {
+            if !name.contains('/') && !name.contains('\\') && !name.contains("..") {
+                std::fs::remove_file(state.uploads.join(name)).ok();
+            }
         }
     }
     redirect("/admin/media")
@@ -812,7 +878,20 @@ pub async fn create_user(State(state): State<AppState>, headers: HeaderMap, Form
 pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
     if !s.user.is_admin() { return forbidden("Only admins change settings."); }
-    let (title, site_url) = { let c = state.db(); (db::site_title(&c), db::site_url(&c)) };
+    let (title, site_url, admin_email, languages, default_lang, pending_mail) = {
+        let c = state.db();
+        (db::site_title(&c), db::site_url(&c),
+         db::get_setting(&c, "admin_email").unwrap_or_default(),
+         db::get_setting(&c, "site_languages").unwrap_or_else(|| "en".into()),
+         db::get_setting(&c, "default_language").unwrap_or_else(|| "en".into()),
+         c.query_row("SELECT COUNT(*) FROM plugin_outbox WHERE status='queued'",
+                     [], |r| r.get::<_, i64>(0)).unwrap_or(0))
+    };
+    let mail_note = if mail::configured() {
+        format!("<p class=\"muted\">SMTP configured via environment. {pending_mail} message(s) queued.</p>")
+    } else {
+        format!("<p class=\"muted\">SMTP not configured (set RUSTYWP_SMTP_HOST/PORT/USER/PASS/FROM). {pending_mail} message(s) waiting in the outbox — nothing is sent until SMTP is set.</p>")
+    };
     layout("Settings", Some(&s.user), &s.csrf, &format!(
         r#"<h1>Settings</h1><div class="card">
            <form method="post" action="/admin/settings">
@@ -820,13 +899,26 @@ pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) ->
              <label>Site title</label><input name="site_title" required value="{}">
              <label>Site URL <span class="muted">(for canonical links + sitemap, e.g. https://example.com — blank = relative)</span></label>
              <input name="site_url" value="{}" placeholder="https://example.com">
-             <button class="btn" type="submit">Save settings</button></form></div>"#,
-        s.csrf, esc(&title), esc(&site_url))).into_response()
+             <label>Admin email <span class="muted">(form notifications go here)</span></label>
+             <input name="admin_email" type="email" value="{}">
+             <label>Site languages <span class="muted">(comma separated, e.g. en,fi,sv)</span></label>
+             <input name="site_languages" value="{}">
+             <label>Default language</label>
+             <input name="default_language" maxlength="8" value="{}">
+             <button class="btn" type="submit">Save settings</button></form>{mail_note}
+             <form method="post" action="/admin/settings/drain-mail">
+               <input type="hidden" name="csrf" value="{}">
+               <button class="btn ghost" type="submit">Send queued mail now</button></form></div>"#,
+        s.csrf, esc(&title), esc(&site_url), esc(&admin_email),
+        esc(&languages), esc(&default_lang), s.csrf)).into_response()
 }
 
 #[derive(Deserialize)]
 pub struct SettingsForm { #[serde(default)] csrf: String, site_title: String,
-    #[serde(default)] site_url: Option<String> }
+    #[serde(default)] site_url: Option<String>,
+    #[serde(default)] admin_email: Option<String>,
+    #[serde(default)] site_languages: Option<String>,
+    #[serde(default)] default_language: Option<String> }
 
 pub async fn save_settings(State(state): State<AppState>, headers: HeaderMap, Form(f): Form<SettingsForm>) -> Response {
     let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
@@ -842,9 +934,28 @@ pub async fn save_settings(State(state): State<AppState>, headers: HeaderMap, Fo
             return forbidden("Site URL must look like https://example.com (or be blank).");
         }
     }
+    if let Some(email) = &f.admin_email {
+        let email = email.trim();
+        if !email.is_empty() && !mail::valid_email(email) {
+            return forbidden("Admin email does not look valid.");
+        }
+    }
+    let langs: Option<Vec<String>> = f.site_languages.as_ref().map(|raw|
+        raw.split(',').map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect());
+    if let Some(langs) = &langs {
+        if langs.is_empty() || langs.len() > 20 || !langs.iter().all(|l| db::valid_lang(l)) {
+            return forbidden("Languages must look like en,fi,sv (max 20).");
+        }
+    }
+    if let Some(d) = &f.default_language {
+        if !db::valid_lang(d.trim()) { return forbidden("Default language must look like en."); }
+    }
     let c = state.db();
     db::set_setting(&c, "site_title", title);
     if let Some(url) = &site_url { db::set_setting(&c, "site_url", url); }
+    if let Some(email) = &f.admin_email { db::set_setting(&c, "admin_email", email.trim()); }
+    if let Some(langs) = &langs { db::set_setting(&c, "site_languages", &langs.join(",")); }
+    if let Some(d) = &f.default_language { db::set_setting(&c, "default_language", d.trim()); }
     redirect("/admin/settings")
 }
 
@@ -1709,6 +1820,15 @@ function render(focusIdx){
       });
     }else if(b.type==='form'){
       card.appendChild(field('Form slug',textInput(b.slug,function(v){b.slug=v.trim();})));
+    }else if(b.type==='gallery'){
+      var cols=el('select');[2,3,4].forEach(function(n){var o=el('option',n+' columns');o.value=n;
+        if((b.columns||3)===n)o.selected=true;cols.appendChild(o);});
+      cols.addEventListener('change',function(){b.columns=parseInt(cols.value,10);sync();});
+      card.appendChild(field('Columns',cols));
+      card.appendChild(field('Image URLs (one per line, from media library or https)',
+        textArea((b.images||[]).map(function(i){return i.url||'';}).join('\n'),6,function(v){
+          b.images=v.split('\n').map(function(x){return x.trim();}).filter(Boolean)
+            .map(function(u){return {url:u,alt:''};});})));
     }
     list.appendChild(card);
   });
@@ -1723,6 +1843,7 @@ document.getElementById('add-block').addEventListener('click',function(){
   if(t==='list')b.items=[''];
   if(t==='columns')b.columns=[[{type:'paragraph',text:''}],[{type:'paragraph',text:''}]];
   if(t==='heading')b.level=2;
+  if(t==='gallery'){b.columns=3;b.images=[];}
   blocks.push(b);sync();render(blocks.length-1);
 });
 function showBlocks(){mode.value='blocks';wrap.hidden=false;rawWrap.hidden=true;render();}
@@ -1886,4 +2007,330 @@ pub async fn registry_save_source(State(state): State<AppState>, headers: Header
     }
     { let c = state.db(); db::set_setting(&c, "registry_url", url); }
     redirect("/admin/registry")
+}
+
+// ---------- chunk 11: account security, updates ----------
+fn anon_page(title: &str, body: &str, cookie_name: &str) -> Response {
+    let token = auth::random_token();
+    let body = body.replace("__CSRF__", &token);
+    let mut r = layout(title, None, "", &body).into_response();
+    r.headers_mut().insert(header::SET_COOKIE,
+        format!("{cookie_name}={token}; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=3600")
+            .parse().unwrap());
+    r
+}
+fn anon_csrf_ok(headers: &HeaderMap, name: &str, given: &str) -> bool {
+    let cookie = auth::cookie(headers, name).unwrap_or_default();
+    !cookie.is_empty() && auth::ct_eq(&cookie, given)
+}
+
+fn totp_page(error: bool) -> Response {
+    let err = if error { r#"<p class="err">That code did not match. Try again.</p>"# } else { "" };
+    anon_page("Two-factor", &format!(r#"<div class="card login"><h1>Two-factor code 🦀</h1>{err}
+        <p class="muted">Enter the 6-digit code from your authenticator app, or a recovery code.</p>
+        <form method="post" action="/admin/login/totp">
+        <input type="hidden" name="csrf" value="__CSRF__">
+        <label>Code</label><input name="code" required autocomplete="one-time-code" inputmode="numeric">
+        <button class="btn" type="submit">Verify</button></form></div>"#),
+        "rustywp_login_csrf")
+}
+
+#[derive(Deserialize)]
+pub struct TotpForm { #[serde(default)] csrf: String, code: String }
+
+pub async fn login_totp(State(state): State<AppState>, headers: HeaderMap,
+                        Form(f): Form<TotpForm>) -> Response {
+    if !anon_csrf_ok(&headers, "rustywp_login_csrf", &f.csrf) {
+        return forbidden("Bad CSRF token. Reload the form and try again.");
+    }
+    let pending = auth::cookie(&headers, "rustywp_totp_pending").unwrap_or_default();
+    let c = state.db();
+    let user_id: Option<i64> = if pending.is_empty() { None } else {
+        c.query_row("SELECT user_id FROM totp_pending
+                     WHERE token_hash=?1 AND expires_at > datetime('now')",
+                    [auth::token_hash(&pending)], |r| r.get(0)).ok()
+    };
+    let Some(user_id) = user_id else { return redirect("/admin/login") };
+    if !account::verify_login_code(&c, user_id, f.code.trim()) {
+        // Count as a login failure for throttling.
+        if let Ok(name) = c.query_row("SELECT username FROM users WHERE id=?1",
+                                      [user_id], |r| r.get::<_, String>(0)) {
+            c.execute("INSERT INTO login_attempts(username) VALUES(?1)", [&name]).ok();
+        }
+        return totp_page(true);
+    }
+    c.execute("DELETE FROM totp_pending WHERE user_id=?1", [user_id]).ok();
+    match auth::create_session(&c, user_id) {
+        Some((token, _)) => {
+            let mut r = redirect("/admin");
+            r.headers_mut().insert(header::SET_COOKIE,
+                auth::session_cookie_header(&token).parse().unwrap());
+            r.headers_mut().append(header::SET_COOKIE,
+                "rustywp_totp_pending=; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=0"
+                    .parse().unwrap());
+            r
+        }
+        None => login_page(true),
+    }
+}
+
+pub async fn forgot_form() -> Response {
+    anon_page("Forgot password", r#"<div class="card login"><h1>Forgot password 🦀</h1>
+        <p class="muted">Give the email on your account. If it matches, a reset link is sent (valid 1 hour).</p>
+        <form method="post" action="/admin/forgot-password">
+        <input type="hidden" name="csrf" value="__CSRF__">
+        <label>Email</label><input name="email" type="email" required autocomplete="email">
+        <button class="btn" type="submit">Send reset link</button></form></div>"#,
+        "rustywp_login_csrf")
+}
+
+#[derive(Deserialize)]
+pub struct ForgotForm { #[serde(default)] csrf: String, email: String }
+
+pub async fn forgot_submit(State(state): State<AppState>, headers: HeaderMap,
+                           Form(f): Form<ForgotForm>) -> Response {
+    if !anon_csrf_ok(&headers, "rustywp_login_csrf", &f.csrf) {
+        return forbidden("Bad CSRF token. Reload the form and try again.");
+    }
+    // Same response whether or not the email exists (no enumeration).
+    let reset = { let c = state.db(); account::request_reset(&c, &f.email) };
+    if let Some((_uid, email, token)) = reset {
+        let base = { let c = state.db(); db::site_url(&c) };
+        let link = format!("{base}/admin/reset-password?token={token}");
+        let c = state.db();
+        let _ = mail::queue(&c, "core", &email, "Reset your RustyWP password",
+            &format!("Someone asked to reset your RustyWP password.\n\nOpen this link within 1 hour:\n{link}\n\nIf this was not you, ignore this email — nothing changes.\n"));
+        drop(c);
+        let state2 = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let c = state2.db(); mail::drain(&c);
+        });
+    }
+    layout("Forgot password", None, "", r#"<div class="card login"><h1>Check your email 🦀</h1>
+        <p>If that email matches an account, a reset link is on its way. It works once and expires in 1 hour.</p>
+        <p><a href="/admin/login">← Back to log in</a></p></div>"#).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct TokenQuery { #[serde(default)] token: String }
+
+pub async fn reset_form(Query(q): Query<TokenQuery>) -> Response {
+    anon_page("Reset password", &format!(r#"<div class="card login"><h1>New password 🦀</h1>
+        <form method="post" action="/admin/reset-password">
+        <input type="hidden" name="csrf" value="__CSRF__">
+        <input type="hidden" name="token" value="{}">
+        <label>New password (min 8 characters)</label>
+        <input name="password" type="password" required minlength="8" autocomplete="new-password">
+        <button class="btn" type="submit">Set password</button></form></div>"#,
+        esc(&q.token)), "rustywp_login_csrf")
+}
+
+#[derive(Deserialize)]
+pub struct ResetForm { #[serde(default)] csrf: String, token: String, password: String }
+
+pub async fn reset_submit(State(state): State<AppState>, headers: HeaderMap,
+                          Form(f): Form<ResetForm>) -> Response {
+    if !anon_csrf_ok(&headers, "rustywp_login_csrf", &f.csrf) {
+        return forbidden("Bad CSRF token. Reload the form and try again.");
+    }
+    let c = state.db();
+    match account::consume_reset(&c, &f.token, &f.password) {
+        Ok(_) => layout("Reset password", None, "", r#"<div class="card login">
+            <h1>Password changed 🦀</h1><p>All old sessions were signed out.</p>
+            <p><a class="btn" href="/admin/login">Log in</a></p></div>"#).into_response(),
+        Err(e) => layout("Reset password", None, "", &format!(
+            r#"<div class="card login"><h1>That link did not work</h1>
+               <p class="err">{}</p><p><a href="/admin/forgot-password">Ask for a new link</a></p></div>"#,
+            esc(&e))).into_response(),
+    }
+}
+
+fn profile_body(s: &auth::Session, state: &AppState, notice: &str) -> String {
+    let (email, totp_on, pending_secret) = { let c = state.db();
+        c.query_row("SELECT email,totp_enabled,totp_secret FROM users WHERE id=?1",
+                    [s.user.id], |r| Ok((r.get::<_, String>(0)?,
+                                         r.get::<_, i64>(1)? != 0,
+                                         r.get::<_, String>(2)?)))
+            .unwrap_or_default() };
+    let totp_html = if totp_on {
+        format!(r#"<p><span class="badge approved">2FA on</span></p>
+          <form method="post" action="/admin/profile/totp/disable">
+            <input type="hidden" name="csrf" value="{}">
+            <label>Password (to turn 2FA off)</label>
+            <input name="password" type="password" required autocomplete="current-password">
+            <button class="btn danger" type="submit">Turn off 2FA</button></form>"#, s.csrf)
+    } else if !pending_secret.is_empty() {
+        let url = account::otpauth_url(&s.user.username, &pending_secret, "RustyWP");
+        format!(r#"<p>Add this secret to your authenticator app, then confirm with a code:</p>
+          <p><code>{}</code></p><p class="muted">{}</p>
+          <form method="post" action="/admin/profile/totp/confirm">
+            <input type="hidden" name="csrf" value="{}">
+            <label>6-digit code</label><input name="code" required inputmode="numeric" autocomplete="one-time-code">
+            <button class="btn" type="submit">Confirm 2FA</button></form>"#,
+            esc(&pending_secret), esc(&url), s.csrf)
+    } else {
+        format!(r#"<p class="muted">Two-factor authentication is off. Turn it on so a stolen
+          password alone cannot get in.</p>
+          <form method="post" action="/admin/profile/totp/begin">
+            <input type="hidden" name="csrf" value="{}">
+            <button class="btn" type="submit">Set up 2FA</button></form>"#, s.csrf)
+    };
+    format!(r#"<h1>Profile</h1>{notice}
+      <div class="card"><h2>{} ({})</h2>
+        <form method="post" action="/admin/profile">
+          <input type="hidden" name="csrf" value="{}">
+          <label>Email <span class="muted">(password resets go here)</span></label>
+          <input name="email" type="email" value="{}">
+          <label>New password <span class="muted">(blank = keep current)</span></label>
+          <input name="password" type="password" minlength="8" autocomplete="new-password">
+          <button class="btn" type="submit">Save profile</button></form></div>
+      <div class="card"><h2>Two-factor authentication</h2>{totp_html}
+        <p class="muted">Honest note: the 2FA secret is stored in the database (not encrypted
+        at rest) — protect your DB file and backups like passwords.</p></div>"#,
+        esc(&s.user.username), esc(&s.user.role), s.csrf, esc(&email))
+}
+
+pub async fn profile_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    layout("Profile", Some(&s.user), &s.csrf, &profile_body(&s, &state, "")).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ProfileForm { #[serde(default)] csrf: String, email: String,
+                         #[serde(default)] password: String }
+
+pub async fn profile_save(State(state): State<AppState>, headers: HeaderMap,
+                          Form(f): Form<ProfileForm>) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    let email = f.email.trim();
+    if !email.is_empty() && !mail::valid_email(email) {
+        return forbidden("That email address does not look valid.");
+    }
+    let c = state.db();
+    c.execute("UPDATE users SET email=?1 WHERE id=?2",
+              rusqlite::params![email, s.user.id]).ok();
+    if !f.password.is_empty() {
+        if f.password.chars().count() < 8 { return forbidden("Password must be at least 8 characters."); }
+        let hash = match auth::hash_password(&f.password) { Ok(h) => h, Err(_) => return forbidden("Hashing failed.") };
+        c.execute("UPDATE users SET password_hash=?1 WHERE id=?2",
+                  rusqlite::params![hash, s.user.id]).ok();
+        // Sign out other sessions, keep this one.
+        if let Some((tok, _, _)) = auth::session_row(&c, &headers) {
+            c.execute("DELETE FROM sessions WHERE user_id=?1 AND token<>?2",
+                      rusqlite::params![s.user.id, tok]).ok();
+        }
+    }
+    redirect("/admin/profile")
+}
+
+pub async fn totp_begin(State(state): State<AppState>, headers: HeaderMap,
+                        Form(f): Form<CsrfForm>) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    { let c = state.db(); account::begin_enroll(&c, s.user.id); }
+    redirect("/admin/profile")
+}
+
+#[derive(Deserialize)]
+pub struct CodeForm { #[serde(default)] csrf: String, code: String }
+
+pub async fn totp_confirm(State(state): State<AppState>, headers: HeaderMap,
+                          Form(f): Form<CodeForm>) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    let result = { let c = state.db(); account::confirm_enroll(&c, s.user.id, f.code.trim()) };
+    match result {
+        Ok(codes) => {
+            let list: String = codes.iter().map(|c| format!("<li><code>{}</code></li>", esc(c))).collect();
+            let notice = format!(r#"<div class="card"><h2>2FA is on 🦀</h2>
+                <p>Save these recovery codes somewhere safe. Each works once, and they are
+                shown only now:</p><ul>{list}</ul></div>"#);
+            layout("Profile", Some(&s.user), &s.csrf,
+                   &profile_body(&s, &state, &notice)).into_response()
+        }
+        Err(e) => layout("Profile", Some(&s.user), &s.csrf,
+            &profile_body(&s, &state, &format!(r#"<p class="err">{}</p>"#, esc(&e)))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PasswordForm { #[serde(default)] csrf: String, password: String }
+
+pub async fn totp_disable(State(state): State<AppState>, headers: HeaderMap,
+                          Form(f): Form<PasswordForm>) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    let ok = { let c = state.db(); account::disable(&c, s.user.id, &f.password) };
+    if ok { redirect("/admin/profile") }
+    else {
+        layout("Profile", Some(&s.user), &s.csrf,
+            &profile_body(&s, &state, r#"<p class="err">Wrong password — 2FA stays on.</p>"#)).into_response()
+    }
+}
+
+pub async fn drain_mail(State(state): State<AppState>, headers: HeaderMap,
+                        Form(f): Form<CsrfForm>) -> Response {
+    let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    let state2 = state.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let c = state2.db(); mail::drain(&c)
+    }).await;
+    let msg = match report {
+        Ok(r) => format!("Mail: {} sent, {} failed, {} still queued{}.",
+            r.sent, r.failed, r.pending,
+            if r.configured { "" } else { " (SMTP not configured)" }),
+        Err(_) => "Mail drain failed.".to_string(),
+    };
+    layout("Settings", Some(&s.user), &s.csrf, &format!(
+        r#"<h1>Settings</h1><div class="card"><p>{}</p>
+           <p><a class="btn" href="/admin/settings">← Settings</a></p></div>"#,
+        esc(&msg))).into_response()
+}
+
+pub async fn updates_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    // Network checks off the async runtime; failures shown honestly.
+    let state2 = state.clone();
+    let (core, registry_rows) = tokio::task::spawn_blocking(move || {
+        let core = updates::check_core();
+        let source = registry::registry_source(&state2);
+        let rows = match registry::fetch_index(&source, registry::Policy::from_env()) {
+            Ok(index) => {
+                let mut installed: Vec<(String, String, String)> = plugin::discover(&state2)
+                    .into_iter().filter_map(|p| p.manifest.map(|m|
+                        ("plugin".to_string(), p.slug, m.version))).collect();
+                installed.extend(theme::discover(&state2.themes).into_iter()
+                    .filter_map(|t| t.manifest.map(|m|
+                        ("theme".to_string(), t.slug, m.version))));
+                updates::registry_updates(&index.entries, &installed)
+            }
+            Err(_) => vec![],
+        };
+        (core, rows)
+    }).await.unwrap_or_else(|_| (Err("update check failed".into()), vec![]));
+    let core_html = match &core {
+        Ok(Some(u)) => format!(r#"<p><span class="badge pending">Update available</span>
+            RustyWP {} → <strong>{}</strong></p>
+            <p><a href="{}" target="_blank" rel="noopener">Release notes ↗</a></p>
+            <pre>{}</pre>"#, updates::CURRENT, esc(&u.latest), esc(&u.url),
+            esc(&updates::self_update_instructions())),
+        Ok(None) => format!(r#"<p><span class="badge approved">Up to date</span>
+            RustyWP {} is the latest release.</p>"#, updates::CURRENT),
+        Err(e) => format!(r#"<p class="muted">Could not check for core updates ({}).
+            You run RustyWP {}. <a href="{}" target="_blank" rel="noopener">Releases ↗</a></p>"#,
+            esc(e), updates::CURRENT, updates::RELEASES_URL),
+    };
+    let reg_html = if registry_rows.is_empty() {
+        "<p class=\"muted\">No plugin/theme updates found in the registry.</p>".to_string()
+    } else {
+        let rows: String = registry_rows.iter().map(|(slug, cur, new)| format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>", esc(slug), esc(cur), esc(new))).collect();
+        format!(r#"<table><tr><th>Package</th><th>Installed</th><th>Available</th></tr>{rows}</table>
+            <p class="muted">Install the new version from Admin → Registry (checksum-verified).</p>"#)
+    };
+    layout("Updates", Some(&s.user), &s.csrf, &format!(
+        r#"<h1>Updates</h1><div class="card"><h2>Core</h2>{core_html}</div>
+           <div class="card"><h2>Plugins &amp; themes</h2>{reg_html}</div>"#)).into_response()
 }

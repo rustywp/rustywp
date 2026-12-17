@@ -1,11 +1,13 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ page_lang | default('en') }}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% if seo and seo.title %}{{ seo.title }}{% else %}{{ page_title }} · {{ site.title }}{% endif %}</title>
 {% if seo and seo.description %}<meta name="description" content="{{ seo.description }}">{% elif site.tagline %}<meta name="description" content="{{ site.tagline }}">{% endif %}
 {% if seo and seo.canonical %}<link rel="canonical" href="{{ seo.canonical }}">{% endif %}
+{% if translations %}{% for t in translations %}<link rel="alternate" hreflang="{{ t.lang }}" href="{{ t.url }}">
+{% endfor %}{% endif %}
 {% if seo %}<meta property="og:title" content="{{ seo.title }}">
 <meta property="og:description" content="{{ seo.description }}">
 <meta property="og:type" content="{{ seo.type }}">
@@ -33,6 +35,11 @@
       <ul>
       {% for item in menu %}<li><a href="{{ item.url }}">{{ item.label }}</a></li>{% endfor %}
       </ul>
+    </nav>
+    {% endif %}
+    {% if translations and translations | length > 1 %}
+    <nav class="lang-switcher" aria-label="Language">
+      {% for t in translations %}<a href="{{ t.path }}"{% if t.current %} aria-current="true" class="current"{% endif %}>{{ t.lang }}</a>{% endfor %}
     </nav>
     {% endif %}
     <form class="site-search" method="get" action="/search" role="search">

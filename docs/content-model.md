@@ -60,7 +60,7 @@ with `_` are **private**: admin-only, stripped from REST, themes and MCP.
 `author` (own entries only, comments on own posts). Passwords are argon2id;
 sessions are DB-backed cookies (HttpOnly, SameSite=Lax, 7 days, token hashed
 at rest); every admin form is CSRF-protected; login is throttled.
-Not yet: password reset, 2FA, social login, SSO (spec'd, not built).
+Password reset + TOTP 2FA shipped (chunk 11, docs/account-mail-updates-i18n.md). Not yet: social login, SSO.
 
 ## Block editor (chunk 9)
 

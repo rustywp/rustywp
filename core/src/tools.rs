@@ -3,7 +3,7 @@
 use crate::admin::{check_csrf, forbidden, layout, read_upload, redirect, require_admin, CsrfForm};
 use crate::auth;
 use crate::db::{self, esc, AppState};
-use crate::{backup, plugin, wxr};
+use crate::{backup, mail, plugin, wxr};
 use axum::{
     extract::{Form, Multipart, Path, State},
     http::{header, HeaderMap, StatusCode},
@@ -539,6 +539,18 @@ pub async fn submit_form(State(state): State<AppState>, headers: HeaderMap,
                      rusqlite::params![form.id, json, key]).is_err() {
             return (StatusCode::INTERNAL_SERVER_ERROR,
                     Html("<h1>500</h1><p>Could not save your message.</p>".to_string())).into_response();
+        }
+    }
+    // Admin notification (chunk 11): queued mail, drained by SMTP loop.
+    {
+        let c = state.db();
+        let admin_email = db::get_setting(&c, "admin_email").unwrap_or_default();
+        if mail::valid_email(&admin_email) {
+            let body: String = values.iter()
+                .map(|(k, v)| format!("{k}: {v}\n")).collect();
+            let _ = mail::queue(&c, "core", &admin_email,
+                &format!("New {} submission", form.name),
+                &format!("Form '{}' got a new submission:\n\n{body}", form.name));
         }
     }
     plugin::fire_hook(&state, "form_submitted", serde_json::json!({

@@ -30,6 +30,18 @@ Entry shape:
 Private (`_`-prefixed) custom fields are stripped. No pagination or
 filtering yet.
 
+### Discovery + collections (chunk 11)
+
+- `GET /wp-json` — site index: name, description, namespaces, routes.
+- `GET /wp-json/wp/v2/media` — attachments with `source_url`,
+  `media_details` width/height and thumbnail size.
+- `GET /wp-json/wp/v2/categories` / `tags` — terms with visible counts.
+- `GET /wp-json/wp/v2/users` — authors of visible posts only
+  (id/name/slug; no emails or roles).
+- `GET /wp-json/wp/v2/search?search=…&per_page=20` — visible entries.
+- `GET /wp-json/wp/v2/settings` — site settings; needs an API key
+  created by an admin (401 anonymous, 403 non-admin key).
+
 ### `GET /wp-json/wp/v2/posts/<id>` (also `pages`, custom types)
 
 Single entry, WP-shaped (`title.rendered`, `content.rendered`, …).

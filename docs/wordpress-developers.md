@@ -23,7 +23,7 @@ smaller.
 | Options API (`get_option`) | Settings + per-plugin namespaced settings | Plugins cannot read each other's or core's settings |
 | Transients / object cache | Not yet | Single binary + SQLite is fast; cache layer is on the spec, not shipped |
 | `wp_remote_get()` | `http_fetch` host call | GET-only, exact-host allowlist in manifest, private IPs refused, https not yet |
-| `wp_mail()` | `send_email` host call | Queues to an outbox; no SMTP transport yet |
+| `wp_mail()` | `send_email` host call | Queues to an outbox; SMTP transport drains it (env-configured) |
 | Roles & capabilities | admin / editor / author + ownership rules | Fewer roles, enforced on every route |
 | Media library | Media library, extension allowlist, safe filenames | No image resizing/WebP yet |
 | Menus, widgets | Menus yes; widgets no | Use theme templates + customizer instead |
@@ -35,7 +35,7 @@ smaller.
 | `wp-config.php` | Environment variables | `RUSTYWP_ADMIN_USER/PASS`, `PORT`, `RUSTYWP_DB`… see [deployment.md](deployment.md) |
 | WP-CLI | `rustywp new …`, `post list/create/publish`, `user list`, `plugin/theme list/activate`, `cache clear` | Scaffolds + content commands + `--json` for agents. See [cli.md](cli.md) |
 | Gutenberg block editor | Block editor in the post form | Paragraph/heading/image/list/quote/code/button/columns/form blocks, stored as JSON, HTML cached; raw-HTML fallback; existing posts open as paragraphs |
-| Multisite | Not yet | Data model is multisite-ready; UI is not shipped |
+| Multisite | Not yet | One binary = one site; run several binaries. See docs/account-mail-updates-i18n.md |
 | WooCommerce / Elementor | Not supported | Honest no. Converter labels these manual today |
 
 ## How a plugin differs, concretely
