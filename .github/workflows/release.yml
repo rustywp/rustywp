@@ -3,6 +3,12 @@ name: Release
 # binaries named rustywp-{linux|macos}-{x86_64|aarch64} + .sha256 —
 # exactly what rustywp.com/install.sh downloads and verifies.
 on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and publish assets for"
+        required: true
+        type: string
   push:
     tags: ["v*"]
 permissions:
@@ -22,12 +28,14 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             asset: rustywp-macos-aarch64
-          - os: macos-13
+          - os: macos-latest
             target: x86_64-apple-darwin
             asset: rustywp-macos-x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -67,5 +75,6 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: dist/*
           generate_release_notes: true
