@@ -48,7 +48,7 @@ pub(crate) fn layout(title: &str, user: Option<&User>, csrf: &str, body: &str) -
                  <input type="hidden" name="csrf" value="{csrf}">
                  <button class="btn ghost" type="submit">Log out</button></form>"#,
             if u.can_manage_terms() { r#"<a href="/admin/menus">Menus</a>"# } else { "" },
-            if u.is_admin() { r#"<a href="/admin/themes">Themes</a><a href="/admin/customizer">Customizer</a><a href="/admin/forms">Forms</a><a href="/admin/redirects">Redirects</a><a href="/admin/import">Import</a><a href="/admin/backup">Backup</a><a href="/admin/users">Users</a><a href="/admin/settings">Settings</a>"# } else { "" },
+            if u.is_admin() { r#"<a href="/admin/themes">Themes</a><a href="/admin/customizer">Customizer</a><a href="/admin/forms">Forms</a><a href="/admin/redirects">Redirects</a><a href="/admin/import">Import</a><a href="/admin/backup">Backup</a><a href="/admin/api-keys">API Keys</a><a href="/admin/users">Users</a><a href="/admin/settings">Settings</a>"# } else { "" },
             esc(&u.email), esc(&u.username), esc(&u.role)),
         None => String::new(),
     };
@@ -1473,4 +1473,84 @@ pub async fn save_customizer(State(state): State<AppState>, headers: HeaderMap,
         db::set_setting(&c, "footer_text", footer);
     }
     redirect("/admin/customizer")
+}
+
+// ---------- API keys for MCP (admin only, chunk 6) ----------
+fn api_keys_body(state: &AppState, csrf: &str, notice: &str) -> String {
+    let (keys, audit) = {
+        let c = state.db();
+        (crate::mcp::list_keys(&c), crate::mcp::recent_audit(&c, 20))
+    };
+    let rows: String = keys.iter().map(|k| {
+        let status = if k.revoked_at.is_some() {
+            "<span class=\"badge spam\">revoked</span>".to_string()
+        } else {
+            format!(r#"<form method="post" action="/admin/api-keys/{}/revoke" class="inline" data-confirm="Revoke this key? Agents using it stop working immediately."><input type="hidden" name="csrf" value="{csrf}"><button class="btn danger" type="submit">Revoke</button></form>"#, k.id)
+        };
+        format!("<tr><td><strong>{}</strong><br><span class=\"muted\">{}…</span></td><td>{}</td><td>{}</td><td>{}</td><td>{status}</td></tr>",
+            esc(&k.name), esc(&k.prefix), esc(&k.scope), esc(&k.created_at),
+            esc(k.last_used_at.as_deref().unwrap_or("never")))
+    }).collect();
+    let audit_rows: String = audit.iter().map(|a| format!(
+        "<tr><td>{}</td><td>{}</td><td>{}{}</td><td>{}</td><td class=\"muted\">{}</td></tr>",
+        esc(&a.created_at), esc(&a.key_name), esc(&a.method),
+        if a.tool.is_empty() { String::new() } else { format!(" · {}", esc(&a.tool)) },
+        if a.ok { "ok" } else { "error" }, esc(&a.detail))).collect();
+    format!(r#"<h1>API Keys 🦀</h1>
+       <p class="muted">Keys let AI agents use this site over MCP (<code>POST /mcp</code>).
+       Read keys see published content only. Write keys can also create
+       <strong>drafts</strong> — a human always publishes. Keys are shown once
+       and stored hashed; revoke any time.</p>{notice}
+       <div class="card"><h2>New key</h2>
+       <form method="post" action="/admin/api-keys">
+         <input type="hidden" name="csrf" value="{csrf}">
+         <label>Name <span class="muted">(which agent/tool is this for?)</span></label>
+         <input name="name" required maxlength="80" placeholder="e.g. Claude Code on my laptop">
+         <label>Scope</label><select name="scope">
+           <option value="read">Read only</option>
+           <option value="write">Read + create drafts</option></select>
+         <button class="btn" type="submit">Create key</button></form></div>
+       <div class="card"><h2>Keys</h2><table>
+         <tr><th>Name</th><th>Scope</th><th>Created</th><th>Last used</th><th></th></tr>{rows}</table></div>
+       <div class="card"><h2>Recent MCP activity</h2><table>
+         <tr><th>When (UTC)</th><th>Key</th><th>Call</th><th>Result</th><th>Detail</th></tr>{audit_rows}</table></div>"#)
+}
+
+pub async fn api_keys_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if !s.user.is_admin() { return forbidden("Only admins manage API keys."); }
+    layout("API Keys", Some(&s.user), &s.csrf,
+           &api_keys_body(&state, &s.csrf, "")).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ApiKeyForm { #[serde(default)] csrf: String, name: String, scope: String }
+
+pub async fn create_api_key(State(state): State<AppState>, headers: HeaderMap,
+                            Form(f): Form<ApiKeyForm>) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    if !s.user.is_admin() { return forbidden("Only admins manage API keys."); }
+    let created = { let c = state.db();
+        crate::mcp::create_key(&c, &f.name, &f.scope, s.user.id) };
+    match created {
+        Ok((_, plain)) => {
+            // Plaintext shown exactly once, on this response only.
+            let notice = format!(r#"<div class="card"><h2>Copy your key now 🦀</h2>
+                <p>It will not be shown again. Store it in your agent's secret config, never in git.</p>
+                <p><code style="word-break:break-all">{}</code></p></div>"#, esc(&plain));
+            layout("API Keys", Some(&s.user), &s.csrf,
+                   &api_keys_body(&state, &s.csrf, &notice)).into_response()
+        }
+        Err(e) => forbidden(&e),
+    }
+}
+
+pub async fn revoke_api_key(State(state): State<AppState>, headers: HeaderMap,
+                            Path(id): Path<i64>, Form(f): Form<CsrfForm>) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    if !s.user.is_admin() { return forbidden("Only admins manage API keys."); }
+    { let c = state.db(); crate::mcp::revoke_key(&c, id); }
+    redirect("/admin/api-keys")
 }

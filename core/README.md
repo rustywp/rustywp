@@ -75,11 +75,11 @@ dev default `admin` / `rusty-admin` — set env before first run in production).
 `src/auth.rs` hashing/sessions · `src/admin.rs` admin UI ·
 `src/theme.rs` theme engine · `src/plugin.rs` WASM plugin runtime ·
 `src/wxr.rs` WXR importer · `src/tools.rs` import/redirects/forms/backup admin ·
-`src/backup.rs` backup export/restore ·
+`src/backup.rs` backup export/restore · `src/mcp.rs` MCP server + API keys ·
 `themes/rusty/` built-in theme · `examples/hello-rusty/` example plugin ·
 `docs/plugin-sdk.md` plugin guide.
 ## Next chunks
-Docs + AI skills → converter.
+Converter (WP2Rust) → validation → Elementor → paid launch.
 Full spec: `../docs/core-spec.md`.
 
 ## Tests & security
@@ -154,3 +154,20 @@ Set `RUSTYWP_SECURE_COOKIE=1` behind HTTPS.
   post HTML, then swaps media files. The restoring admin's account +
   session are preserved. No built-in scheduler yet — schedule exports
   from the host.
+
+## Chunk 6 (done) — docs + AI skills + MCP
+- **Developer docs** in `../docs/`: getting-started, content-model, themes,
+  plugins, REST API (implemented endpoints only, test-verified against the
+  router), hooks, migration from WordPress, security model, deployment,
+  architecture, MCP + AI agents.
+- **AI-agent files** at repo root: `AGENTS.md` (conventions + safety rules),
+  `SKILL.md` (scaffold theme/plugin, use MCP, migrate), `llms.txt` (index).
+- **MCP server** `POST /mcp` (JSON-RPC 2.0, no anonymous access): API keys
+  created in **Admin → API Keys**, shown once, SHA-256-hashed at rest,
+  read/write scopes, revoke, 60 calls/min/key, audit log (admin page shows
+  recent activity). Tools: `list_posts`, `get_post`, `search`, `list_media`,
+  `site_info` (published content only, private fields stripped) and
+  `create_draft` (write scope, always a draft — a human publishes).
+- Tests: 120 passing (8 new: auth missing/bad/revoked, JSON-RPC errors,
+  scope enforcement, draft-only creation, draft-leak checks, XSS/SQLi tool
+  args, rate limit, admin key UI role/CSRF/revoke, docs accuracy).
