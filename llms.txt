@@ -13,6 +13,7 @@
 - [Plugin SDK](core/docs/plugin-sdk.md): manifest, hooks, host API, guest ABI, build steps
 - [Hooks & filters](docs/hooks.md): actions + WP-style filters (the_content, the_title, excerpt, menu_items) with priority
 - [CLI](docs/cli.md): rustywp new site|plugin|theme, registry, dev mode, --json for agents
+- [Account, mail, updates, i18n](docs/account-mail-updates-i18n.md): password reset, TOTP 2FA, SMTP, thumbnails/gallery, updates page, hreflang, multisite honest answer
 - [Registry](docs/registry.md): plugin/theme index format, sha256-verified installs, SSRF guards
 - [REST API](docs/rest-api.md): implemented endpoints only (wp-json collections, sitemap, forms, MCP)
 - [MCP + AI agents](docs/mcp-and-ai-agents.md): API keys, scopes, tools, safety model

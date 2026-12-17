@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 pub const MAX_BLOCKS: usize = 200;
 pub const MAX_BLOCKS_JSON: usize = 512 * 1024;
 const TYPES: &[&str] = &["paragraph", "heading", "image", "list", "quote",
-                         "code", "button", "columns", "form"];
+                         "code", "button", "columns", "form", "gallery"];
+pub const MAX_GALLERY_IMAGES: usize = 24;
 
 fn text_of(b: &Value, key: &str) -> String {
     b.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string()
@@ -28,6 +29,14 @@ pub fn valid_block_url(url: &str) -> bool {
     u.starts_with('/') || u.starts_with('#')
         || u.starts_with("https://") || u.starts_with("http://")
         || u.starts_with("mailto:") || u.starts_with("tel:")
+}
+
+/// Gallery images are stricter than links: an <img> src must be
+/// site-relative or http(s) — mailto:/tel:/#fragment are not images.
+fn valid_gallery_image_url(url: &str) -> bool {
+    let u = url.trim();
+    valid_block_url(u)
+        && (u.starts_with('/') || u.starts_with("https://") || u.starts_with("http://"))
 }
 
 fn validate_block(b: &Value, depth: usize) -> Result<(), String> {
@@ -68,6 +77,38 @@ fn validate_block(b: &Value, depth: usize) -> Result<(), String> {
                 let inner = col.as_array().ok_or("each column must be a block array")?;
                 if inner.len() > 50 { return Err("column: max 50 blocks".into()); }
                 for b in inner { validate_block(b, depth + 1)?; }
+            }
+        }
+        "gallery" => {
+            // columns optional (render defaults to 3); when present, 2-4.
+            if let Some(v) = obj.get("columns") {
+                let columns = v.as_u64()
+                    .ok_or("gallery columns must be a number (2-4)")?;
+                if !(2..=4).contains(&columns) {
+                    return Err("gallery columns must be 2-4".into());
+                }
+            }
+            let images = obj.get("images").and_then(|v| v.as_array())
+                .ok_or("gallery block needs an images array")?;
+            if images.len() > MAX_GALLERY_IMAGES {
+                return Err(format!("gallery block: max {MAX_GALLERY_IMAGES} images"));
+            }
+            for image in images {
+                let image = image.as_object()
+                    .ok_or("each gallery image must be an object")?;
+                let url = image.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                if !valid_gallery_image_url(url) {
+                    return Err("gallery image url must be site-relative or http(s)".into());
+                }
+                for key in ["alt", "caption"] {
+                    if let Some(v) = image.get(key) {
+                        let s = v.as_str()
+                            .ok_or(format!("gallery image field '{key}' must be text"))?;
+                        if s.chars().count() > 2000 {
+                            return Err(format!("gallery image field '{key}' is too long"));
+                        }
+                    }
+                }
             }
         }
         "form" => {
@@ -180,6 +221,25 @@ fn render_block(b: &Value, depth: usize) -> String {
                 .unwrap_or_default();
             format!("<div class=\"columns\">{cols}</div>")
         }
+        "gallery" => {
+            let columns = b.get("columns").and_then(|v| v.as_u64())
+                .unwrap_or(3).clamp(2, 4);
+            let figures: String = b.get("images").and_then(|v| v.as_array())
+                .map(|a| a.iter().take(MAX_GALLERY_IMAGES).filter_map(|image| {
+                    let url = text_of(image, "url");
+                    if !valid_gallery_image_url(&url) { return None; }
+                    let caption = text_of(image, "caption");
+                    let cap = if caption.trim().is_empty() { String::new() }
+                              else { format!("<figcaption>{}</figcaption>",
+                                             esc(caption.trim())) };
+                    Some(format!(
+                        "<figure><img src=\"{}\" alt=\"{}\" loading=\"lazy\">{cap}</figure>",
+                        esc(url.trim()), esc(&text_of(image, "alt"))))
+                }).collect())
+                .unwrap_or_default();
+            if figures.is_empty() { String::new() }
+            else { format!("<div class=\"gallery gallery-columns-{columns}\">{figures}</div>") }
+        }
         // Form embed: emits the same [form slug] token the raw editor uses;
         // tools::expand_form_embeds swaps in the real form after render.
         "form" => {
@@ -207,4 +267,65 @@ pub fn editor_blocks(blocks_json: &str, content: &str) -> Vec<Value> {
         }
     }
     blocks_from_content(content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gallery_validates_and_renders_grid() {
+        let blocks = parse_blocks(r#"[{"type":"gallery","columns":2,"images":[
+            {"url":"/uploads/a.jpg","alt":"A <cat>","caption":"First & best"},
+            {"url":"https://example.com/b.jpg","alt":"B"}]}]"#).unwrap();
+        let html = render_blocks(&blocks);
+        assert!(html.contains(r#"class="gallery gallery-columns-2""#), "{html}");
+        assert_eq!(html.matches("<figure>").count(), 2, "{html}");
+        assert!(html.contains(r#"src="/uploads/a.jpg""#), "{html}");
+        assert!(html.contains("A &lt;cat&gt;"), "{html}");
+        assert!(html.contains("<figcaption>First &amp; best</figcaption>"), "{html}");
+        // Default columns = 3; empty gallery renders nothing.
+        let blocks = parse_blocks(r#"[{"type":"gallery","images":[
+            {"url":"/uploads/a.jpg"}]}]"#).unwrap();
+        assert!(render_blocks(&blocks).contains("gallery-columns-3"));
+        let blocks = parse_blocks(r#"[{"type":"gallery","images":[]}]"#).unwrap();
+        assert_eq!(render_blocks(&blocks), "");
+    }
+
+    #[test]
+    fn gallery_validation_rejects_abuse() {
+        for raw in [
+            r#"[{"type":"gallery","columns":1,"images":[]}]"#,
+            r#"[{"type":"gallery","columns":5,"images":[]}]"#,
+            r#"[{"type":"gallery","columns":"3","images":[]}]"#,
+            r#"[{"type":"gallery"}]"#,
+            r#"[{"type":"gallery","images":[{"url":"javascript:alert(1)"}]}]"#,
+            r#"[{"type":"gallery","images":[{"url":"data:image/png;base64,x"}]}]"#,
+            r#"[{"type":"gallery","images":[{"url":"//evil.example/x.jpg"}]}]"#,
+            r#"[{"type":"gallery","images":[{"url":"mailto:a@example.com"}]}]"#,
+            r#"[{"type":"gallery","images":[{"alt":"no url"}]}]"#,
+            r#"[{"type":"gallery","images":[{"url":"/a.jpg","alt":7}]}]"#,
+        ] {
+            assert!(parse_blocks(raw).is_err(), "rejected: {raw}");
+        }
+        let many = (0..=MAX_GALLERY_IMAGES)
+            .map(|i| format!(r#"{{"url":"/uploads/{i}.jpg"}}"#))
+            .collect::<Vec<_>>().join(",");
+        assert!(parse_blocks(&format!(
+            r#"[{{"type":"gallery","images":[{many}]}}]"#)).is_err());
+    }
+
+    #[test]
+    fn gallery_render_drops_invalid_images_unvalidated() {
+        // Render is the security boundary even if validation was skipped.
+        let blocks = vec![json!({"type": "gallery", "columns": 99, "images": [
+            {"url": "javascript:alert(1)", "alt": "x"},
+            {"url": "/ok.jpg", "alt": "\"><script>alert(1)</script>",
+             "caption": "<b>hi</b>"}]})];
+        let html = render_blocks(&blocks);
+        assert!(!html.contains("javascript:"), "{html}");
+        assert!(!html.contains("<script>"), "{html}");
+        assert!(html.contains("gallery-columns-4"), "{html}"); // clamped
+        assert!(html.contains("&lt;b&gt;hi&lt;/b&gt;"), "{html}");
+    }
 }

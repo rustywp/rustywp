@@ -56,7 +56,7 @@ See [mcp-and-ai-agents.md](mcp-and-ai-agents.md).
 
 ## Honest limits (today)
 
-- No password reset / 2FA / SSO yet. Login lockout is per-username, not
+- Password reset + TOTP 2FA shipped (chunk 11); TOTP secret is not encrypted at rest. No SSO yet. Login lockout is per-username, not
   per-IP. Single SQLite writer (fine for small/medium sites; PostgreSQL
   path is spec'd, not built). No signed plugin/theme packages or registry
   yet — install only from sources you trust. `send_email` queues to an

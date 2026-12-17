@@ -11,11 +11,16 @@
 //! status/doctor/backup, release pipeline. See docs/scaling.md.
 //! Chunk 9: block editor, REST write, CLI content commands.
 //! Chunk 10: plugin/theme registry (sha256-verified installs).
+//! Chunk 11: password reset, TOTP 2FA, SMTP mail, media thumbnails + gallery,
+//! updates page, i18n translations/hreflang, REST completeness.
 //! Single binary, SQLite.
 //! This is the target the WP2Rust converter converts INTO.
 //! Modules: db (schema/state), auth (argon2 + sessions), admin (UI),
 //! theme (minijinja templates, autoescaping on).
+mod account;
 mod admin;
+mod mail;
+mod updates;
 mod blocks;
 mod rest;
 mod cli;
@@ -133,6 +138,16 @@ fn render_single(state: &AppState, p: &Post, notice: Option<&str>) -> Response {
     post.content = content;
     if !extra.is_empty() { post.content.push_str(&extra); }
     let p = &post;
+    let translations: Vec<minijinja::Value> = {
+        let c = state.db();
+        let base = db::site_url(&c);
+        db::translations(&c, p).into_iter().map(|(lang, slug, _)| context! {
+            current => slug == p.slug,
+            url => minijinja::Value::from_safe_string(format!("{base}/{slug}")),
+            path => minijinja::Value::from_safe_string(format!("/{slug}")),
+            lang => lang,
+        }).collect()
+    };
     let comments: Vec<minijinja::Value> = {
         let c = state.db();
         db::approved_comments(&c, p.id).iter().map(theme::comment_value).collect()
@@ -146,6 +161,8 @@ fn render_single(state: &AppState, p: &Post, notice: Option<&str>) -> Response {
         comment_csrf => token.clone(),
         notice => notice.unwrap_or(""),
         seo => seo_value(state, p),
+        page_lang => p.lang.clone(),
+        translations => translations,
         breadcrumbs => breadcrumbs_value(state, p),
     });
     for (token, form_html) in &form_swaps {
@@ -540,12 +557,29 @@ fn router(state: AppState) -> Router {
         .route("/forms/{slug}/submit", post(tools::submit_form))
         .route("/type/{kind}", get(type_archive))
         .route("/type/{kind}/{slug}", get(type_single))
+        .route("/wp-json", get(rest::index))
+        .route("/wp-json/", get(rest::index))
+        .route("/wp-json/wp/v2/media", get(rest::media_list))
+        .route("/wp-json/wp/v2/categories", get(rest::categories_list))
+        .route("/wp-json/wp/v2/tags", get(rest::tags_list))
+        .route("/wp-json/wp/v2/users", get(rest::users_list))
+        .route("/wp-json/wp/v2/search", get(rest::search_list))
+        .route("/wp-json/wp/v2/settings", get(rest::settings_read))
         .route("/wp-json/wp/v2/{kind}", get(api_kind).post(rest::create))
         .route("/wp-json/wp/v2/{kind}/{id}",
                get(rest::get_one).put(rest::update).patch(rest::update)
                    .delete(rest::delete))
         .route("/uploads/{name}", get(serve_upload))
         .route("/admin/login", get(admin::login_form).post(admin::login))
+        .route("/admin/login/totp", post(admin::login_totp))
+        .route("/admin/forgot-password", get(admin::forgot_form).post(admin::forgot_submit))
+        .route("/admin/reset-password", get(admin::reset_form).post(admin::reset_submit))
+        .route("/admin/profile", get(admin::profile_page).post(admin::profile_save))
+        .route("/admin/profile/totp/begin", post(admin::totp_begin))
+        .route("/admin/profile/totp/confirm", post(admin::totp_confirm))
+        .route("/admin/profile/totp/disable", post(admin::totp_disable))
+        .route("/admin/updates", get(admin::updates_page))
+        .route("/admin/settings/drain-mail", post(admin::drain_mail))
         .route("/admin/logout", post(admin::logout))
         .route("/admin", get(admin::dashboard))
         .route("/admin/posts", get(admin::list_posts))
@@ -626,6 +660,19 @@ async fn main() {
     let pool = db::DbPool::open(std::path::Path::new(&db_path));
     println!("[rustywp] db pool: {} connections (WAL)", pool.size());
     let state = AppState::new(pool, uploads, themes, plugins);
+    // Mail queue drainer: every 60s when SMTP configured (chunk 11).
+    if mail::configured() {
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let st2 = st.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let c = st2.db(); mail::drain(&c);
+                }).await;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        });
+    }
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
     // Default loopback (reverse proxy in front). Containers set
     // RUSTYWP_BIND=0.0.0.0 explicitly — never expose by accident.

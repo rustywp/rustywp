@@ -36,6 +36,7 @@ fn post_json(state: &AppState, p: &Post) -> Value {
         "author": p.author_id,
         "categories": p.categories, "tags": p.tags, "meta": meta,
         "seo_title": p.seo_title, "seo_description": p.seo_description,
+        "lang": p.lang, "translation_group": p.translation_group,
     })
 }
 
@@ -319,4 +320,120 @@ pub async fn get_one(State(state): State<AppState>, headers: HeaderMap,
         }
     }
     Json(post_json(&state, &post)).into_response()
+}
+
+// ---------- chunk 11: REST completeness ----------
+use axum::extract::Query;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+pub struct SearchQ { #[serde(default)] pub search: String,
+                     #[serde(default)] pub per_page: Option<usize> }
+
+fn term_json(c: &rusqlite::Connection, table: &str, join: &str, fk: &str) -> Vec<Value> {
+    let sql = format!("SELECT t.id,t.slug,t.name,(SELECT COUNT(*) FROM {join} j
+        JOIN posts p ON p.id=j.post_id WHERE j.{fk}=t.id AND p.{})
+        FROM {table} t ORDER BY t.name", db::VISIBLE);
+    let mut st = match c.prepare(&sql) { Ok(s) => s, Err(_) => return vec![] };
+    st.query_map([], |r| Ok(json!({"id": r.get::<_, i64>(0)?,
+        "slug": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?,
+        "count": r.get::<_, i64>(3)?,
+        "taxonomy": if table == "categories" { "category" } else { "post_tag" }})))
+        .map(|rows| rows.filter_map(|x| x.ok()).collect()).unwrap_or_default()
+}
+
+pub async fn index(State(state): State<AppState>) -> Response {
+    let (name, desc, base, types) = { let c = state.db();
+        (db::site_title(&c), db::get_setting(&c, "tagline").unwrap_or_default(),
+         db::site_url(&c), db::list_types(&c)) };
+    let mut routes = serde_json::Map::new();
+    for r in ["/wp/v2/posts", "/wp/v2/pages", "/wp/v2/media", "/wp/v2/categories",
+              "/wp/v2/tags", "/wp/v2/users", "/wp/v2/search", "/wp/v2/settings"] {
+        routes.insert(r.into(), json!({"namespace": "wp/v2"}));
+    }
+    for t in &types { routes.insert(format!("/wp/v2/{}", t.slug), json!({"namespace": "wp/v2"})); }
+    Json(json!({"name": name, "description": desc, "url": base, "home": base,
+        "namespaces": ["wp/v2"], "routes": routes,
+        "rustywp": {"version": env!("CARGO_PKG_VERSION")}})).into_response()
+}
+
+pub async fn media_list(State(state): State<AppState>) -> Response {
+    let (base, items) = { let c = state.db();
+        let base = db::site_url(&c);
+        let mut st = match c.prepare("SELECT id,filename,original_name,mime,size,width,height,thumb_filename,created_at FROM media ORDER BY id DESC LIMIT 100") {
+            Ok(s) => s, Err(_) => return Json(json!([])).into_response() };
+        let items: Vec<Value> = st.query_map([], |r| {
+            let file: String = r.get(1)?; let thumb: String = r.get(7)?;
+            let (w, h): (i64, i64) = (r.get(5)?, r.get(6)?);
+            Ok(json!({"id": r.get::<_, i64>(0)?, "slug": file.clone(),
+                "type": "attachment", "mime_type": r.get::<_, String>(3)?,
+                "source_url": format!("{base}/uploads/{file}"),
+                "title": {"rendered": r.get::<_, String>(2)?},
+                "date": r.get::<_, String>(8)?,
+                "media_details": {"width": w, "height": h,
+                    "sizes": if thumb.is_empty() { json!({}) } else {
+                        json!({"thumbnail": {"file": thumb,
+                            "source_url": format!("{base}/uploads/{thumb}")}})}}}))
+        }).map(|rows| rows.filter_map(|x| x.ok()).collect()).unwrap_or_default();
+        (base, items) };
+    let _ = base;
+    Json(items).into_response()
+}
+
+pub async fn categories_list(State(state): State<AppState>) -> Response {
+    let c = state.db();
+    Json(term_json(&c, "categories", "post_categories", "category_id")).into_response()
+}
+pub async fn tags_list(State(state): State<AppState>) -> Response {
+    let c = state.db();
+    Json(term_json(&c, "tags", "post_tags", "tag_id")).into_response()
+}
+
+/// Public users: only authors of visible posts, no email/role leak (WP parity).
+pub async fn users_list(State(state): State<AppState>) -> Response {
+    let c = state.db();
+    let sql = format!("SELECT DISTINCT u.id,u.username FROM users u
+        JOIN posts p ON p.author_id=u.id WHERE p.{} ORDER BY u.username", db::VISIBLE);
+    let mut st = match c.prepare(&sql) { Ok(s) => s, Err(_) => return Json(json!([])).into_response() };
+    let items: Vec<Value> = st.query_map([], |r| Ok(json!({
+        "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?,
+        "slug": r.get::<_, String>(1)?})))
+        .map(|rows| rows.filter_map(|x| x.ok()).collect()).unwrap_or_default();
+    Json(items).into_response()
+}
+
+pub async fn search_list(State(state): State<AppState>, Query(q): Query<SearchQ>) -> Response {
+    let query: String = q.search.trim().chars().take(200).collect();
+    if query.is_empty() { return Json(json!([])).into_response(); }
+    let cap = q.per_page.unwrap_or(20).clamp(1, 100);
+    let (base, posts) = { let c = state.db();
+        (db::site_url(&c), db::search_posts(&c, &query)) };
+    let items: Vec<Value> = posts.into_iter().take(cap).map(|p| json!({
+        "id": p.id, "title": p.title, "url": format!("{base}/{}", p.slug),
+        "type": "post", "subtype": p.kind})).collect();
+    Json(items).into_response()
+}
+
+/// Settings read: admin-created key only (read or write scope).
+pub async fn settings_read(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let key = match guard(&state, &headers, false) { Ok(k) => k, Err(r) => return r };
+    let is_admin = { let c = state.db();
+        key.created_by.is_some_and(|id| c.query_row(
+            "SELECT role='admin' FROM users WHERE id=?1", [id],
+            |r| r.get::<_, bool>(0)).unwrap_or(false)) };
+    if !is_admin {
+        audit(&state, &key, "settings", false, "admin key required");
+        return wp_error(StatusCode::FORBIDDEN, "rest_forbidden",
+            "Settings need an API key created by an admin.");
+    }
+    audit(&state, &key, "settings", true, "read");
+    let c = state.db();
+    Json(json!({
+        "title": db::site_title(&c),
+        "description": db::get_setting(&c, "tagline").unwrap_or_default(),
+        "url": db::site_url(&c),
+        "admin_email": db::get_setting(&c, "admin_email").unwrap_or_default(),
+        "language": db::get_setting(&c, "default_language").unwrap_or_else(|| "en".into()),
+        "languages": db::site_languages(&c),
+    })).into_response()
 }

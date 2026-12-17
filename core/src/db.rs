@@ -129,7 +129,7 @@ pub fn sanitize_html(html: &str) -> String {
         .add_tags(["h1","h2","h3","h4","pre","code","blockquote","figure","figcaption"])
         .add_tag_attributes("a", ["href","title","class"])
         .add_tag_attributes("div", ["class"])
-        .add_tag_attributes("img", ["src","alt","title","width","height"])
+        .add_tag_attributes("img", ["src","alt","title","width","height","loading"])
         .url_schemes(["http","https","mailto"].into_iter().collect())
         .clean(html).to_string()
 }
@@ -155,6 +155,9 @@ pub struct Post {
     /// Rendered HTML is cached in `content`. Not part of public REST.
     #[serde(skip_serializing)]
     pub blocks_json: String,
+    /// i18n (chunk 11): BCP47-ish language code + translation group id.
+    pub lang: String,
+    pub translation_group: String,
 }
 
 impl Post {
@@ -237,7 +240,7 @@ pub fn slugify(s: &str) -> String {
 const RESERVED_SLUGS: &[&str] = &["admin","up","uploads","wp-json","admin.js","favicon.ico",
     "search","type","menus","comments","types","login","logout","api","feed",
     "categories","tags","media","users","settings","posts","pages","robots.txt","sitemap.xml",
-    "themes","customizer","theme-assets","plugins","forms","redirects","import","backup","sitemap","robots","mcp","api-keys","registry"];
+    "themes","customizer","theme-assets","plugins","forms","redirects","import","backup","sitemap","robots","mcp","api-keys","registry","updates","profile","forgot-password","reset-password"];
 
 /// Slugs a custom post type may never take (routes + built-in kinds).
 pub fn is_reserved_slug(slug: &str) -> bool {
@@ -367,6 +370,23 @@ pub fn migrate(c: &Connection) {
            ok INTEGER NOT NULL DEFAULT 1, detail TEXT NOT NULL DEFAULT '',
            created_at TEXT NOT NULL DEFAULT (datetime('now')));
          CREATE INDEX IF NOT EXISTS idx_mcp_audit_key ON mcp_audit(key_id, created_at);
+         CREATE TABLE IF NOT EXISTS password_resets(
+           token_hash TEXT PRIMARY KEY,
+           user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+           expires_at TEXT NOT NULL, used_at TEXT,
+           created_at TEXT NOT NULL DEFAULT (datetime('now')));
+         CREATE TABLE IF NOT EXISTS reset_attempts(
+           email_key TEXT NOT NULL,
+           attempted_at TEXT NOT NULL DEFAULT (datetime('now')));
+         CREATE INDEX IF NOT EXISTS idx_reset_attempts ON reset_attempts(email_key, attempted_at);
+         CREATE TABLE IF NOT EXISTS totp_pending(
+           token_hash TEXT PRIMARY KEY,
+           user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+           expires_at TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS totp_recovery_codes(
+           id INTEGER PRIMARY KEY,
+           user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+           code_hash TEXT NOT NULL, used_at TEXT);
          CREATE TABLE IF NOT EXISTS revisions(
            id INTEGER PRIMARY KEY,
            post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
@@ -375,15 +395,28 @@ pub fn migrate(c: &Connection) {
            created_at TEXT NOT NULL DEFAULT (datetime('now')));",
     ).expect("migrate");
     // Upgrade path for the chunk-0 skeleton DB (posts without author/timestamps).
-    for col in ["author_id INTEGER", "created_at TEXT", "updated_at TEXT", "publish_at TEXT",
-                "seo_title TEXT NOT NULL DEFAULT ''", "seo_description TEXT NOT NULL DEFAULT ''",
-                "blocks_json TEXT NOT NULL DEFAULT ''"] {
+    for (table, col) in [
+        ("posts", "author_id INTEGER"), ("posts", "created_at TEXT"),
+        ("posts", "updated_at TEXT"), ("posts", "publish_at TEXT"),
+        ("posts", "seo_title TEXT NOT NULL DEFAULT ''"),
+        ("posts", "seo_description TEXT NOT NULL DEFAULT ''"),
+        ("posts", "blocks_json TEXT NOT NULL DEFAULT ''"),
+        ("posts", "lang TEXT NOT NULL DEFAULT 'en'"),
+        ("posts", "translation_group TEXT NOT NULL DEFAULT ''"),
+        ("users", "totp_secret TEXT NOT NULL DEFAULT ''"),
+        ("users", "totp_enabled INTEGER NOT NULL DEFAULT 0"),
+        ("media", "width INTEGER NOT NULL DEFAULT 0"),
+        ("media", "height INTEGER NOT NULL DEFAULT 0"),
+        ("media", "thumb_filename TEXT NOT NULL DEFAULT ''"),
+        ("plugin_outbox", "sent_at TEXT"),
+        ("plugin_outbox", "error TEXT NOT NULL DEFAULT ''"),
+    ] {
         let name = col.split(' ').next().unwrap();
         let exists: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('posts') WHERE name=?1)",
+            &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"),
             [name], |r| r.get(0)).unwrap_or(false);
         if !exists {
-            c.execute(&format!("ALTER TABLE posts ADD COLUMN {col}"), []).ok();
+            c.execute(&format!("ALTER TABLE {table} ADD COLUMN {col}"), []).ok();
         }
     }
 }
@@ -397,7 +430,7 @@ pub fn seed(c: &Connection) {
            ('logo_url',''),
            ('footer_text','Carried home by Rusty. 🦀'),
            ('active_theme','rusty'),
-           ('site_url','');").ok();
+           ('site_url',''),('admin_email',''),('site_languages','en'),('default_language','en');").ok();
     c.execute_batch(
         "INSERT OR IGNORE INTO posts(slug,title,content,kind) VALUES
            ('hello-rusty','Hello Rusty 🦀','<p>Your WordPress site, rebuilt in Rust.</p>','post'),
@@ -441,7 +474,7 @@ pub fn post_terms(c: &Connection, post_id: i64) -> (Vec<String>, Vec<String>) {
      terms_for(c, "tags", "post_tags", "tag_id", post_id))
 }
 
-const POST_COLS: &str = "id,slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description,blocks_json";
+const POST_COLS: &str = "id,slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description,blocks_json,lang,translation_group";
 
 fn row_post(r: &rusqlite::Row) -> rusqlite::Result<Post> {
     Ok(Post {
@@ -449,7 +482,7 @@ fn row_post(r: &rusqlite::Row) -> rusqlite::Result<Post> {
         kind: r.get(4)?, status: r.get(5)?, author_id: r.get(6)?,
         categories: vec![], tags: vec![], publish_at: r.get(7)?,
         meta: Default::default(), seo_title: r.get(8)?, seo_description: r.get(9)?,
-        blocks_json: r.get(10)?,
+        blocks_json: r.get(10)?, lang: r.get(11)?, translation_group: r.get(12)?,
     })
 }
 
@@ -648,6 +681,35 @@ pub fn valid_site_url(s: &str) -> bool {
 pub fn redirect_for(c: &Connection, path: &str) -> Option<(String, i64)> {
     c.query_row("SELECT target,code FROM redirects WHERE source=?1", [path],
                 |r| Ok((r.get(0)?, r.get(1)?))).ok()
+}
+
+/// Valid language code: 2-3 letter primary + optional -XX region (en, fi, pt-BR).
+pub fn valid_lang(s: &str) -> bool {
+    let mut parts = s.split('-');
+    let primary = parts.next().unwrap_or("");
+    (2..=3).contains(&primary.len()) && primary.bytes().all(|b| b.is_ascii_lowercase())
+        && match parts.next() {
+            None => true,
+            Some(r) => parts.next().is_none() && r.len() == 2
+                && r.bytes().all(|b| b.is_ascii_uppercase()),
+        }
+}
+pub fn site_languages(c: &Connection) -> Vec<String> {
+    get_setting(c, "site_languages").unwrap_or_else(|| "en".into())
+        .split(',').map(|s| s.trim().to_string())
+        .filter(|s| valid_lang(s)).take(20).collect()
+}
+/// Visible translations of a post (same group, incl. itself), lang -> slug.
+pub fn translations(c: &Connection, p: &Post) -> Vec<(String, String, String)> {
+    if p.translation_group.is_empty() {
+        return vec![(p.lang.clone(), p.slug.clone(), p.title.clone())];
+    }
+    let mut st = match c.prepare(&format!(
+        "SELECT lang,slug,title FROM posts WHERE translation_group=?1 AND {VISIBLE} ORDER BY lang")) {
+        Ok(s) => s, Err(_) => return vec![],
+    };
+    st.query_map([&p.translation_group], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map(|rows| rows.filter_map(|x| x.ok()).collect()).unwrap_or_default()
 }
 
 /// Replace a post's categories/tags from comma-separated names (created if new).
