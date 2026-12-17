@@ -1,0 +1,5 @@
+name = "Rusty Starter"
+version = "0.1.0"
+author = "RustyWP"
+description = "Starter child theme of the built-in Rusty theme: copy it, change the accent, override only the templates you need."
+parent = "rusty"

@@ -55,7 +55,7 @@ pub(crate) fn layout(title: &str, user: Option<&User>, csrf: &str, body: &str) -
                  <input type="hidden" name="csrf" value="{csrf}">
                  <button class="btn ghost" type="submit">Log out</button></form>"#,
             if u.can_manage_terms() { r#"<a href="/admin/menus">Menus</a>"# } else { "" },
-            if u.is_admin() { r#"<a href="/admin/themes">Themes</a><a href="/admin/customizer">Customizer</a><a href="/admin/forms">Forms</a><a href="/admin/redirects">Redirects</a><a href="/admin/import">Import</a><a href="/admin/backup">Backup</a><a href="/admin/api-keys">API Keys</a><a href="/admin/users">Users</a><a href="/admin/settings">Settings</a>"# } else { "" },
+            if u.is_admin() { r#"<a href="/admin/themes">Themes</a><a href="/admin/customizer">Customizer</a><a href="/admin/forms">Forms</a><a href="/admin/redirects">Redirects</a><a href="/admin/import">Import</a><a href="/admin/backup">Backup</a><a href="/admin/registry">Registry</a><a href="/admin/api-keys">API Keys</a><a href="/admin/users">Users</a><a href="/admin/settings">Settings</a>"# } else { "" },
             esc(&u.email), esc(&u.username), esc(&u.role)),
         None => String::new(),
     };
@@ -1740,3 +1740,150 @@ raw.form.addEventListener('submit',function(){if(mode.value==='blocks')sync();})
 showBlocks();sync();
 })();
 "#;
+
+// ---------- registry (admin only, chunk 10) ----------
+#[derive(Deserialize)]
+pub struct RegistryQuery {
+    #[serde(default)] pub q: String,
+    #[serde(default, rename = "type")] pub kind: String,
+    #[serde(default)] pub installed: String,
+}
+
+pub async fn registry_page(State(state): State<AppState>, headers: HeaderMap,
+                           Query(query): Query<RegistryQuery>) -> Response {
+    let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    let source = crate::registry::registry_source(&state);
+    let policy = crate::registry::Policy::from_env();
+    let fetch_source = source.clone();
+    let result = tokio::task::spawn_blocking(move ||
+        crate::registry::fetch_index(&fetch_source, policy)).await
+        .unwrap_or_else(|_| Err("registry fetch failed".into()));
+    let notice = if query.installed.is_empty() { String::new() } else {
+        format!(r#"<div class="card"><p>🦀 Installed <code>{}</code>. Plugins start inactive and themes are not auto-activated — review, then activate.</p></div>"#,
+            esc(&query.installed))
+    };
+    let body = match result {
+        Err(e) => format!(r#"<div class="card"><p class="err">⚠ Could not load the registry: {}</p>
+            <p class="muted">Source: <code>{}</code>. The index must be reachable over HTTPS
+            (or a local file for self-hosted registries).</p></div>"#, esc(&e), esc(&source)),
+        Ok(index) => {
+            let q = query.q.trim().to_ascii_lowercase();
+            let cards: String = index.entries.iter()
+                .filter(|e| query.kind.is_empty() || e.kind == query.kind)
+                .filter(|e| q.is_empty()
+                    || e.name.to_ascii_lowercase().contains(&q)
+                    || e.slug.contains(&q)
+                    || e.description.to_ascii_lowercase().contains(&q)
+                    || e.author.to_ascii_lowercase().contains(&q))
+                .map(|e| {
+                    let installed = crate::registry::is_installed(&state, e);
+                    let perms = if e.kind == "plugin" {
+                        if e.permissions.is_empty() {
+                            r#"<p>Permissions: <span class="badge approved">none</span></p>"#.to_string()
+                        } else {
+                            format!("<p>Permissions: {}</p>", e.permissions.iter()
+                                .map(|p| format!(r#"<span class="badge">{}</span>"#, esc(p)))
+                                .collect::<Vec<_>>().join(" "))
+                        }
+                    } else { String::new() };
+                    let action = if installed {
+                        r#"<span class="badge approved">installed</span>"#.to_string()
+                    } else {
+                        format!(r#"<form method="post" action="/admin/registry/install">
+                            <input type="hidden" name="csrf" value="{}">
+                            <input type="hidden" name="slug" value="{}">
+                            <input type="hidden" name="type" value="{}">
+                            <button class="btn" type="submit">Install</button></form>"#,
+                            s.csrf, esc(&e.slug), esc(&e.kind))
+                    };
+                    format!(r#"<div class="card"><h2>{} <span class="badge">{}</span>{}</h2>
+                        <p class="muted">v{} · by {} · slug <code>{}</code></p>
+                        <p>{}</p>{perms}{action}</div>"#,
+                        esc(&e.name), esc(&e.kind),
+                        if e.example { r#" <span class="badge">example</span>"# } else { "" },
+                        esc(&e.version),
+                        esc(if e.author.is_empty() { "unknown" } else { &e.author }),
+                        esc(&e.slug), esc(&e.description))
+                }).collect();
+            if cards.is_empty() {
+                r#"<div class="card"><p class="muted">No registry entries match. Rusty sniffed twice. 🦀</p></div>"#.to_string()
+            } else {
+                format!(r#"<div class="grid">{cards}</div>"#)
+            }
+        }
+    };
+    layout("Registry", Some(&s.user), &s.csrf, &format!(
+        r#"<h1>Registry</h1>
+           <p class="muted">Plugins and themes from <code>{}</code>. Downloads are
+             HTTPS-only and sha256-verified before install; plugins still run
+             in the WASM sandbox with only their declared permissions.</p>
+           {notice}
+           <div class="card"><form method="get" action="/admin/registry">
+             <label>Search</label><input name="q" value="{}" placeholder="name, slug, author…">
+             <label>Type</label><select name="type">
+               <option value=""{}>All</option>
+               <option value="plugin"{}>Plugins</option>
+               <option value="theme"{}>Themes</option></select>
+             <button class="btn" type="submit">Search</button></form></div>
+           {body}
+           <div class="card"><h2>Registry source</h2>
+             <form method="post" action="/admin/registry/source">
+               <input type="hidden" name="csrf" value="{}">
+               <label>Index URL <span class="muted">(https://… or a local file path for self-hosted; blank = default {})</span></label>
+               <input name="registry_url" value="{}">
+               <button class="btn" type="submit">Save source</button></form></div>"#,
+        esc(&source), esc(&query.q),
+        if query.kind.is_empty() { " selected" } else { "" },
+        if query.kind == "plugin" { " selected" } else { "" },
+        if query.kind == "theme" { " selected" } else { "" },
+        s.csrf, crate::registry::DEFAULT_REGISTRY_URL, esc(&source))).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct RegistryInstallForm {
+    #[serde(default)] pub csrf: String,
+    pub slug: String,
+    #[serde(rename = "type")] pub kind: String,
+}
+
+pub async fn registry_install(State(state): State<AppState>, headers: HeaderMap,
+                              Form(f): Form<RegistryInstallForm>) -> Response {
+    let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    let source = crate::registry::registry_source(&state);
+    let policy = crate::registry::Policy::from_env();
+    let st = state.clone();
+    let (slug, kind) = (f.slug.clone(), f.kind.clone());
+    let result = tokio::task::spawn_blocking(move || {
+        let index = crate::registry::fetch_index(&source, policy)?;
+        let entry = index.entries.iter()
+            .find(|e| e.slug == slug && e.kind == kind)
+            .ok_or_else(|| format!("no {kind} '{slug}' in the registry"))?;
+        crate::registry::install_entry(&st, entry, policy)
+    }).await.unwrap_or_else(|_| Err("registry install failed".into()));
+    match result {
+        Ok(slug) => redirect(&format!("/admin/registry?installed={slug}")),
+        Err(msg) => forbidden(&msg),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RegistrySourceForm {
+    #[serde(default)] pub csrf: String,
+    #[serde(default)] pub registry_url: String,
+}
+
+pub async fn registry_save_source(State(state): State<AppState>, headers: HeaderMap,
+                                  Form(f): Form<RegistrySourceForm>) -> Response {
+    let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    let url = f.registry_url.trim();
+    if !url.is_empty() {
+        if let Err(e) = crate::registry::valid_registry_source(
+            url, crate::registry::Policy::from_env()) {
+            return forbidden(&format!("Registry source {e}"));
+        }
+    }
+    { let c = state.db(); db::set_setting(&c, "registry_url", url); }
+    redirect("/admin/registry")
+}

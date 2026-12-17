@@ -237,7 +237,7 @@ pub fn slugify(s: &str) -> String {
 const RESERVED_SLUGS: &[&str] = &["admin","up","uploads","wp-json","admin.js","favicon.ico",
     "search","type","menus","comments","types","login","logout","api","feed",
     "categories","tags","media","users","settings","posts","pages","robots.txt","sitemap.xml",
-    "themes","customizer","theme-assets","plugins","forms","redirects","import","backup","sitemap","robots","mcp","api-keys"];
+    "themes","customizer","theme-assets","plugins","forms","redirects","import","backup","sitemap","robots","mcp","api-keys","registry"];
 
 /// Slugs a custom post type may never take (routes + built-in kinds).
 pub fn is_reserved_slug(slug: &str) -> bool {

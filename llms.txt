@@ -12,7 +12,8 @@
 - [Plugins guide](docs/plugins.md): WASM sandbox overview, permissions, install
 - [Plugin SDK](core/docs/plugin-sdk.md): manifest, hooks, host API, guest ABI, build steps
 - [Hooks & filters](docs/hooks.md): actions + WP-style filters (the_content, the_title, excerpt, menu_items) with priority
-- [CLI](docs/cli.md): rustywp new site|plugin|theme, dev mode, --json for agents
+- [CLI](docs/cli.md): rustywp new site|plugin|theme, registry, dev mode, --json for agents
+- [Registry](docs/registry.md): plugin/theme index format, sha256-verified installs, SSRF guards
 - [REST API](docs/rest-api.md): implemented endpoints only (wp-json collections, sitemap, forms, MCP)
 - [MCP + AI agents](docs/mcp-and-ai-agents.md): API keys, scopes, tools, safety model
 - [Migration from WordPress](docs/migration-from-wordpress.md): scanner + WXR import, honest limits

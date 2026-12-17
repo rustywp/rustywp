@@ -193,4 +193,8 @@ render. REST write: POST/PUT/PATCH/DELETE `/wp-json/wp/v2/{type}[/{id}]`
 with MCP API keys (write scope), draft by default, WP-shaped
 responses/errors, ownership rules, rate limit + audit. CLI content:
 `post list/create/publish`, `user list`, `plugin/theme list/activate`,
-`cache clear` — all `--json`. Version 0.10.0, 136 tests.
+`cache clear` — all `--json`. Version 0.11.0, 140 tests.
+
+Chunk 10: plugin/theme registry — Admin → Registry + `rustywp registry
+list|install`, HTTPS-only sha256-verified downloads, SSRF guards,
+seed `registry.json` (hello-rusty + rusty-starter). See docs/registry.md.

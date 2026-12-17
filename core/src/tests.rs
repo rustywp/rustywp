@@ -3691,7 +3691,7 @@ fn docs_exist_and_endpoints_are_real() {
               "docs/hooks.md", "docs/migration-from-wordpress.md",
               "docs/security-model.md", "docs/deployment.md",
               "docs/architecture.md", "docs/mcp-and-ai-agents.md",
-              "docs/cli.md", "docs/scaling.md", "core/docs/plugin-sdk.md",
+              "docs/cli.md", "docs/scaling.md", "docs/registry.md", "core/docs/plugin-sdk.md",
               "skills/build-theme/SKILL.md", "skills/build-plugin/SKILL.md",
               "skills/migrate-wordpress/SKILL.md",
               "skills/deploy-rustywp/SKILL.md"] {
@@ -4405,4 +4405,276 @@ fn cli_content_commands_all() {
     assert_eq!(code, 0);
     assert!(out.contains("hello"));
     assert_eq!(run(&["post", "explode"]).0, 2);
+}
+
+// ---------------- chunk 10: registry ----------------
+use crate::registry;
+
+fn registry_entry(slug: &str, kind: &str, url: &str, sha: &str) -> registry::Entry {
+    registry::Entry {
+        name: format!("{slug} name"), slug: slug.into(), kind: kind.into(),
+        version: "1.0.0".into(), description: "A test package.".into(),
+        author: "Tester".into(), download_url: url.into(), sha256: sha.into(),
+        permissions: if kind == "plugin" { vec!["settings".into()] } else { vec![] },
+        signature: None, example: false,
+    }
+}
+
+fn registry_plugin_zip(slug: &str) -> Vec<u8> {
+    let manifest = format!(
+        "name = \"{slug}\"\nslug = \"{slug}\"\nversion = \"1.0.0\"\npermissions = [\"settings\"]\nhooks = [\"page_render\"]\n");
+    make_zip(&[
+        (&format!("{slug}/plugin.toml"), manifest.as_bytes()),
+        (&format!("{slug}/plugin.wasm"), &guest_wasm(None, Some("hi"))),
+    ])
+}
+
+fn registry_theme_zip(slug: &str) -> Vec<u8> {
+    let manifest = format!(
+        "name = \"{slug}\"\nversion = \"1.0.0\"\nparent = \"rusty\"\n");
+    make_zip(&[
+        (&format!("{slug}/theme.toml"), manifest.as_bytes()),
+        (&format!("{slug}/style.css"), b":root{--accent:#0f766e}"),
+    ])
+}
+
+/// Tiny local HTTP fixture server: path -> (status, body, extra headers).
+fn registry_server(routes: Vec<(&'static str, u16, Vec<u8>, &'static str)>) -> String {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let (status, body, extra) = routes.iter()
+                .find(|(p, _, _, _)| *p == path)
+                .map(|(_, s, b, e)| (*s, b.clone(), *e))
+                .unwrap_or((404, b"nope".to_vec(), ""));
+            let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+                body.len());
+            stream.write_all(head.as_bytes()).ok();
+            stream.write_all(&body).ok();
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn registry_index_validation() {
+    let strict = registry::Policy::default();
+    let good = registry_entry("hello-rusty", "plugin",
+        "https://example.com/hello.zip", &"a".repeat(64));
+    let index = serde_json::json!({"version": 1, "entries": [good]});
+    assert!(registry::parse_index(index.to_string().as_bytes(), strict).is_ok());
+    // Seed registry in the repo parses and its checksums match the zips.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let seed = std::fs::read(root.join("registry.json")).unwrap();
+    let parsed = registry::parse_index(&seed, strict).unwrap();
+    assert_eq!(parsed.entries.len(), 2);
+    for e in &parsed.entries {
+        assert!(e.example);
+        let zip = std::fs::read(root.join(format!("registry/dist/{}.zip", e.slug))).unwrap();
+        assert_eq!(registry::sha256_hex(&zip), e.sha256, "seed sha for {}", e.slug);
+    }
+    let bad = |mutate: &dyn Fn(&mut serde_json::Value), why: &str| {
+        let mut v = serde_json::json!({"version": 1, "entries": [
+            registry_entry("hello-rusty", "plugin",
+                "https://example.com/hello.zip", &"a".repeat(64))]});
+        mutate(&mut v);
+        assert!(registry::parse_index(v.to_string().as_bytes(), strict).is_err(),
+            "{why} must be rejected");
+    };
+    bad(&|v| v["version"] = 2.into(), "index version");
+    bad(&|v| v["entries"][0]["slug"] = "Bad Slug".into(), "slug");
+    bad(&|v| v["entries"][0]["type"] = "widget".into(), "type");
+    bad(&|v| v["entries"][0]["sha256"] = "abc".into(), "short sha");
+    bad(&|v| v["entries"][0]["sha256"] = "A".repeat(64).into(), "uppercase sha");
+    bad(&|v| v["entries"][0]["permissions"] = serde_json::json!(["root"]), "unknown permission");
+    bad(&|v| v["entries"][0]["permissions"] = serde_json::json!(["settings", "settings"]), "dup permission");
+    bad(&|v| { v["entries"][0]["type"] = "theme".into(); }, "theme with permissions");
+    bad(&|v| v["entries"][0]["download_url"] = "http://example.com/x.zip".into(), "http url");
+    bad(&|v| v["entries"][0]["download_url"] = "https://127.0.0.1/x.zip".into(), "loopback ip");
+    bad(&|v| v["entries"][0]["download_url"] = "https://10.0.0.5/x.zip".into(), "private ip");
+    bad(&|v| v["entries"][0]["download_url"] = "https://[::1]/x.zip".into(), "ipv6 loopback");
+    bad(&|v| v["entries"][0]["download_url"] = "https://localhost/x.zip".into(), "localhost");
+    bad(&|v| v["entries"][0]["download_url"] = "https://foo.local/x.zip".into(), ".local host");
+    bad(&|v| v["entries"][0]["download_url"] = "https://user@example.com/x.zip".into(), "userinfo");
+    bad(&|v| v["entries"][0]["download_url"] = "https://example.com:8443/x.zip".into(), "non-443 port");
+    bad(&|v| v["entries"][0]["download_url"] = "https://example.com/x.zip#frag".into(), "fragment");
+    bad(&|v| v["entries"][0]["name"] = "".into(), "empty name");
+    bad(&|v| {
+        let e = v["entries"][0].clone();
+        v["entries"].as_array_mut().unwrap().push(e);
+    }, "duplicate entry");
+    assert!(registry::parse_index(b"not json", strict).is_err());
+    assert!(registry::parse_index(&vec![b'x'; 1024 * 1024 + 1], strict).is_err());
+}
+
+#[test]
+fn registry_install_checksum_and_slug_gate() {
+    let a = app();
+    let strict = registry::Policy::default();
+    let zip = registry_plugin_zip("reg-plugin");
+    let entry = registry_entry("reg-plugin", "plugin",
+        "https://example.com/reg.zip", &registry::sha256_hex(&zip));
+    // Checksum mismatch: refused, nothing installed.
+    let mut wrong = entry.clone();
+    wrong.sha256 = "b".repeat(64);
+    assert!(registry::install_bytes(&a.state, &wrong, &zip)
+        .unwrap_err().contains("checksum mismatch"));
+    assert!(!a.plugins.join("reg-plugin").exists());
+    // Happy path: installed, inactive.
+    assert_eq!(registry::install_bytes(&a.state, &entry, &zip).unwrap(), "reg-plugin");
+    assert!(registry::is_installed(&a.state, &entry));
+    assert!(!crate::plugin::discover(&a.state).iter()
+        .find(|p| p.slug == "reg-plugin").unwrap().active);
+    // Slug mismatch between index and zip: rolled back.
+    let zip2 = registry_plugin_zip("other-plugin");
+    let entry2 = registry_entry("promised-plugin", "plugin",
+        "https://example.com/x.zip", &registry::sha256_hex(&zip2));
+    assert!(registry::install_bytes(&a.state, &entry2, &zip2)
+        .unwrap_err().contains("rolled back"));
+    assert!(!a.plugins.join("other-plugin").exists());
+    // Theme install through the same gate.
+    let tzip = registry_theme_zip("reg-theme");
+    let tentry = registry_entry("reg-theme", "theme",
+        "https://example.com/t.zip", &registry::sha256_hex(&tzip));
+    assert_eq!(registry::install_bytes(&a.state, &tentry, &tzip).unwrap(), "reg-theme");
+    assert!(registry::is_installed(&a.state, &tentry));
+    let _ = strict;
+}
+
+#[test]
+fn registry_local_server_install_flow() {
+    let a = app();
+    let zip = registry_plugin_zip("local-plugin");
+    // Port is known only after bind; use a placeholder replaced below by
+    // serving the index from a closure-free two-step: first bind to learn
+    // the port via a probe server is racy, so build index with the real
+    // base by starting the server with a redirect route instead.
+    let base = registry_server(vec![
+        ("/pkg.zip", 200, zip.clone(), ""),
+        ("/old.zip", 302, Vec::new(), "Location: /pkg.zip\r\n"),
+    ]);
+    let entry = registry_entry("local-plugin", "plugin",
+        &format!("{base}/old.zip"), &registry::sha256_hex(&zip));
+    let index = serde_json::json!({"version": 1, "entries": [entry]});
+    let base2 = registry_server(vec![
+        ("/registry.json", 200, index.to_string().into_bytes(), ""),
+        ("/pkg.zip", 200, zip.clone(), ""),
+        ("/old.zip", 302, Vec::new(), "Location: /pkg.zip\r\n"),
+    ]);
+    // Entry URL points at the first server; both serve the same zip.
+    let local = registry::Policy { allow_insecure_local: true };
+    let fetched = registry::fetch_index(&format!("{base2}/registry.json"), local).unwrap();
+    assert_eq!(fetched.entries.len(), 1);
+    let slug = registry::install_entry(&a.state, &fetched.entries[0], local).unwrap();
+    assert_eq!(slug, "local-plugin");
+    assert!(a.plugins.join("local-plugin/plugin.wasm").exists());
+    // Strict policy refuses the http index and the http download.
+    assert!(registry::fetch_index(&format!("{base2}/registry.json"),
+        registry::Policy::default()).is_err());
+    // Redirect to a private address is refused even in local mode when
+    // the target is https-private (parse gate), and http non-loopback
+    // is refused outright.
+    let evil = registry_entry("evil", "plugin",
+        "http://192.168.1.10/x.zip", &"a".repeat(64));
+    assert!(registry::validate_entry(&evil, local).is_err());
+    let evil2 = registry_entry("evil", "plugin",
+        "https://192.168.1.10/x.zip", &"a".repeat(64));
+    assert!(registry::validate_entry(&evil2, local).is_err());
+}
+
+#[tokio::test]
+async fn registry_admin_role_csrf_listing_and_cli() {
+    let a = app();
+    let zip = registry_plugin_zip("admin-plugin");
+    let tzip = registry_theme_zip("admin-theme");
+    // Downloads and index on separate fixture servers (ports are
+    // known only after bind, so the index is built second).
+    let base2 = registry_server(vec![
+        ("/admin-plugin.zip", 200, zip.clone(), ""),
+        ("/admin-theme.zip", 200, tzip.clone(), ""),
+    ]);
+    let entries = vec![
+        registry_entry("admin-plugin", "plugin",
+            &format!("{base2}/admin-plugin.zip"), &registry::sha256_hex(&zip)),
+        registry_entry("admin-theme", "theme",
+            &format!("{base2}/admin-theme.zip"), &registry::sha256_hex(&tzip)),
+    ];
+    let index = serde_json::json!({"version": 1, "entries": entries});
+    let base3 = registry_server(vec![
+        ("/registry.json", 200, index.to_string().into_bytes(), ""),
+    ]);
+    let index_url = format!("{base3}/registry.json");
+    std::env::set_var("RUSTYWP_REGISTRY_ALLOW_INSECURE_LOCAL", "1");
+    let (cookie, csrf) = session(&a, ADMIN);
+    let (ecookie, ecsrf) = session(&a, EDITOR);
+    // Role gates: unauthenticated redirects, editor forbidden.
+    assert_eq!(get(&a, "/admin/registry", None).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(get(&a, "/admin/registry", Some(&ecookie)).await.0, StatusCode::FORBIDDEN);
+    // Save source: editor + bad CSRF + bad URL refused; admin ok.
+    assert_eq!(post_form(&a, "/admin/registry/source", Some(&ecookie),
+        form(&[("csrf", &ecsrf), ("registry_url", &index_url)])).await.0,
+        StatusCode::FORBIDDEN);
+    assert_eq!(post_form(&a, "/admin/registry/source", Some(&cookie),
+        form(&[("csrf", "wrong"), ("registry_url", &index_url)])).await.0,
+        StatusCode::FORBIDDEN);
+    assert_eq!(post_form(&a, "/admin/registry/source", Some(&cookie),
+        form(&[("csrf", &csrf), ("registry_url", "https://127.0.0.1/x.json")])).await.0,
+        StatusCode::FORBIDDEN);
+    assert_eq!(post_form(&a, "/admin/registry/source", Some(&cookie),
+        form(&[("csrf", &csrf), ("registry_url", &index_url)])).await.0,
+        StatusCode::SEE_OTHER);
+    // Listing + search/filter.
+    let (st, _, body) = get(&a, "/admin/registry", Some(&cookie)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("admin-plugin") && body.contains("admin-theme")
+        && body.contains("settings"), "{body:.600}");
+    let (_, _, body) = get(&a, "/admin/registry?type=theme", Some(&cookie)).await;
+    assert!(body.contains("admin-theme") && !body.contains("admin-plugin name"));
+    let (_, _, body) = get(&a, "/admin/registry?q=zzz-no-match", Some(&cookie)).await;
+    assert!(body.contains("No registry entries match"));
+    // Install: bad CSRF and editor refused, nothing installed.
+    assert_eq!(post_form(&a, "/admin/registry/install", Some(&cookie),
+        form(&[("csrf", "wrong"), ("slug", "admin-plugin"), ("type", "plugin")])).await.0,
+        StatusCode::FORBIDDEN);
+    assert_eq!(post_form(&a, "/admin/registry/install", Some(&ecookie),
+        form(&[("csrf", &ecsrf), ("slug", "admin-plugin"), ("type", "plugin")])).await.0,
+        StatusCode::FORBIDDEN);
+    assert!(!a.plugins.join("admin-plugin").exists());
+    // Admin install works end to end (download + sha256 + zip validation).
+    let (st, headers, _) = post_form(&a, "/admin/registry/install", Some(&cookie),
+        form(&[("csrf", &csrf), ("slug", "admin-plugin"), ("type", "plugin")])).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert!(headers[header::LOCATION].to_str().unwrap().contains("installed=admin-plugin"));
+    assert!(a.plugins.join("admin-plugin/plugin.wasm").exists());
+    // Unknown slug refused.
+    assert_eq!(post_form(&a, "/admin/registry/install", Some(&cookie),
+        form(&[("csrf", &csrf), ("slug", "ghost"), ("type", "plugin")])).await.0,
+        StatusCode::FORBIDDEN);
+    // CLI list + install against the same registry.
+    let (code, out) = crate::cli::content_cmd(&a.state,
+        &["registry", "list", "--registry", &index_url], true);
+    assert_eq!(code, 0, "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(v["entries"][0]["installed"], true);
+    let (code, out) = crate::cli::content_cmd(&a.state,
+        &["registry", "install", "admin-theme", "--registry", &index_url], true);
+    assert_eq!(code, 0, "{out}");
+    assert!(a.themes.join("admin-theme/theme.toml").exists());
+    let (code, _) = crate::cli::content_cmd(&a.state,
+        &["registry", "install", "ghost", "--registry", &index_url], true);
+    assert_eq!(code, 2);
+    let (code, out) = crate::cli::content_cmd(&a.state,
+        &["registry", "list", "--type", "theme", "--registry", &index_url], true);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["entries"].as_array().unwrap().len(), 1);
+    std::env::remove_var("RUSTYWP_REGISTRY_ALLOW_INSECURE_LOCAL");
 }
