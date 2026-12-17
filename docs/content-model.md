@@ -62,18 +62,23 @@ sessions are DB-backed cookies (HttpOnly, SameSite=Lax, 7 days, token hashed
 at rest); every admin form is CSRF-protected; login is throttled.
 Password reset + TOTP 2FA shipped (chunk 11, docs/account-mail-updates-i18n.md). Not yet: social login, SSO.
 
-## Block editor (chunk 9)
+## Block editor (chunk 9, visual editor chunk 14)
 
-The post form edits **blocks**: paragraph, heading (H2–H4), image (media
-library picker or URL), list, quote, code, button, columns (simple,
-1–3), and form-embed blocks. Blocks are stored as structured JSON in
-`posts.blocks_json`; rendered HTML is cached in `posts.content` and
-sanitized at render (every field escaped or scheme-validated — a
-`javascript:` button/image URL renders nothing). Move blocks with the
-↑/↓ buttons (keyboard friendly, no drag required). **Raw HTML** toggle
-is the fallback editor and works with JavaScript off; existing
-(pre-block) posts open as paragraph blocks, and corrupt block JSON
-falls back to the raw HTML instead of losing words. REST write accepts
-the same `blocks` array. Honest limits: no rich-text toolbar inside
-paragraphs (inline HTML allowed), columns edit as paragraph columns,
-no reusable blocks/patterns yet.
+The post form's **visual editor** is Editor.js (Apache-2.0, vendored in
+the binary, served same-origin at `/admin-assets/editorjs.js`): click
+and type, `+`/`/` adds blocks, selecting text shows bold/italic/link/
+inline-code/highlight. Blocks: paragraph, heading (H2–H4), list,
+quote, code, delimiter, table, image (media-library picker or URL),
+button, gallery, columns, and form-embed. Editor.js JSON is only the
+editing surface — the server converts it to our block model, validates
+it, and renders sanitized HTML cached in `posts.content` (client HTML
+is never trusted; a `javascript:` button/image URL renders nothing).
+Blocks are stored as structured JSON in `posts.blocks_json`. **Raw
+HTML** tab is the fallback editor and works with JavaScript off (the
+older form-block editor also remains as a no-Editor.js fallback);
+existing (pre-block) posts open as paragraph blocks, and corrupt block
+JSON falls back to the raw HTML instead of losing words. REST write
+accepts the same `blocks` array. Admin icons are Lucide (ISC).
+Licences: `THIRD-PARTY-LICENSES.md`. Honest limits: columns edit as
+block JSON (advanced), no reusable blocks/patterns yet, no drag
+reorder inside columns.

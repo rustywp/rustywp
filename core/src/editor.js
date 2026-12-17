@@ -6,6 +6,8 @@
 // textarea selection in <strong>/<em>/<a href="safe">, which the server
 // keeps via blocks::sanitize_inline (everything else is escaped there).
 (function(){
+// Chunk 14: Editor.js is the visual editor; this stays as fallback only.
+if(typeof EditorJS!=='undefined')return;
 var mode=document.getElementById('editor-mode'),hidden=document.getElementById('blocks-json'),
 raw=document.getElementById('raw-content'),wrap=document.getElementById('block-editor'),
 rawWrap=document.getElementById('raw-wrap'),list=document.getElementById('blocks');
