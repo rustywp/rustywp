@@ -19,7 +19,7 @@ smaller.
 | Child themes | `parent = "rusty"` in `theme.toml` | Override only what you change |
 | `functions.php` | Nothing — by design | Logic belongs in a plugin, presentation in the theme |
 | Shortcodes `[contact-form]` | `[form slug]` built-in embed | One built-in embed today; no general shortcode API yet |
-| `wp-json/wp/v2/posts` | Same paths: `/wp-json/wp/v2/posts`, `/pages`, `/{type}` | Read-only collections today; no write REST yet |
+| `wp-json/wp/v2/posts` | Same paths: `/wp-json/wp/v2/posts`, `/pages`, `/{type}` | Read collections + single; write POST/PUT/PATCH/DELETE with API key (write scope), draft by default, WP-shaped errors |
 | Options API (`get_option`) | Settings + per-plugin namespaced settings | Plugins cannot read each other's or core's settings |
 | Transients / object cache | Not yet | Single binary + SQLite is fast; cache layer is on the spec, not shipped |
 | `wp_remote_get()` | `http_fetch` host call | GET-only, exact-host allowlist in manifest, private IPs refused, https not yet |
@@ -33,7 +33,8 @@ smaller.
 | Form plugins (CF7 etc.) | Forms built in | Fields, inbox, CSV export, `form_submitted` hook |
 | Backup plugins | Backup export/restore built in | Content + media zip; themes/plugins folders not included yet |
 | `wp-config.php` | Environment variables | `RUSTYWP_ADMIN_USER/PASS`, `PORT`, `RUSTYWP_DB`… see [deployment.md](deployment.md) |
-| WP-CLI | `rustywp new site\|plugin\|theme`, `rustywp dev` | Scaffolds + dev mode + `--json` for agents; no content/DB commands yet — Admin/MCP/REST for those. See [cli.md](cli.md) |
+| WP-CLI | `rustywp new …`, `post list/create/publish`, `user list`, `plugin/theme list/activate`, `cache clear` | Scaffolds + content commands + `--json` for agents. See [cli.md](cli.md) |
+| Gutenberg block editor | Block editor in the post form | Paragraph/heading/image/list/quote/code/button/columns/form blocks, stored as JSON, HTML cached; raw-HTML fallback; existing posts open as paragraphs |
 | Multisite | Not yet | Data model is multisite-ready; UI is not shipped |
 | WooCommerce / Elementor | Not supported | Honest no. Converter labels these manual today |
 

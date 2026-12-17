@@ -53,7 +53,8 @@ pub struct PostRow { pub id: i64, pub slug: String, pub title: String, pub conte
                      pub kind: String, pub status: String, pub author_id: Option<i64>,
                      pub publish_at: Option<String>,
                      #[serde(default)] pub seo_title: String,
-                     #[serde(default)] pub seo_description: String }
+                     #[serde(default)] pub seo_description: String,
+                     #[serde(default)] pub blocks_json: String }
 #[derive(Serialize, Deserialize)]
 pub struct TermRow { pub id: i64, pub slug: String, pub name: String }
 #[derive(Serialize, Deserialize)]
@@ -96,11 +97,11 @@ pub fn export(state: &AppState) -> Result<Vec<u8>, String> {
                                  password_hash: r.get(3)?, role: r.get(4)? })),
             post_types: rows(&c, "SELECT id,slug,label FROM post_types ORDER BY id",
                 |r| Ok(TypeRow { id: r.get(0)?, slug: r.get(1)?, label: r.get(2)? })),
-            posts: rows(&c, "SELECT id,slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description FROM posts ORDER BY id",
+            posts: rows(&c, "SELECT id,slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description,blocks_json FROM posts ORDER BY id",
                 |r| Ok(PostRow { id: r.get(0)?, slug: r.get(1)?, title: r.get(2)?,
                     content: r.get(3)?, kind: r.get(4)?, status: r.get(5)?,
                     author_id: r.get(6)?, publish_at: r.get(7)?,
-                    seo_title: r.get(8)?, seo_description: r.get(9)? })),
+                    seo_title: r.get(8)?, seo_description: r.get(9)?, blocks_json: r.get(10)? })),
             categories: rows(&c, "SELECT id,slug,name FROM categories ORDER BY id",
                 |r| Ok(TermRow { id: r.get(0)?, slug: r.get(1)?, name: r.get(2)? })),
             tags: rows(&c, "SELECT id,slug,name FROM tags ORDER BY id",
@@ -363,10 +364,12 @@ fn restore_db(state: &AppState, b: &Backup, keep_user_id: i64,
             // Content is re-sanitized on restore: a tampered backup
             // cannot smuggle stored XSS past the editor rules.
             let content = crate::db::sanitize_html(&p.content);
-            ins("INSERT INTO posts(id,slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            let blocks_json = if crate::blocks::parse_blocks(&p.blocks_json).is_ok() {
+                p.blocks_json.clone() } else { String::new() };
+            ins("INSERT INTO posts(id,slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description,blocks_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 &[&p.id, &p.slug, &p.title, &content, &p.kind, &p.status,
-                  &p.author_id, &p.publish_at, &p.seo_title, &p.seo_description])?;
+                  &p.author_id, &p.publish_at, &p.seo_title, &p.seo_description, &blocks_json])?;
         }
         for t in &b.categories {
             ins("INSERT INTO categories(id,slug,name) VALUES(?1,?2,?3)", &[&t.id, &t.slug, &t.name])?;

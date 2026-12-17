@@ -24,8 +24,8 @@ existing folder and never overwrites. The plugin starter builds with
 `cargo build --release --target wasm32-unknown-unknown`; the theme
 starter activates as-is. Each scaffold's README has the exact next steps.
 
-Not yet (honest): no `rustywp plugin install`, no DB/content commands —
-use Admin, MCP, or REST today. Content commands are spec'd for later.
+Not yet (honest): no `rustywp plugin install` (upload in Admin or drop
+the folder in `plugins/`).
 
 ## status / doctor / backup (chunk 8)
 
@@ -38,3 +38,28 @@ rustywp backup restore site.zip --force
 
 All commands accept `--json`. Restore refuses without `--force`.
 Backup zips contain password hashes — keep them secret.
+
+## Content commands (chunk 9)
+
+WP-CLI-style daily jobs against the local DB/dirs (same env vars as the
+server: `RUSTYWP_DB`, `RUSTYWP_THEMES`, `RUSTYWP_PLUGINS`, …):
+
+```sh
+rustywp post list [--kind post] [--status draft|publish] [--limit 20] [--json]
+rustywp post create --title "Hello" [--content "<p>…</p>"] [--kind post]
+                    [--status draft|publish] [--author username]
+                    [--categories News,Rust] [--tags cms,wasm] [--json]
+rustywp post publish <id|slug> [--json]
+rustywp user list [--json]            # never prints password hashes
+rustywp plugin list [--json]
+rustywp plugin activate <slug>        # compile-checked, like Admin
+rustywp plugin deactivate <slug>
+rustywp theme list [--json]
+rustywp theme activate <slug>         # invalid/missing themes refuse
+rustywp cache clear [--json]          # running server drops pages too
+```
+
+`post create` is **draft by default** (publish is explicit), content is
+sanitized, author defaults to the first admin. `cache clear` bumps a
+cache-epoch setting that changes the server's content fingerprint, so a
+running server invalidates cached pages on its next request.

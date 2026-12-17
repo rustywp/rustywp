@@ -182,3 +182,15 @@ keeps the previous value. CLI: `rustywp new site|plugin|theme <name>`
 (emails redacted on read keys), `update_draft` (own drafts) and
 `publish_post` (write scope + `confirm=true` only). Skills pack in
 repo-root `skills/`. Version 0.8.0.
+
+## Chunk 9: block editor, REST write, CLI content
+
+Block editor in the post form (paragraph/heading/image/list/quote/code/
+button/columns/form; vanilla JS, keyboard-friendly ↑/↓, raw-HTML
+fallback, existing posts open as paragraphs). Blocks stored as JSON in
+`posts.blocks_json`, rendered HTML cached in `content`, sanitized at
+render. REST write: POST/PUT/PATCH/DELETE `/wp-json/wp/v2/{type}[/{id}]`
+with MCP API keys (write scope), draft by default, WP-shaped
+responses/errors, ownership rules, rate limit + audit. CLI content:
+`post list/create/publish`, `user list`, `plugin/theme list/activate`,
+`cache clear` — all `--json`. Version 0.10.0, 136 tests.

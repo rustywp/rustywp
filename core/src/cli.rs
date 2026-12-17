@@ -18,6 +18,15 @@ Usage:
   rustywp doctor               health checks: DB, dirs, themes, plugins [--json]
   rustywp backup export <file> export content+media zip (contains secrets!)
   rustywp backup restore <file> --force   restore a backup zip
+  rustywp post list [--kind post] [--status draft|publish] [--limit 20]
+  rustywp post create --title '…' [--content '<p>…</p>'] [--kind post]
+                      [--status draft|publish] [--author user]
+                      [--categories a,b] [--tags x,y]
+  rustywp post publish <id|slug>
+  rustywp user list
+  rustywp plugin list|activate <slug>|deactivate <slug>
+  rustywp theme list|activate <slug>
+  rustywp cache clear          drop cached pages (running server too)
   rustywp version              print version
   rustywp help                 this help
 
@@ -315,6 +324,13 @@ pub fn run(args: &[String]) -> Action {
         ["status"] => status(json),
         ["doctor"] => doctor(json),
         ["backup", rest @ ..] => backup_cmd(rest, json),
+        ["post", ..] | ["user", ..] | ["plugin", ..] | ["theme", ..]
+        | ["cache", ..] => {
+            let state = state_from_env();
+            let (code, out) = content_cmd(&state, &args, json);
+            if code == 0 || json { println!("{out}"); } else { eprintln!("{out}"); }
+            Action::Exit(code)
+        }
         ["new", ..] => fail(json,
             "usage: rustywp new site|plugin|theme <name> [--json]"),
         [other, ..] => fail(json, &format!(
@@ -409,3 +425,245 @@ pub extern "C" fn hook(ptr: i32, len: i32, out: i32, cap: i32) -> i32 {
     0
 }
 "#;
+
+/// CLI content commands (chunk 9): WP-CLI parity for the daily jobs —
+/// post list/create/publish, user list, plugin/theme list+activate,
+/// cache clear. Operates on the local DB/dirs (same env as the server);
+/// --json everywhere for agents. Returns (exit code, output) so tests
+/// can drive it without capturing stdout.
+pub fn content_cmd(state: &crate::db::AppState, args: &[&str], json: bool)
+    -> (i32, String) {
+    let err = |msg: &str| (2, if json {
+        serde_json::json!({"ok": false, "error": msg}).to_string()
+    } else { format!("rustywp: {msg}\n\n{USAGE}") });
+    let ok = |value: serde_json::Value, human: String| (0, if json {
+        let mut v = value;
+        v["ok"] = serde_json::json!(true);
+        v.to_string()
+    } else { human });
+    // --flag value | --flag=value
+    let flag = |name: &str| -> Option<String> {
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            if *a == name { return it.next().map(|s| s.to_string()); }
+            if let Some(v) = a.strip_prefix(&format!("{name}=")) {
+                return Some(v.to_string());
+            }
+        }
+        None
+    };
+    let positional: Vec<&str> = {
+        let mut out = Vec::new();
+        let mut skip = false;
+        for a in args {
+            if skip { skip = false; continue; }
+            if a.starts_with("--") {
+                if !a.contains('=') { skip = true; }
+                continue;
+            }
+            out.push(*a);
+        }
+        out
+    };
+    match positional.as_slice() {
+        ["post", "list"] => {
+            let kind = flag("--kind");
+            let status = flag("--status");
+            let limit: usize = flag("--limit").and_then(|v| v.parse().ok())
+                .unwrap_or(20).clamp(1, 200);
+            let c = state.db();
+            if let Some(k) = &kind {
+                if !crate::db::kind_exists(&c, k) {
+                    return err(&format!("unknown kind '{k}'"));
+                }
+            }
+            if let Some(s) = &status {
+                if s != "draft" && s != "publish" {
+                    return err("status must be draft or publish");
+                }
+            }
+            let now = crate::db::now_utc(&c);
+            let posts: Vec<_> = crate::db::list_posts(&c, false).into_iter()
+                .filter(|p| kind.as_deref().is_none_or(|k| p.kind == k))
+                .filter(|p| status.as_deref().is_none_or(|s| p.status == s))
+                .take(limit).collect();
+            let human = posts.iter().map(|p| format!(
+                "{}\t{}\t{}\t/{}", p.id, p.display_status(&now), p.kind, p.slug))
+                .collect::<Vec<_>>().join("\n");
+            ok(serde_json::json!({"posts": posts.iter().map(|p| serde_json::json!({
+                    "id": p.id, "slug": p.slug, "title": p.title, "kind": p.kind,
+                    "status": p.display_status(&now), "author_id": p.author_id,
+                    "categories": p.categories, "tags": p.tags}))
+                .collect::<Vec<_>>() }),
+               if human.is_empty() { "No posts.".into() } else { human })
+        }
+        ["post", "create"] => {
+            let Some(title) = flag("--title").filter(|t| !t.trim().is_empty()) else {
+                return err("usage: rustywp post create --title \"…\" [--content \"<p>…</p>\"] [--kind post] [--status draft|publish] [--categories a,b] [--tags x,y]");
+            };
+            if title.chars().count() > 300 { return err("title is too long (max 300)"); }
+            let kind = flag("--kind").unwrap_or_else(|| "post".into());
+            // Draft by default, like REST/MCP — publish is explicit.
+            let status = flag("--status").unwrap_or_else(|| "draft".into());
+            if status != "draft" && status != "publish" {
+                return err("status must be draft or publish");
+            }
+            let content = flag("--content").unwrap_or_default();
+            if content.len() > 1_000_000 { return err("content is too large (max 1 MB)"); }
+            let author_flag = flag("--author");
+            let (id, slug, author_id) = {
+                let c = state.db();
+                if !crate::db::kind_exists(&c, &kind) {
+                    return err(&format!("unknown kind '{kind}'"));
+                }
+                let author_id: Option<i64> = match &author_flag {
+                    Some(name) => match c.query_row(
+                        "SELECT id FROM users WHERE username=?1",
+                        [name.trim().to_ascii_lowercase()], |r| r.get(0)) {
+                        Ok(id) => Some(id),
+                        Err(_) => return err(&format!("unknown author '{name}'")),
+                    },
+                    None => c.query_row(
+                        "SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1",
+                        [], |r| r.get(0)).ok(),
+                };
+                let slug = crate::db::unique_slug(&c, &crate::db::slugify(&title), 0);
+                if c.execute(
+                    "INSERT INTO posts(slug,title,content,kind,status,author_id)
+                     VALUES(?1,?2,?3,?4,?5,?6)",
+                    rusqlite::params![slug, title.trim(),
+                        crate::db::sanitize_html(&content), kind, status, author_id])
+                    .is_err() {
+                    return err("could not create the post");
+                }
+                let id = c.last_insert_rowid();
+                crate::db::assign_terms(&c, id,
+                    flag("--categories").as_deref().unwrap_or(""),
+                    flag("--tags").as_deref().unwrap_or(""));
+                (id, slug, author_id)
+            };
+            if status == "publish" {
+                crate::plugin::fire_hook(state, "post_published", serde_json::json!({
+                    "post": {"id": id, "slug": slug, "title": title.trim(), "kind": kind}}));
+            }
+            ok(serde_json::json!({"id": id, "slug": slug, "kind": kind,
+                                  "status": status, "author_id": author_id}),
+               format!("🦀 Created {kind} #{id} /{slug} ({status})"))
+        }
+        ["post", "publish", target] => {
+            let found = {
+                let c = state.db();
+                let post = target.parse::<i64>().ok()
+                    .and_then(|id| crate::db::get_post(&c, id))
+                    .or_else(|| crate::db::list_posts(&c, false).into_iter()
+                        .find(|p| p.slug == *target));
+                match post {
+                    Some(p) => {
+                        let was = p.status == "publish" && p.publish_at.is_none();
+                        c.execute("UPDATE posts SET status='publish',publish_at=NULL,
+                                   updated_at=datetime('now') WHERE id=?1", [p.id]).ok();
+                        Some((p, was))
+                    }
+                    None => None,
+                }
+            };
+            match found {
+                Some((p, was_visible)) => {
+                    if !was_visible {
+                        crate::plugin::fire_hook(state, "post_published",
+                            serde_json::json!({"post": {"id": p.id, "slug": p.slug,
+                                "title": p.title, "kind": p.kind}}));
+                    }
+                    ok(serde_json::json!({"id": p.id, "slug": p.slug,
+                                          "status": "publish", "url": format!("/{}", p.slug)}),
+                       format!("🦀 Published /{}", p.slug))
+                }
+                None => err(&format!("no post with id or slug '{target}'")),
+            }
+        }
+        ["user", "list"] => {
+            let c = state.db();
+            let mut st = match c.prepare(
+                "SELECT id,username,email,role FROM users ORDER BY id") {
+                Ok(s) => s, Err(_) => return err("users unavailable"),
+            };
+            let users: Vec<_> = st.query_map([], |r| Ok(serde_json::json!({
+                    "id": r.get::<_, i64>(0)?, "username": r.get::<_, String>(1)?,
+                    "email": r.get::<_, String>(2)?, "role": r.get::<_, String>(3)?})))
+                .map(|rows| rows.filter_map(|x| x.ok()).collect())
+                .unwrap_or_default();
+            let human = users.iter().map(|u| format!("{}\t{}\t{}",
+                u["id"], u["username"].as_str().unwrap_or(""),
+                u["role"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n");
+            ok(serde_json::json!({"users": users}), human)
+        }
+        ["plugin", "list"] => {
+            let plugins = crate::plugin::discover(state);
+            let human = plugins.iter().map(|p| format!("{}\t{}\t{}",
+                p.slug, if p.active { "active" } else { "inactive" },
+                p.error.as_deref().unwrap_or("ok"))).collect::<Vec<_>>().join("\n");
+            ok(serde_json::json!({"plugins": plugins.iter().map(|p| serde_json::json!({
+                    "slug": p.slug, "name": p.display_name(), "active": p.active,
+                    "valid": p.is_valid(), "error": p.error,
+                    "permissions": p.manifest.as_ref()
+                        .map(|m| m.permissions.clone()).unwrap_or_default()}))
+                .collect::<Vec<_>>() }),
+               if human.is_empty() { "No plugins installed.".into() } else { human })
+        }
+        ["plugin", "activate", slug] => {
+            match crate::plugin::set_active(state, slug, true) {
+                Ok(()) => ok(serde_json::json!({"slug": slug, "active": true}),
+                             format!("🦀 Plugin {slug} activated")),
+                Err(e) => err(&e),
+            }
+        }
+        ["plugin", "deactivate", slug] => {
+            let exists = crate::plugin::discover(state).iter().any(|p| p.slug == *slug);
+            if !exists { return err(&format!("plugin '{slug}' is not installed")); }
+            match crate::plugin::set_active(state, slug, false) {
+                Ok(()) => ok(serde_json::json!({"slug": slug, "active": false}),
+                             format!("🦀 Plugin {slug} deactivated")),
+                Err(e) => err(&e),
+            }
+        }
+        ["theme", "list"] => {
+            let active = crate::theme::active_slug(state);
+            let themes = crate::theme::discover(&state.themes);
+            let human = themes.iter().map(|t| format!("{}\t{}\t{}",
+                t.slug, if t.slug == active { "active" } else { "" },
+                t.error.as_deref().unwrap_or("ok"))).collect::<Vec<_>>().join("\n");
+            ok(serde_json::json!({"active_theme": active,
+                "themes": themes.iter().map(|t| serde_json::json!({
+                    "slug": t.slug, "name": t.display_name(),
+                    "active": t.slug == active && t.is_valid(),
+                    "valid": t.is_valid(), "error": t.error, "builtin": t.builtin}))
+                .collect::<Vec<_>>() }), human)
+        }
+        ["theme", "activate", slug] => {
+            if crate::theme::find_valid(&state.themes, slug).is_none() {
+                return err(&format!("theme '{slug}' is not installed or is invalid"));
+            }
+            { let c = state.db();
+              crate::db::set_setting(&c, "active_theme", slug); }
+            ok(serde_json::json!({"slug": slug, "active": true}),
+               format!("🦀 Theme {slug} activated"))
+        }
+        ["cache", "clear"] => {
+            // Page cache is in-process; bumping the epoch setting changes
+            // the content fingerprint, so a running server drops cached
+            // pages on its next request. Honest cross-process clear.
+            let epoch = {
+                let c = state.db();
+                let next: i64 = crate::db::get_setting(&c, "cache_epoch")
+                    .and_then(|v| v.parse().ok()).unwrap_or(0) + 1;
+                crate::db::set_setting(&c, "cache_epoch", &next.to_string());
+                next
+            };
+            if let Ok(mut map) = state.page_cache.lock() { map.clear(); }
+            ok(serde_json::json!({"cache_epoch": epoch}),
+               "🦀 Cache cleared (running server picks it up next request)".into())
+        }
+        _ => err("usage: rustywp post list|create|publish · user list · \
+                  plugin list|activate|deactivate · theme list|activate · cache clear"),
+    }
+}
