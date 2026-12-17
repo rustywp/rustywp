@@ -11,7 +11,7 @@ reserved route names like `admin`/`search`/`mcp` are suffixed), HTML content
 due — checked on read, no cron), author, categories, tags, custom fields,
 SEO title/description.
 
-Public URLs: `/<slug>` for any entry, `/type/<kind>` archive and
+Public URLs: `/<slug>` for any entry, `/category/<slug>` and `/tag/<slug>` archives, RSS at `/feed` (also `/feed.xml`), `/type/<kind>` archive and
 `/type/<kind>/<slug>` for custom types. Home (`/`) lists posts only.
 
 **Visibility rule (one, everywhere):** an entry is public iff

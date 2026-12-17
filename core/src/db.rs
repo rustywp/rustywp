@@ -158,6 +158,10 @@ pub struct Post {
     /// i18n (chunk 11): BCP47-ish language code + translation group id.
     pub lang: String,
     pub translation_group: String,
+    pub featured_image: String,
+    pub comments_open: bool,
+    pub created_at: String,
+    pub author_name: String,
 }
 
 impl Post {
@@ -239,7 +243,7 @@ pub fn slugify(s: &str) -> String {
 /// Slugs that would shadow real routes (/{slug} is the catch-all).
 const RESERVED_SLUGS: &[&str] = &["admin","up","uploads","wp-json","admin.js","favicon.ico",
     "search","type","menus","comments","types","login","logout","api","feed",
-    "categories","tags","media","users","settings","posts","pages","robots.txt","sitemap.xml",
+    "category","tag","categories","tags","media","users","settings","posts","pages","robots.txt","sitemap.xml",
     "themes","customizer","theme-assets","plugins","forms","redirects","import","backup","sitemap","robots","mcp","api-keys","registry","updates","profile","forgot-password","reset-password"];
 
 /// Slugs a custom post type may never take (routes + built-in kinds).
@@ -410,6 +414,8 @@ pub fn migrate(c: &Connection) {
         ("media", "thumb_filename TEXT NOT NULL DEFAULT ''"),
         ("plugin_outbox", "sent_at TEXT"),
         ("plugin_outbox", "error TEXT NOT NULL DEFAULT ''"),
+        ("posts", "featured_image TEXT NOT NULL DEFAULT ''"),
+        ("posts", "comments_open INTEGER NOT NULL DEFAULT 1"),
     ] {
         let name = col.split(' ').next().unwrap();
         let exists: bool = c.query_row(
@@ -422,6 +428,11 @@ pub fn migrate(c: &Connection) {
 }
 
 pub fn seed(c: &Connection) {
+    // Chunk 12: pages get comments off by default (existing installs once).
+    if get_setting(c, "chunk12_pages_comments").is_none() {
+        c.execute("UPDATE posts SET comments_open=0 WHERE kind='page'", []).ok();
+        set_setting(c, "chunk12_pages_comments", "1");
+    }
     c.execute_batch(
         "INSERT OR IGNORE INTO settings(key,value) VALUES
            ('site_title','RustyWP 🦀'),
@@ -474,7 +485,7 @@ pub fn post_terms(c: &Connection, post_id: i64) -> (Vec<String>, Vec<String>) {
      terms_for(c, "tags", "post_tags", "tag_id", post_id))
 }
 
-const POST_COLS: &str = "id,slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description,blocks_json,lang,translation_group";
+const POST_COLS: &str = "id,slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description,blocks_json,lang,translation_group,featured_image,comments_open,COALESCE(created_at,'')";
 
 fn row_post(r: &rusqlite::Row) -> rusqlite::Result<Post> {
     Ok(Post {
@@ -483,10 +494,15 @@ fn row_post(r: &rusqlite::Row) -> rusqlite::Result<Post> {
         categories: vec![], tags: vec![], publish_at: r.get(7)?,
         meta: Default::default(), seo_title: r.get(8)?, seo_description: r.get(9)?,
         blocks_json: r.get(10)?, lang: r.get(11)?, translation_group: r.get(12)?,
+        featured_image: r.get(13)?, comments_open: r.get::<_, i64>(14)? != 0,
+        created_at: r.get(15)?, author_name: String::new(),
     })
 }
 
 fn hydrate(c: &Connection, p: &mut Post) {
+    if let Some(aid) = p.author_id {
+        p.author_name = c.query_row("SELECT username FROM users WHERE id=?1", [aid], |r| r.get(0)).unwrap_or_default();
+    }
     let (cats, tags) = post_terms(c, p.id);
     p.categories = cats;
     p.tags = tags;
@@ -537,6 +553,30 @@ pub fn get_post(c: &Connection, id: i64) -> Option<Post> {
     hydrate(c, &mut p);
     Some(p)
 }
+
+/// Visible posts in a category/tag (by slug), newest first.
+pub fn term_archive(c: &Connection, taxonomy: &str, slug: &str) -> Option<(String, Vec<Post>)> {
+    let (table, join, fk) = if taxonomy == "category" {
+        ("categories", "post_categories", "category_id")
+    } else { ("tags", "post_tags", "tag_id") };
+    let name: String = c.query_row(&format!("SELECT name FROM {table} WHERE slug=?1"), [slug], |r| r.get(0)).ok()?;
+    let cols = "posts.id,posts.slug,posts.title,posts.content,posts.kind,posts.status,posts.author_id,posts.publish_at,posts.seo_title,posts.seo_description,posts.blocks_json,posts.lang,posts.translation_group,posts.featured_image,posts.comments_open,COALESCE(posts.created_at,'')";
+    let sql = format!("SELECT {cols} FROM posts JOIN {join} ON {join}.post_id=posts.id
+        JOIN {table} ON {table}.id={join}.{fk}
+        WHERE {table}.slug=?1 AND kind='post' AND {VISIBLE} ORDER BY posts.id DESC");
+    let mut st = c.prepare(&sql).ok()?;
+    let mut posts: Vec<Post> = st.query_map([slug], row_post).ok()?
+        .filter_map(|x| x.ok()).collect();
+    for p in &mut posts { hydrate(c, p); }
+    Some((name, posts))
+}
+pub fn list_terms(c: &Connection, taxonomy: &str) -> Vec<(String,String,i64)> {
+    let (table, join, fk) = if taxonomy=="category" {("categories","post_categories","category_id")} else {("tags","post_tags","tag_id")};
+    let sql=format!("SELECT t.slug,t.name,COUNT(j.post_id) FROM {table} t LEFT JOIN {join} j ON j.{fk}=t.id GROUP BY t.id ORDER BY t.name");
+    let mut st=match c.prepare(&sql){Ok(s)=>s,Err(_)=>return vec![]};
+    st.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map(|x|x.filter_map(|y|y.ok()).collect()).unwrap_or_default()
+}
+pub fn default_language(c:&Connection)->String{ get_setting(c,"default_language").filter(|v|valid_lang(v)).unwrap_or_else(||"en".into()) }
 
 // ---------- custom fields ----------
 pub fn post_meta(c: &Connection, post_id: i64) -> std::collections::BTreeMap<String, String> {

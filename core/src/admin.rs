@@ -16,10 +16,22 @@ const CSS: &str = r#"
 :root{--coral:#FF6B4A;--ink:#2B211F;--cream:#FFFBF7;--mist:#FFC9B3;--teal:#2DD4BF}
 *{box-sizing:border-box}body{margin:0;font-family:Nunito,system-ui,sans-serif;background:var(--cream);color:var(--ink)}
 h1,h2,.brand{font-family:'Baloo 2',Nunito,sans-serif}
-header{background:var(--ink);color:#fff;padding:14px 24px;display:flex;gap:20px;align-items:center;flex-wrap:wrap}
-header a{color:#fff;text-decoration:none;font-weight:700}header a:hover{color:var(--mist)}
-.brand{font-size:22px;color:var(--coral)!important}.spacer{flex:1}
-main{max-width:980px;margin:28px auto;padding:0 20px 60px}
+.shell{display:flex;min-height:100vh}
+aside.sidebar{background:var(--ink);color:#fff;width:230px;flex:0 0 230px;padding:18px 14px;display:flex;flex-direction:column;gap:2px}
+aside.sidebar a{color:#fff;text-decoration:none;font-weight:700;padding:7px 10px;border-radius:10px;display:block}
+aside.sidebar a:hover{background:rgba(255,255,255,.12);color:var(--mist)}
+aside.sidebar a.active{background:var(--coral);color:#fff}
+.nav-group{margin:14px 10px 4px;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--mist);font-weight:800}
+.brand{font-size:22px;color:var(--coral)!important;font-family:'Baloo 2',sans-serif}
+.spacer{flex:1}.who{padding:8px 10px;color:var(--mist);font-size:14px}
+main{flex:1;max-width:980px;margin:28px auto;padding:0 20px 60px;min-width:0}
+.topbar{display:none}
+@media(max-width:760px){.shell{flex-direction:column}aside.sidebar{width:100%;flex:none;display:none}aside.sidebar.open{display:flex}
+.topbar{display:flex;align-items:center;gap:12px;background:var(--ink);color:#fff;padding:12px 16px}
+.topbar button{background:var(--coral);color:#fff;border:0;border-radius:10px;padding:8px 14px;font-weight:800;font-family:inherit;cursor:pointer}}
+.widget-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}
+.checklist li{margin:8px 0}.health-bad{color:#c0392b;font-weight:800}.health-ok{color:#0f766e;font-weight:800}
+input[type=checkbox]{width:auto}
 .card{background:#fff;border:1px solid #f0e2da;border-radius:16px;padding:20px;margin:16px 0;box-shadow:0 2px 10px rgba(43,33,31,.05)}
 table{width:100%;border-collapse:collapse}td,th{padding:9px 8px;border-bottom:1px solid #f3e7df;text-align:left}
 .btn{display:inline-block;background:var(--coral);color:#fff;border:0;border-radius:999px;padding:9px 18px;font-weight:800;cursor:pointer;text-decoration:none;font-family:inherit}
@@ -43,23 +55,59 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 "#;
 
 pub(crate) fn layout(title: &str, user: Option<&User>, csrf: &str, body: &str) -> Html<String> {
-    let nav = match user {
-        Some(u) => format!(
-            r#"<a href="/admin">Dashboard</a><a href="/admin/posts?kind=post">Posts</a>
-               <a href="/admin/posts?kind=page">Pages</a><a href="/admin/categories">Categories</a>
-               <a href="/admin/tags">Tags</a><a href="/admin/media">Media</a>
-               <a href="/admin/comments">Comments</a><a href="/admin/types">Types</a>{}
-               {}<a href="/" target="_blank">View site ↗</a><span class="spacer"></span>
-               <a href="/admin/profile">Profile</a>
-               <span title="{}">{} ({})</span>
-               <form method="post" action="/admin/logout" style="display:inline">
-                 <input type="hidden" name="csrf" value="{csrf}">
-                 <button class="btn ghost" type="submit">Log out</button></form>"#,
-            if u.can_manage_terms() { r#"<a href="/admin/menus">Menus</a>"# } else { "" },
-            if u.is_admin() { r#"<a href="/admin/themes">Themes</a><a href="/admin/customizer">Customizer</a><a href="/admin/forms">Forms</a><a href="/admin/redirects">Redirects</a><a href="/admin/import">Import</a><a href="/admin/backup">Backup</a><a href="/admin/registry">Registry</a><a href="/admin/api-keys">API Keys</a><a href="/admin/users">Users</a><a href="/admin/updates">Updates</a><a href="/admin/settings">Settings</a>"# } else { "" },
-            esc(&u.email), esc(&u.username), esc(&u.role)),
+    layout_active(title, user, csrf, body, "")
+}
+pub(crate) fn layout_active(title: &str, user: Option<&User>, csrf: &str, body: &str, active: &str) -> Html<String> {
+    let link = |href: &str, label: &str, key: &str| format!(
+        r#"<a href="{href}"{}>{label}</a>"#, if active == key { r#" class="active" aria-current="page""# } else { "" });
+    let sidebar = match user {
+        Some(u) => {
+            let mut n = String::new();
+            n += &link("/admin", "🏠 Dashboard", "dashboard");
+            n += r#"<div class="nav-group">Content</div>"#;
+            n += &link("/admin/posts?kind=post", "📝 Posts", "posts");
+            n += &link("/admin/posts?kind=page", "📄 Pages", "pages");
+            n += &link("/admin/categories", "🗂 Categories", "categories");
+            n += &link("/admin/tags", "🏷 Tags", "tags");
+            n += &link("/admin/media", "🖼 Media", "media");
+            n += &link("/admin/comments", "💬 Comments", "comments");
+            n += &link("/admin/types", "🧩 Types", "types");
+            if u.can_manage_terms() {
+                n += r#"<div class="nav-group">Appearance</div>"#;
+                n += &link("/admin/menus", "🧭 Menus", "menus");
+            }
+            if u.is_admin() {
+                if !u.can_manage_terms() { n += r#"<div class="nav-group">Appearance</div>"#; }
+                n += &link("/admin/themes", "🎨 Themes", "themes");
+                n += &link("/admin/customizer", "✨ Customizer", "customizer");
+                n += r#"<div class="nav-group">Extend</div>"#;
+                n += &link("/admin/plugins", "🔌 Plugins", "plugins");
+                n += &link("/admin/registry", "🛒 Registry", "registry");
+                n += &link("/admin/forms", "📋 Forms", "forms");
+                n += r#"<div class="nav-group">Tools</div>"#;
+                n += &link("/admin/import", "📥 Import", "import");
+                n += &link("/admin/backup", "💾 Backup", "backup");
+                n += &link("/admin/redirects", "↪ Redirects", "redirects");
+                n += &link("/admin/api-keys", "🔑 API Keys", "api-keys");
+                n += r#"<div class="nav-group">Settings</div>"#;
+                n += &link("/admin/settings", "⚙ Settings", "settings");
+                n += &link("/admin/users", "👥 Users", "users");
+                n += &link("/admin/updates", "⬆ Updates", "updates");
+            }
+            n += r#"<div class="nav-group">You</div>"#;
+            n += &link("/admin/profile", "👤 Profile", "profile");
+            format!(r#"<div class="topbar"><button type="button" id="nav-toggle" aria-expanded="false" aria-controls="sidebar">☰ Menu</button><span class="brand">RustyWP 🦀</span></div>
+            <aside class="sidebar" id="sidebar"><a class="brand" href="/admin">RustyWP 🦀</a>{n}
+            <div class="spacer"></div><a href="/" target="_blank">View site ↗</a>
+            <div class="who" title="{}">{} ({})</div>
+            <form method="post" action="/admin/logout">
+              <input type="hidden" name="csrf" value="{csrf}">
+              <button class="btn ghost" type="submit">Log out</button></form></aside>"#,
+            esc(&u.email), esc(&u.username), esc(&u.role))
+        }
         None => String::new(),
     };
+    let shell = if user.is_some() { "shell" } else { "" };
     Html(format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -67,13 +115,15 @@ pub(crate) fn layout(title: &str, user: Option<&User>, csrf: &str, body: &str) -
         <link rel="preconnect" href="https://fonts.googleapis.com">
         <link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;800&family=Nunito:wght@400;700;800&display=swap" rel="stylesheet">
         <style>{CSS}</style></head><body>
-        <header><a class="brand" href="/admin">RustyWP 🦀</a>{nav}</header>
-        <main>{body}</main><script src="/admin.js"></script></body></html>"#, esc(title)))
+        <div class="{shell}">{sidebar}<main>{body}</main></div><script src="/admin.js"></script></body></html>"#, esc(title)))
 }
 
 pub(crate) fn redirect(to: &str) -> Response { Redirect::to(to).into_response() }
 pub(crate) fn forbidden(msg: &str) -> Response {
-    (StatusCode::FORBIDDEN, Html(format!("<h1>403</h1><p>{}</p><p><a href=\"/admin\">← Admin</a></p>", esc(msg)))).into_response()
+    (StatusCode::FORBIDDEN, layout("Something went wrong", None, "",
+        &format!(r#"<div class="card login"><h1>That didn't work 🦀</h1><p class="err">{}</p>
+        <p><a class="btn" href="/admin">← Back to admin</a>
+        <a class="btn ghost" href="javascript:history.back()">Go back</a></p></div>"#, esc(msg)))).into_response()
 }
 
 /// Returns the session or a redirect-to-login response.
@@ -86,11 +136,18 @@ pub(crate) fn check_csrf(s: &auth::Session, given: &str) -> Result<(), Response>
 }
 
 // ---------- login / logout ----------
+pub(crate) fn default_password_in_use(c: &rusqlite::Connection) -> bool {
+    let hash: Option<String> = c.query_row(
+        "SELECT password_hash FROM users WHERE username='admin' AND role='admin'", [], |r| r.get(0)).ok();
+    hash.is_some_and(|h| auth::verify_password("rusty-admin", &h))
+}
 // Login CSRF: double-submit cookie (no session exists yet to bind a token to).
-fn login_page(error: bool) -> Response {
+fn login_page(error: bool) -> Response { login_page_hint(error, false) }
+fn login_page_hint(error: bool, default_hint: bool) -> Response {
     let token = auth::random_token();
     let err = if error { r#"<p class="err">Wrong username or password. Rusty counted twice.</p>"# } else { "" };
-    let mut r = layout("Log in", None, "", &format!(r#"<div class="card login"><h1>Welcome back 🦀</h1>{err}
+    let hint = if default_hint { r#"<p class="muted">First run? Default login is <strong>admin</strong> / <strong>rusty-admin</strong> — change it after logging in.</p>"# } else { "" };
+    let mut r = layout("Log in", None, "", &format!(r#"<div class="card login"><h1>Welcome back 🦀</h1>{err}{hint}
         <form method="post" action="/admin/login">
         <input type="hidden" name="csrf" value="{token}">
         <label>Username</label><input name="username" required autocomplete="username">
@@ -103,7 +160,8 @@ fn login_page(error: bool) -> Response {
 
 pub async fn login_form(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if require(&state, &headers).is_ok() { return redirect("/admin"); }
-    login_page(false)
+    let hint = { let c = state.db(); default_password_in_use(&c) };
+    login_page_hint(false, hint)
 }
 
 #[derive(Deserialize)]
@@ -157,29 +215,128 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap, Form(f): 
 // ---------- dashboard ----------
 pub async fn dashboard(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
-    let (title, counts) = {
+    let (title, counts, recent, pending, health, checklist) = {
         let c = state.db();
         let n = |sql: &str| c.query_row::<i64, _, _>(sql, [], |r| r.get(0)).unwrap_or(0);
-        (db::site_title(&c), [
-            ("Posts", n("SELECT COUNT(*) FROM posts WHERE kind='post'")),
-            ("Pages", n("SELECT COUNT(*) FROM posts WHERE kind='page'")),
-            ("Categories", n("SELECT COUNT(*) FROM categories")),
-            ("Tags", n("SELECT COUNT(*) FROM tags")),
-            ("Media", n("SELECT COUNT(*) FROM media")),
-            ("Pending comments", n("SELECT COUNT(*) FROM comments WHERE status='pending'")),
-            ("Scheduled", n("SELECT COUNT(*) FROM posts WHERE status='publish' AND publish_at > datetime('now')")),
-            ("Users", n("SELECT COUNT(*) FROM users")),
-        ])
+        let counts = [
+            ("Posts", "/admin/posts?kind=post", n("SELECT COUNT(*) FROM posts WHERE kind='post'")),
+            ("Pages", "/admin/posts?kind=page", n("SELECT COUNT(*) FROM posts WHERE kind='page'")),
+            ("Media", "/admin/media", n("SELECT COUNT(*) FROM media")),
+            ("Pending comments", "/admin/comments", n("SELECT COUNT(*) FROM comments WHERE status='pending'")),
+            ("Scheduled", "/admin/posts?kind=post", n("SELECT COUNT(*) FROM posts WHERE status='publish' AND publish_at > datetime('now')")),
+        ];
+        let recent: Vec<Post> = db::list_posts(&c, false).into_iter()
+            .filter(|p| s.user.can_edit_post(p.author_id)).take(5).collect();
+        let mut st = c.prepare("SELECT cm.author_name,cm.body,p.title FROM comments cm
+            JOIN posts p ON p.id=cm.post_id WHERE cm.status='pending' ORDER BY cm.id DESC LIMIT 5").unwrap();
+        let pending: Vec<(String,String,String)> = st.query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
+            .unwrap().filter_map(|x| x.ok()).collect();
+        let smtp_ok = mail::SmtpConfig::from_env().is_some();
+        let health = (default_password_in_use(&c), smtp_ok,
+                      db::site_url(&c).is_empty());
+        let title_now = db::site_title(&c);
+        let checklist = if !s.user.is_admin() || db::get_setting(&c, "onboarding_dismissed").as_deref() == Some("1") {
+            None
+        } else {
+            Some(vec![
+                (title_now != "RustyWP 🦀", "Set your site title", "/admin/settings"),
+                (n("SELECT COUNT(*) FROM posts WHERE kind='page' AND slug<>'about'") > 0,
+                 "Create your first page", "/admin/posts/new?kind=page"),
+                (n("SELECT COUNT(*) FROM menus") > 0, "Create a menu", "/admin/menus"),
+                (!health.0, "Change the default password", "/admin/profile"),
+            ])
+        };
+        (title_now, counts, recent, pending, health, checklist)
     };
-    let cards: String = counts.iter().map(|(k, v)| format!(
-        r#"<div class="card"><div class="stat">{v}</div><div class="muted">{k}</div></div>"#)).collect();
-    layout("Dashboard", Some(&s.user), &s.csrf, &format!(
+    let cards: String = counts.iter().map(|(k, href, v)| format!(
+        r#"<a class="card" href="{href}" style="text-decoration:none;color:inherit"><div class="stat">{v}</div><div class="muted">{k}</div></a>"#)).collect();
+    let recent_rows: String = if recent.is_empty() {
+        "<p class=\"muted\">No posts yet.</p>".into()
+    } else { recent.iter().map(|p| format!(
+        r#"<p><a href="/admin/posts/{}/edit"><strong>{}</strong></a> <span class="badge">{}</span> <span class="muted">{}</span></p>"#,
+        p.id, esc(&p.title), esc(&p.status), esc(p.created_at.get(..10).unwrap_or("")))).collect() };
+    let pending_rows: String = if pending.is_empty() {
+        "<p class=\"muted\">Nothing waiting. Rusty is calm. 🦀</p>".into()
+    } else { pending.iter().map(|(a,b,t)| format!(
+        "<p><strong>{}</strong> on {}<br><span class=\"muted\">{}</span></p>",
+        esc(a), esc(t), esc(&b.chars().take(120).collect::<String>()))).collect() };
+    let (default_pw, smtp_ok, no_url) = health;
+    let health_rows = format!(
+        r#"<p>{} Default password {}</p><p>{} Email (SMTP) {}</p>
+           <p>{} Site URL {}</p><p>🦀 RustyWP v{} — <a href="/admin/updates">check for updates</a></p>"#,
+        if default_pw {"<span class=\"health-bad\">⚠</span>"} else {"<span class=\"health-ok\">✓</span>"},
+        if default_pw {r#"still in use — <a href="/admin/profile">change it</a>"#} else {"changed"},
+        if smtp_ok {"<span class=\"health-ok\">✓</span>"} else {"<span class=\"health-bad\">⚠</span>"},
+        if smtp_ok {"configured"} else {"not configured — password reset and form mail won't send"},
+        if no_url {"<span class=\"health-bad\">⚠</span>"} else {"<span class=\"health-ok\">✓</span>"},
+        if no_url {r#"not set — <a href="/admin/settings">set it for correct SEO links</a>"#} else {"set"},
+        updates::CURRENT);
+    let health_widget = if s.user.is_admin() {
+        format!(r#"<div class="card"><h2>Site health</h2>{health_rows}</div>"#)
+    } else { String::new() };
+    let checklist_html = match checklist {
+        Some(items) => {
+            let rows: String = items.iter().map(|(done, label, href)| format!(
+                r#"<li>{} <a href="{href}">{label}</a></li>"#,
+                if *done {"✅"} else {"⬜"})).collect();
+            format!(r#"<div class="card"><h2>Getting started 🦀</h2>
+                <ul class="checklist">{rows}</ul>
+                <form method="post" action="/admin/onboarding/dismiss">
+                <input type="hidden" name="csrf" value="{}">
+                <button class="btn ghost" type="submit">Dismiss checklist</button></form></div>"#, s.csrf)
+        }
+        None => String::new(),
+    };
+    layout_active("Dashboard", Some(&s.user), &s.csrf, &format!(
         r#"<h1>{}</h1><p class="muted">Hi {}. Your site, carried home.</p>
+           {checklist_html}
            <div class="grid">{cards}</div>
            <p><a class="btn" href="/admin/posts/new?kind=post">+ New post</a>
               <a class="btn ghost" href="/admin/posts/new?kind=page">+ New page</a>
-              <a class="btn ghost" href="/admin/media">Upload media</a></p>"#,
-        esc(&title), esc(&s.user.username))).into_response()
+              <a class="btn ghost" href="/admin/media">Upload media</a></p>
+           <div class="widget-grid">
+             <div class="card"><h2>Recent posts</h2>{recent_rows}</div>
+             <div class="card"><h2>Pending comments</h2>{pending_rows}
+               <p><a href="/admin/comments">Moderate comments →</a></p></div>
+             <div class="card"><h2>Quick draft</h2>
+               <form method="post" action="/admin/quick-draft">
+               <input type="hidden" name="csrf" value="{}">
+               <label>Title</label><input name="title" required placeholder="Idea in one line">
+               <label>Notes</label><textarea name="content" rows="3"></textarea>
+               <button class="btn" type="submit">Save draft</button></form></div>
+             {health_widget}
+           </div>"#,
+        esc(&title), esc(&s.user.username), s.csrf), "dashboard").into_response()
+}
+
+pub async fn dismiss_onboarding(State(state): State<AppState>, headers: HeaderMap, Form(f): Form<CsrfForm>) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    { let c = state.db(); db::set_setting(&c, "onboarding_dismissed", "1"); }
+    redirect("/admin")
+}
+
+#[derive(Deserialize)]
+pub struct QuickDraftForm { #[serde(default)] csrf: String, title: String,
+    #[serde(default)] content: String }
+pub async fn quick_draft(State(state): State<AppState>, headers: HeaderMap, Form(f): Form<QuickDraftForm>) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    let title = f.title.trim();
+    if title.is_empty() || title.chars().count() > 300 {
+        return forbidden("Give the draft a title (max 300 characters).");
+    }
+    let id = {
+        let c = state.db();
+        let slug = db::unique_slug(&c, &db::slugify(title), 0);
+        let body = format!("<p>{}</p>", esc(f.content.trim()));
+        if c.execute("INSERT INTO posts(slug,title,content,kind,status,author_id) VALUES(?1,?2,?3,'post','draft',?4)",
+            rusqlite::params![slug, title, body, s.user.id]).is_err() {
+            return forbidden("Could not save the draft.");
+        }
+        c.last_insert_rowid()
+    };
+    redirect(&format!("/admin/posts/{id}/edit"))
 }
 
 // ---------- posts / pages ----------
@@ -269,6 +426,16 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
         .unwrap_or_else(|_| "[]".into());
     let media_options: String = media.iter().map(|(file, name)| format!(
         r#"<option value="/uploads/{}">{}</option>"#, esc(file), esc(name))).collect();
+    let featured = p.map(|p| p.featured_image.clone()).unwrap_or_default();
+    let featured_options: String = media.iter().map(|(file, name)| {
+        let url = format!("/uploads/{file}");
+        format!(r#"<option value="{}"{}>{}</option>"#, esc(&url),
+            if url == featured { " selected" } else { "" }, esc(name))
+    }).collect();
+    let featured_preview = if featured.is_empty() { String::new() } else {
+        format!(r#"<p><img src="{}" alt="Featured image preview" style="max-width:320px;border-radius:12px"></p>"#, esc(&featured))
+    };
+    let comments_checked = if p.map(|p| p.comments_open).unwrap_or(kind != "page") { " checked" } else { "" };
     format!(r#"<h1>{heading}</h1><div class="card">
       <form method="post" action="{action}">
       <input type="hidden" name="csrf" value="{}"><input type="hidden" name="kind" value="{kind}">
@@ -290,7 +457,7 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
           <button class="btn ghost" type="button" id="add-block">+ Add</button>
           <button class="btn ghost" type="button" id="toggle-raw">Raw HTML</button>
         </div>
-        <p class="muted">Blocks are stored as structured JSON; rendered HTML is cached and sanitized. Move blocks with ↑ ↓ buttons (keyboard friendly).</p>
+        <p class="muted">Move blocks with ↑ ↓ buttons (keyboard friendly).</p>
       </div>
       <div id="raw-wrap">
         <label>Raw HTML <span class="muted">(fallback editor; used when JavaScript is off)</span></label>
@@ -299,6 +466,10 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
       </div>
       <select id="media-options" hidden aria-hidden="true"><option value="">Choose from media library…</option>{}</select>
       <script src="/admin-editor.js"></script>
+      <label>Featured image</label>
+      <select name="featured_image"><option value="">— none —</option>{featured_options}</select>
+      {featured_preview}
+      <label><input type="checkbox" name="comments_open" value="1"{comments_checked}> Allow comments</label>
       <label>Status</label><select name="status">
         <option value="publish"{}>Publish</option><option value="draft"{}>Draft</option></select>
       <label>Categories <span class="muted">(comma separated)</span></label>
@@ -380,6 +551,8 @@ pub struct PostForm {
     #[serde(default)] blocks_json: Option<String>,
     #[serde(default)] lang: Option<String>,
     #[serde(default)] translation_group: Option<String>,
+    #[serde(default)] featured_image: Option<String>,
+    #[serde(default)] comments_open: Option<String>,
 }
 fn clean_lang_group(f: &PostForm, existing: Option<&Post>) -> Result<(String, String), Response> {
     let lang = f.lang.as_deref().map(|v| v.trim().to_string())
@@ -449,6 +622,21 @@ pub fn parse_meta(raw: &str) -> Result<std::collections::BTreeMap<String, String
     }
     Ok(out)
 }
+fn clean_featured(f: &PostForm, existing: Option<&Post>) -> Result<String, Response> {
+    match &f.featured_image {
+        None => Ok(existing.map(|p| p.featured_image.clone()).unwrap_or_default()),
+        Some(v) => {
+            let v = v.trim();
+            if v.is_empty() { return Ok(String::new()); }
+            let ok = (v.starts_with("/uploads/") && !v.contains("..")
+                && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c,'/'|'-'|'_'|'.')))
+                || ((v.starts_with("https://") || v.starts_with("http://"))
+                    && v.len() <= 500 && !v.chars().any(|c| c.is_whitespace() || c.is_control()
+                        || matches!(c,'"'|'\''|'<'|'>')));
+            if ok { Ok(v.to_string()) } else { Err(forbidden("Featured image must be a media-library image or an http(s) URL.")) }
+        }
+    }
+}
 fn clean_status(s: &str) -> &'static str { if s == "draft" { "draft" } else { "publish" } }
 
 fn validate_post(f: &PostForm) -> Result<(), Response> {
@@ -486,10 +674,12 @@ pub async fn create_post(State(state): State<AppState>, headers: HeaderMap, Form
         let slug = db::unique_slug(&c, &base, 0);
         let (content_html, blocks_json) = resolve_content(&f, None);
         let (lang, group) = match clean_lang_group(&f, None) { Ok(v) => v, Err(r) => return r };
-        if c.execute("INSERT INTO posts(slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description,blocks_json,lang,translation_group) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+        let featured = match clean_featured(&f, None) { Ok(v) => v, Err(r) => return r };
+        let comments_open = if f.featured_image.is_some() { f.comments_open.is_some() } else { kind != "page" } as i64;
+        if c.execute("INSERT INTO posts(slug,title,content,kind,status,author_id,publish_at,seo_title,seo_description,blocks_json,lang,translation_group,featured_image,comments_open) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                   rusqlite::params![slug, f.title.trim(), content_html, kind, clean_status(&f.status), s.user.id, publish_at,
                       f.seo_title.as_deref().unwrap_or("").trim(),
-                      f.seo_description.as_deref().unwrap_or("").trim(), blocks_json, lang, group]).is_err() {
+                      f.seo_description.as_deref().unwrap_or("").trim(), blocks_json, lang, group, featured, comments_open]).is_err() {
             return forbidden("Could not save the post.");
         }
         let id = c.last_insert_rowid();
@@ -560,8 +750,14 @@ pub async fn update_post(State(state): State<AppState>, headers: HeaderMap, Path
         let new_seo_desc = f.seo_description.as_deref().map(|v| v.trim().to_string())
             .unwrap_or_else(|| existing.seo_description.clone());
         let (lang, group) = match clean_lang_group(&f, Some(&existing)) { Ok(v) => v, Err(r) => return r };
-        if c.execute("UPDATE posts SET slug=?1,title=?2,content=?3,status=?4,publish_at=?5,seo_title=?6,seo_description=?7,blocks_json=?8,lang=?9,translation_group=?10,updated_at=datetime('now') WHERE id=?11",
-                  rusqlite::params![slug, new_title, new_content, new_status, new_publish, new_seo_title, new_seo_desc, new_blocks, lang, group, id]).is_err() {
+        let featured = match clean_featured(&f, Some(&existing)) { Ok(v) => v, Err(r) => return r };
+        // Checkbox absent in a full editor submit = off; but API-ish submits
+        // without featured_image field keep existing comments setting.
+        let comments_open = if f.featured_image.is_some() {
+            f.comments_open.is_some() as i64
+        } else { existing.comments_open as i64 };
+        if c.execute("UPDATE posts SET slug=?1,title=?2,content=?3,status=?4,publish_at=?5,seo_title=?6,seo_description=?7,blocks_json=?8,lang=?9,translation_group=?10,featured_image=?11,comments_open=?12,updated_at=datetime('now') WHERE id=?13",
+                  rusqlite::params![slug, new_title, new_content, new_status, new_publish, new_seo_title, new_seo_desc, new_blocks, lang, group, featured, comments_open, id]).is_err() {
             return forbidden("Could not save the post.");
         }
         db::assign_terms(&c, id, &f.categories, &f.tags);
@@ -616,7 +812,7 @@ fn terms_page(state: &AppState, headers: &HeaderMap, table: &str, label: &str) -
              <input type="hidden" name="csrf" value="{}">
              <label>New {}</label><input name="name" required placeholder="Name">
              <button class="btn" type="submit">Add</button></form></div>"#,
-        s.csrf, label.trim_end_matches('s').to_lowercase()) } else { String::new() };
+        s.csrf, if label == "Categories" { "category".to_string() } else { "tag".to_string() }) } else { String::new() };
     layout(label, Some(&s.user), &s.csrf, &format!(
         r#"<h1>{label}</h1>{add_form}
            <div class="card"><table><tr><th>Name</th><th>Slug</th><th></th></tr>{rows}</table></div>"#)).into_response()
@@ -1011,7 +1207,7 @@ pub fn valid_menu_url(url: &str) -> bool {
 
 pub async fn menus_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let s = match require_menu_manager(&state, &headers) { Ok(s) => s, Err(r) => return r };
-    let (menus, items, posts) = {
+    let (menus, items, posts, cats, tags) = {
         let c = state.db();
         let mut st = c.prepare("SELECT id,name,is_primary FROM menus ORDER BY id").unwrap();
         let menus: Vec<(i64, String, i64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -1026,8 +1222,13 @@ pub async fn menus_page(State(state): State<AppState>, headers: HeaderMap) -> Re
                                      r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
               .unwrap().filter_map(|x| x.ok()).collect();
         let posts = db::list_posts(&c, false);
-        (menus, items, posts)
+        let cats = db::list_terms(&c, "category");
+        let tags = db::list_terms(&c, "tag");
+        (menus, items, posts, cats, tags)
     };
+    let term_options: String =
+        cats.iter().map(|(slug,name,n)| format!(r#"<option value="/category/{slug}">Category: {} ({n})</option>"#, esc(name))).collect::<String>()
+        + &tags.iter().map(|(slug,name,n)| format!(r#"<option value="/tag/{slug}">Tag: {} ({n})</option>"#, esc(name))).collect::<String>();
     let post_options: String = posts.iter().map(|p| format!(
         r#"<option value="{}">{} ({}, {})</option>"#,
         p.id, esc(&p.title), esc(&p.kind), esc(&p.status))).collect();
@@ -1060,6 +1261,8 @@ pub async fn menus_page(State(state): State<AppState>, headers: HeaderMap) -> Re
               <label>Label <span class="muted">(blank = post title)</span></label><input name="label">
               <label>Link to post/page/entry</label>
               <select name="post_id"><option value="">— custom URL below —</option>{post_options}</select>
+              <label>Or link to a category / tag archive</label>
+              <select name="term_url"><option value="">— none —</option>{term_options}</select>
               <label>Custom URL <span class="muted">(/path, https://…, mailto:…)</span></label>
               <input name="url" placeholder="/about">
               <label>Order</label><input name="position" type="number" value="0">
@@ -1112,6 +1315,7 @@ pub async fn delete_menu(State(state): State<AppState>, headers: HeaderMap, Path
 pub struct MenuItemForm {
     #[serde(default)] csrf: String, label: String, url: String,
     #[serde(default)] post_id: String, #[serde(default)] position: String,
+    #[serde(default)] term_url: String,
 }
 
 pub async fn create_menu_item(State(state): State<AppState>, headers: HeaderMap, Path(menu_id): Path<i64>, Form(f): Form<MenuItemForm>) -> Response {
@@ -1129,7 +1333,20 @@ pub async fn create_menu_item(State(state): State<AppState>, headers: HeaderMap,
     }
     let post_id: Option<i64> = if f.post_id.trim().is_empty() { None }
         else { match f.post_id.trim().parse::<i64>() { Ok(v) => Some(v), Err(_) => return forbidden("Invalid post selection.") } };
-    let url = f.url.trim();
+    let term_url = f.term_url.trim();
+    let url_owned;
+    let url = if !term_url.is_empty() {
+        // Only real category/tag archives from the picker.
+        let valid = ["/category/", "/tag/"].iter().any(|pre| term_url.starts_with(pre))
+            && term_url.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c,'/'|'-'));
+        if !valid { return forbidden("Invalid category/tag selection."); }
+        let (tax, slug) = if let Some(x) = term_url.strip_prefix("/category/") {
+            ("category", x) } else { ("tag", term_url.strip_prefix("/tag/").unwrap()) };
+        if db::term_archive(&c, tax, slug).is_none() {
+            return forbidden("That category/tag does not exist.");
+        }
+        url_owned = term_url.to_string(); &url_owned
+    } else { f.url.trim() };
     match post_id {
         Some(pid) => {
             if db::get_post(&c, pid).is_none() {
@@ -1139,7 +1356,11 @@ pub async fn create_menu_item(State(state): State<AppState>, headers: HeaderMap,
                       rusqlite::params![menu_id, label, pid, position]).ok();
         }
         None => {
-            if label.is_empty() { return forbidden("Custom-URL items need a label."); }
+            if label.is_empty() && term_url.is_empty() { return forbidden("Custom-URL items need a label."); }
+            let label = if label.is_empty() {
+                url.rsplit('/').next().unwrap_or("").replace('-', " ")
+            } else { label.to_string() };
+            let label = &label;
             if !valid_menu_url(url) {
                 return forbidden("URL must be a /path, https://…, http://…, mailto:… or tel:… link.");
             }

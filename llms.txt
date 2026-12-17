@@ -4,7 +4,7 @@
 > agents (scoped keys, confirm-to-publish). Not affiliated with WordPress or Automattic.
 
 ## Docs
-- [Install](docs/install.md): install script, source build, Docker — prebuilt releases not published yet
+- [Install](docs/install.md): install script (prebuilt releases published, first v0.10.0), source build, Docker; run `rustywp` then open 127.0.0.1:8080/admin
 - [For WordPress developers](docs/wordpress-developers.md): WP concept -> RustyWP map (hooks/filters, themes, plugins, CPT, wp-json)
 - [Getting started](docs/getting-started.md): run core, first admin, first five minutes
 - [Content model](docs/content-model.md): entries, custom types, visibility rule, roles, forms/SEO
