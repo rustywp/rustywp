@@ -14,6 +14,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: core
+      - name: Build example plugin (tests use it)
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build --release --target wasm32-unknown-unknown --manifest-path core/examples/hello-rusty/Cargo.toml
+          cp core/examples/hello-rusty/target/wasm32-unknown-unknown/release/hello_rusty.wasm core/examples/hello-rusty/plugin.wasm
       - name: Tests
         working-directory: core
         run: cargo test
