@@ -133,7 +133,7 @@ pub fn slugify(s: &str) -> String {
 const RESERVED_SLUGS: &[&str] = &["admin","up","uploads","wp-json","admin.js","favicon.ico",
     "search","type","menus","comments","types","login","logout","api","feed",
     "categories","tags","media","users","settings","posts","pages","robots.txt","sitemap.xml",
-    "themes","customizer","theme-assets","plugins","forms","redirects","import","backup","sitemap","robots"];
+    "themes","customizer","theme-assets","plugins","forms","redirects","import","backup","sitemap","robots","mcp","api-keys"];
 
 /// Slugs a custom post type may never take (routes + built-in kinds).
 pub fn is_reserved_slug(slug: &str) -> bool {
@@ -249,6 +249,20 @@ pub fn migrate(c: &Connection) {
            created_at TEXT NOT NULL DEFAULT (datetime('now')));
          CREATE INDEX IF NOT EXISTS idx_submissions_form
            ON form_submissions(form_id, submitter_key, created_at);
+         CREATE TABLE IF NOT EXISTS api_keys(
+           id INTEGER PRIMARY KEY, name TEXT NOT NULL, prefix TEXT NOT NULL,
+           key_hash TEXT UNIQUE NOT NULL, scope TEXT NOT NULL DEFAULT 'read'
+             CHECK(scope IN ('read','write')),
+           created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+           created_at TEXT NOT NULL DEFAULT (datetime('now')),
+           last_used_at TEXT, revoked_at TEXT);
+         CREATE TABLE IF NOT EXISTS mcp_audit(
+           id INTEGER PRIMARY KEY,
+           key_id INTEGER REFERENCES api_keys(id) ON DELETE SET NULL,
+           method TEXT NOT NULL DEFAULT '', tool TEXT NOT NULL DEFAULT '',
+           ok INTEGER NOT NULL DEFAULT 1, detail TEXT NOT NULL DEFAULT '',
+           created_at TEXT NOT NULL DEFAULT (datetime('now')));
+         CREATE INDEX IF NOT EXISTS idx_mcp_audit_key ON mcp_audit(key_id, created_at);
          CREATE TABLE IF NOT EXISTS revisions(
            id INTEGER PRIMARY KEY,
            post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,

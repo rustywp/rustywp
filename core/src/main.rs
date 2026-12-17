@@ -5,11 +5,13 @@
 //! Chunk 4: WASM plugins (wasmtime sandbox, manifest permissions, hooks).
 //! Chunk 5: WXR import, SEO (meta/canonical/OG/sitemap/robots/redirects/
 //! breadcrumbs), built-in forms, full-site backup/restore.
+//! Chunk 6: MCP server (/mcp, API keys) + developer docs + AI skills.
 //! Single binary, SQLite.
 //! This is the target the WP2Rust converter converts INTO.
 //! Modules: db (schema/state), auth (argon2 + sessions), admin (UI),
 //! theme (minijinja templates, autoescaping on).
 mod admin;
+mod mcp;
 mod backup;
 mod tools;
 mod wxr;
@@ -458,6 +460,9 @@ fn router(state: AppState) -> Router {
         .route("/admin/backup", get(tools::backup_page))
         .route("/admin/backup/export", post(tools::backup_export))
         .route("/admin/backup/restore", post(tools::backup_restore))
+        .route("/admin/api-keys", get(admin::api_keys_page).post(admin::create_api_key))
+        .route("/admin/api-keys/{id}/revoke", post(admin::revoke_api_key))
+        .route("/mcp", post(mcp::mcp_endpoint).get(mcp::mcp_get))
         .route("/theme-assets/{*rel}", get(theme_assets))
         .fallback(fallback)
         // Public slug routes last so they never shadow /admin, /search, etc.

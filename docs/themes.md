@@ -1,0 +1,78 @@
+# Themes guide
+
+A theme is a folder — templates only, no code execution:
+
+```
+my-theme/
+  theme.toml          # manifest
+  templates/*.html    # minijinja templates, autoescaping ON
+  style.css           # served at /theme-assets/style.css
+  assets/*            # served at /theme-assets/assets/*
+```
+
+Install by zipping the folder (or its contents) and uploading at
+**Admin → Themes**, or drop the folder into the themes directory
+(`RUSTYWP_THEMES`, default `themes/`). Admin activates; invalid themes are
+listed with their error, never silently used.
+
+## Manifest (`theme.toml`)
+
+```toml
+name = "My Theme"        # required, max 100 chars
+version = "1.0.0"
+author = "You"
+description = "One line."
+# parent = "rusty"       # child theme: override only what you ship
+```
+
+The folder name is the slug (lowercase letters/numbers/`-`/`_`). Slug
+`rusty` is reserved by the built-in theme — make a child of it instead.
+
+## Template hierarchy
+
+Per template name, resolution is **child → parent → built-in Rusty theme**.
+The built-in theme is embedded in the binary and is the final fallback for
+every template, so a deleted/broken active theme never takes the site down.
+
+| Page | Templates tried |
+|---|---|
+| Home | `home.html`, `index.html` |
+| Post | `single.html`, `index.html` |
+| Page | `page.html`, `single.html`, `index.html` |
+| Custom type entry | `single-<kind>.html`, `single.html`, `index.html` |
+| Custom type archive | `archive-<kind>.html`, `archive.html`, `index.html` |
+| Search | `search.html`, `index.html` |
+| Not found | `404.html`, `index.html` |
+
+Partials via `{% include "header.html" %}`: `header`, `footer`, `post-card`,
+`comments`, `breadcrumbs` ship with the built-in theme; override any of
+them in a child theme. Note the hierarchy is per-name: the built-in
+`page.html` beats a child's `single.html` for pages — ship `page.html` too
+if you restyle singles.
+
+## Template context
+
+Always: `site` (`title`, `tagline`, `accent`, `logo`, `footer`, `url`),
+`menu` (list of `{label, url}`), `page_title`.
+Lists (home/archive/search): `posts`, plus `query` (search) or
+`archive_label` (archive).
+Single: `post`, `comments`, `comment_csrf`, `notice`, `seo`
+(`title`, `description`, `canonical`, `type`, `image`), `breadcrumbs`.
+
+`post` fields: `id`, `slug`, `title`, `url`, `kind`, `status`, `categories`,
+`tags`, `excerpt`, `content` (sanitized HTML), `fields` (list of
+`{key, value}`), `meta` (map), `seo_title`, `seo_description`.
+Private `_`-prefixed custom fields never reach templates. Comment author
+email never reaches templates.
+
+## Safety rules for theme authors
+
+- Autoescaping is on; only core-sanitized HTML (post content, comment
+  bodies) is marked safe. Do not add `|safe` to user data.
+- Templates are logic-only (minijinja): no filesystem, no code execution,
+  fuel + recursion limits — a hostile template cannot hang the server.
+- Zip install rejects zip-slip/symlink/script entries and oversize files;
+  no JavaScript files in theme zips yet.
+- Customizer (title/tagline/accent hex/logo/footer) is admin-controlled and
+  re-validated at render; expose it via CSS variables like the built-in
+  theme does.

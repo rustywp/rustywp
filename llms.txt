@@ -1,0 +1,23 @@
+# RustyWP 🦀
+> Your WordPress site, rebuilt in Rust. WordPress-familiar, Rust-native CMS:
+> one binary, SQLite, template themes, sandboxed WASM plugins, MCP for AI
+> agents (draft-only writes). Not affiliated with WordPress or Automattic.
+
+## Docs
+- [Getting started](docs/getting-started.md): run core, first admin, first five minutes
+- [Content model](docs/content-model.md): entries, custom types, visibility rule, roles, forms/SEO
+- [Themes guide](docs/themes.md): theme folders, child themes, hierarchy, template context
+- [Plugins guide](docs/plugins.md): WASM sandbox overview, permissions, install
+- [Plugin SDK](core/docs/plugin-sdk.md): manifest, hooks, host API, guest ABI, build steps
+- [Hooks reference](docs/hooks.md): post_published, comment_submitted, page_render, form_submitted
+- [REST API](docs/rest-api.md): implemented endpoints only (wp-json collections, sitemap, forms, MCP)
+- [MCP + AI agents](docs/mcp-and-ai-agents.md): API keys, scopes, tools, safety model
+- [Migration from WordPress](docs/migration-from-wordpress.md): scanner + WXR import, honest limits
+- [Security model](docs/security-model.md): auth, sanitization, sandbox, agent keys, known limits
+- [Deployment](docs/deployment.md): single binary, env vars, backups, upgrades
+- [Architecture](docs/architecture.md): modules and safety principles
+- [Core spec](docs/core-spec.md): frozen full-CMS specification
+
+## For agents
+- [AGENTS.md](AGENTS.md): conventions and safety rules for building on RustyWP
+- [SKILL.md](SKILL.md): scaffold theme/plugin, use MCP, migrate — step by step

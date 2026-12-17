@@ -3386,3 +3386,332 @@ async fn form_submitted_hook_fires_for_plugins() {
         "SELECT COUNT(*) FROM plugin_logs WHERE slug='form-logger' AND message LIKE '%form hook fired%'")
         >= 1, "form_submitted hook must reach active plugins");
 }
+
+// ---------------- chunk 6: MCP + API keys + docs ----------------
+fn make_key(a: &App, scope: &str) -> String {
+    let c = a.state.db();
+    crate::mcp::create_key(&c, "test agent", scope, ADMIN).unwrap().1
+}
+async fn mcp_raw(a: &App, key: Option<&str>, body: &str)
+    -> (StatusCode, serde_json::Value) {
+    let mut req = Request::builder().method(Method::POST).uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(k) = key {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {k}"));
+    }
+    let res = a.router.clone().oneshot(
+        req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 4 * 1024 * 1024).await.unwrap();
+    let v = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, v)
+}
+async fn mcp_call(a: &App, key: &str, method: &str, params: serde_json::Value)
+    -> (StatusCode, serde_json::Value) {
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": 1,
+        "method": method, "params": params}).to_string();
+    mcp_raw(a, Some(key), &body).await
+}
+async fn mcp_tool(a: &App, key: &str, name: &str, args: serde_json::Value)
+    -> (StatusCode, serde_json::Value) {
+    mcp_call(a, key, "tools/call",
+             serde_json::json!({"name": name, "arguments": args})).await
+}
+fn structured(v: &serde_json::Value) -> serde_json::Value {
+    v["result"]["structuredContent"].clone()
+}
+
+#[tokio::test]
+async fn mcp_requires_valid_key() {
+    let a = app();
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    // No key, bad key, garbage key: all 401, no anonymous access.
+    assert_eq!(mcp_raw(&a, None, body).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(mcp_raw(&a, Some("rwp_notarealkeynotarealkey"), body).await.0,
+               StatusCode::UNAUTHORIZED);
+    assert_eq!(mcp_raw(&a, Some("x"), body).await.0, StatusCode::UNAUTHORIZED);
+    // Revoked key stops working immediately.
+    let key = make_key(&a, "read");
+    assert_eq!(mcp_raw(&a, Some(&key), body).await.0, StatusCode::OK);
+    { let c = a.state.db();
+      c.execute("UPDATE api_keys SET revoked_at=datetime('now')", []).unwrap(); }
+    assert_eq!(mcp_raw(&a, Some(&key), body).await.0, StatusCode::UNAUTHORIZED);
+    // GET is not supported (no SSE).
+    assert_eq!(get(&a, "/mcp", None).await.0, StatusCode::METHOD_NOT_ALLOWED);
+    // Failed auth is audit-logged without a key id.
+    assert!(db_count(&a, "SELECT COUNT(*) FROM mcp_audit WHERE key_id IS NULL AND ok=0") >= 3);
+    // Plaintext key is never stored.
+    let stored: String = a.state.db().query_row(
+        "SELECT key_hash FROM api_keys LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert_ne!(stored, key);
+    assert_eq!(stored.len(), 64);
+}
+
+#[tokio::test]
+async fn mcp_jsonrpc_protocol_and_errors() {
+    let a = app();
+    let key = make_key(&a, "read");
+    let (st, v) = mcp_call(&a, &key, "initialize",
+        serde_json::json!({"protocolVersion": "2025-03-26"})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["result"]["serverInfo"]["name"], "rustywp-core");
+    assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
+    let (_, v) = mcp_call(&a, &key, "tools/list", serde_json::json!({})).await;
+    let names: Vec<&str> = v["result"]["tools"].as_array().unwrap()
+        .iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(names, ["list_posts", "get_post", "search",
+                       "list_media", "site_info", "create_draft"]);
+    for t in v["result"]["tools"].as_array().unwrap() {
+        assert!(t["inputSchema"]["type"] == "object", "schema for {}", t["name"]);
+    }
+    // Parse error, invalid request, unknown method, unknown tool.
+    let (st, v) = mcp_raw(&a, Some(&key), "not json").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], -32700);
+    let (st, v) = mcp_raw(&a, Some(&key), r#"{"id":1,"method":"ping"}"#).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], -32600);
+    let (_, v) = mcp_call(&a, &key, "no/such", serde_json::json!({})).await;
+    assert_eq!(v["error"]["code"], -32601);
+    let (_, v) = mcp_tool(&a, &key, "delete_everything", serde_json::json!({})).await;
+    assert_eq!(v["error"]["code"], -32602);
+    // Notification (no id) -> 202, empty.
+    let (st, _) = mcp_raw(&a, Some(&key),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    // Oversize body -> 413.
+    let big = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"ping","pad":"{}"}}"#,
+                      "x".repeat(300_000));
+    assert_eq!(mcp_raw(&a, Some(&key), &big).await.0,
+               StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn mcp_read_tools_never_leak_drafts() {
+    let a = app();
+    { let c = a.state.db();
+      c.execute("INSERT INTO posts(slug,title,content,kind,status,publish_at)
+                 VALUES('future','Future Post','<p>x</p>','post','publish',datetime('now','+1 day'))",
+                []).unwrap();
+      db::set_meta(&c, 1, &[("_secret".into(), "nope".into()),
+                            ("public_field".into(), "yes".into())]
+                   .into_iter().collect());
+      c.execute("INSERT INTO media(filename,original_name,mime,size)
+                 VALUES('pic.png','pic.png','image/png',123)", []).unwrap(); }
+    let key = make_key(&a, "read");
+    let (_, v) = mcp_tool(&a, &key, "list_posts", serde_json::json!({})).await;
+    let posts = structured(&v)["posts"].as_array().unwrap().clone();
+    let slugs: Vec<&str> = posts.iter().filter_map(|p| p["slug"].as_str()).collect();
+    assert!(slugs.contains(&"hello") && slugs.contains(&"about"));
+    assert!(!slugs.contains(&"secret-draft") && !slugs.contains(&"future"));
+    let (_, v) = mcp_tool(&a, &key, "list_posts",
+        serde_json::json!({"kind": "page"})).await;
+    assert_eq!(structured(&v)["posts"].as_array().unwrap().len(), 1);
+    let (_, v) = mcp_tool(&a, &key, "list_posts",
+        serde_json::json!({"kind": "nope"})).await;
+    assert_eq!(v["result"]["isError"], true);
+    // get_post: visible ok (private meta stripped), draft == missing.
+    let (_, v) = mcp_tool(&a, &key, "get_post",
+        serde_json::json!({"slug": "hello"})).await;
+    let p = structured(&v);
+    assert_eq!(p["title"], "Hello World");
+    assert!(p["content"].as_str().unwrap().contains("Body"));
+    assert_eq!(p["meta"]["public_field"], "yes");
+    assert!(p["meta"].get("_secret").is_none(), "private meta must not leak");
+    for args in [serde_json::json!({"slug": "secret-draft"}),
+                 serde_json::json!({"slug": "future"}),
+                 serde_json::json!({"id": 2}),
+                 serde_json::json!({"slug": "missing"})] {
+        let (_, v) = mcp_tool(&a, &key, "get_post", args).await;
+        assert_eq!(v["result"]["isError"], true);
+        assert!(v["result"]["content"][0]["text"].as_str().unwrap()
+            .contains("not found"));
+    }
+    let (_, v) = mcp_tool(&a, &key, "search",
+        serde_json::json!({"query": "Draft"})).await;
+    assert_eq!(structured(&v)["posts"].as_array().unwrap().len(), 0);
+    let (_, v) = mcp_tool(&a, &key, "search",
+        serde_json::json!({"query": "Hello"})).await;
+    assert_eq!(structured(&v)["posts"].as_array().unwrap().len(), 1);
+    let (_, v) = mcp_tool(&a, &key, "list_media", serde_json::json!({})).await;
+    assert_eq!(structured(&v)["media"][0]["url"], "/uploads/pic.png");
+    let (_, v) = mcp_tool(&a, &key, "site_info", serde_json::json!({})).await;
+    let info = structured(&v);
+    assert_eq!(info["title"], "Test Site");
+    assert_eq!(info["visible_entries"], 3);
+    // Audit log recorded the calls against the key.
+    assert!(db_count(&a, "SELECT COUNT(*) FROM mcp_audit WHERE tool='get_post'") >= 5);
+}
+
+#[tokio::test]
+async fn mcp_create_draft_scope_and_safety() {
+    let a = app();
+    let read_key = make_key(&a, "read");
+    let (_, v) = mcp_tool(&a, &read_key, "create_draft",
+        serde_json::json!({"title": "Sneaky"})).await;
+    assert_eq!(v["error"]["code"], -32003, "read scope cannot write");
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE title='Sneaky'"), 0);
+
+    let write_key = make_key(&a, "write");
+    let (_, v) = mcp_tool(&a, &write_key, "create_draft", serde_json::json!({
+        "title": "Agent Draft <script>alert(1)</script>",
+        "content": "<p onclick=\"x()\">hi</p><script>alert(2)</script>",
+        "categories": ["News"], "tags": ["ai"]})).await;
+    let created = structured(&v);
+    assert_eq!(created["status"], "draft");
+    let slug = created["slug"].as_str().unwrap().to_string();
+    // Draft is not public anywhere.
+    assert_eq!(get(&a, &format!("/{slug}"), None).await.0, StatusCode::NOT_FOUND);
+    let (_, _, home) = get(&a, "/", None).await;
+    assert!(!home.contains("Agent Draft"));
+    // Stored content sanitized; author is the key creator.
+    let (content, author): (String, Option<i64>) = a.state.db().query_row(
+        "SELECT content,author_id FROM posts WHERE slug=?1", [&slug],
+        |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert!(!content.contains("<script") && !content.contains("onclick"));
+    assert_eq!(author, Some(ADMIN));
+    assert_eq!(db_count(&a,
+        "SELECT COUNT(*) FROM post_categories pc JOIN categories c ON c.id=pc.category_id
+         JOIN posts p ON p.id=pc.post_id WHERE c.name='News' AND p.slug LIKE 'agent-draft%'"), 1);
+    // Validation: empty title, unknown kind, oversize content.
+    for args in [serde_json::json!({"title": "  "}),
+                 serde_json::json!({"title": "x", "kind": "nope"}),
+                 serde_json::json!({"title": "x", "content": "y".repeat(200_001)})] {
+        let (_, v) = mcp_tool(&a, &write_key, "create_draft", args).await;
+        assert_eq!(v["result"]["isError"], true);
+    }
+    // No status arg can smuggle a publish.
+    let (_, v) = mcp_tool(&a, &write_key, "create_draft", serde_json::json!({
+        "title": "Publish Me", "status": "publish",
+        "publish_at": "2020-01-01"})).await;
+    assert_eq!(structured(&v)["status"], "draft");
+    assert_eq!(db_count(&a,
+        "SELECT COUNT(*) FROM posts WHERE title='Publish Me' AND status='draft'"), 1);
+}
+
+#[tokio::test]
+async fn mcp_injection_args_are_inert() {
+    let a = app();
+    let key = make_key(&a, "write");
+    let (_, v) = mcp_tool(&a, &key, "search",
+        serde_json::json!({"query": "' OR '1'='1"})).await;
+    assert_eq!(structured(&v)["posts"].as_array().unwrap().len(), 0);
+    let (_, v) = mcp_tool(&a, &key, "get_post",
+        serde_json::json!({"slug": "hello'; DROP TABLE posts;--"})).await;
+    assert_eq!(v["result"]["isError"], true);
+    let (_, v) = mcp_tool(&a, &key, "create_draft", serde_json::json!({
+        "title": "Robert'); DROP TABLE posts;--"})).await;
+    assert_eq!(structured(&v)["status"], "draft");
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM users"), 4);
+    assert!(db_count(&a, "SELECT COUNT(*) FROM posts") >= 7);
+}
+
+#[tokio::test]
+async fn mcp_rate_limit_per_key() {
+    let a = app();
+    let key = make_key(&a, "read");
+    { let c = a.state.db();
+      let id: i64 = c.query_row("SELECT id FROM api_keys LIMIT 1", [],
+                                |r| r.get(0)).unwrap();
+      for _ in 0..crate::mcp::RATE_LIMIT_PER_MIN {
+          c.execute("INSERT INTO mcp_audit(key_id,method,ok) VALUES(?1,'ping',1)",
+                    [id]).unwrap();
+      } }
+    let (st, v) = mcp_call(&a, &key, "ping", serde_json::json!({})).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    assert!(v["error"]["message"].as_str().unwrap().contains("rate limit"));
+    // A different key is unaffected.
+    let other = make_key(&a, "read");
+    assert_eq!(mcp_call(&a, &other, "ping", serde_json::json!({})).await.0,
+               StatusCode::OK);
+}
+
+#[tokio::test]
+async fn admin_api_keys_ui_role_csrf_and_revoke() {
+    let a = app();
+    for user in [EDITOR, AUTHOR] {
+        let (cookie, csrf) = session(&a, user);
+        assert_eq!(get(&a, "/admin/api-keys", Some(&cookie)).await.0,
+                   StatusCode::FORBIDDEN);
+        let body = form(&[("csrf", &csrf), ("name", "x"), ("scope", "write")]);
+        assert_eq!(post_form(&a, "/admin/api-keys", Some(&cookie), body).await.0,
+                   StatusCode::FORBIDDEN);
+    }
+    assert_eq!(get(&a, "/admin/api-keys", None).await.0, StatusCode::SEE_OTHER);
+    let (cookie, csrf) = session(&a, ADMIN);
+    // Missing CSRF: no key created.
+    let body = form(&[("name", "nope"), ("scope", "read")]);
+    assert_eq!(post_form(&a, "/admin/api-keys", Some(&cookie), body).await.0,
+               StatusCode::FORBIDDEN);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM api_keys"), 0);
+    // Create: plaintext shown once, name escaped, scope validated.
+    let body = form(&[("csrf", &csrf),
+                      ("name", "<script>alert(1)</script> agent"),
+                      ("scope", "write")]);
+    let (st, _, page) = post_form(&a, "/admin/api-keys", Some(&cookie), body).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(page.contains("Copy your key now"));
+    assert!(!page.contains("<script>alert"), "key name must be escaped");
+    let plain = page.split("rwp_").nth(1).unwrap()
+        .split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap();
+    let plain = format!("rwp_{plain}");
+    assert_eq!(mcp_raw(&a, Some(&plain),
+        r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await.0, StatusCode::OK);
+    // Listing never shows the plaintext again.
+    let (_, _, page) = get(&a, "/admin/api-keys", Some(&cookie)).await;
+    assert!(!page.contains(&plain), "plaintext must be shown once only");
+    assert!(page.contains("Recent MCP activity"));
+    // Bad scope rejected.
+    let body = form(&[("csrf", &csrf), ("name", "x"), ("scope", "admin")]);
+    assert_eq!(post_form(&a, "/admin/api-keys", Some(&cookie), body).await.0,
+               StatusCode::FORBIDDEN);
+    // Revoke via UI kills the key.
+    let id: i64 = a.state.db().query_row(
+        "SELECT id FROM api_keys LIMIT 1", [], |r| r.get(0)).unwrap();
+    let body = form(&[("csrf", &csrf)]);
+    assert_eq!(post_form(&a, &format!("/admin/api-keys/{id}/revoke"),
+                         Some(&cookie), body).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(mcp_raw(&a, Some(&plain),
+        r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await.0,
+        StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn docs_exist_and_endpoints_are_real() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
+        .to_path_buf();
+    for f in ["AGENTS.md", "SKILL.md", "llms.txt",
+              "docs/getting-started.md", "docs/content-model.md",
+              "docs/themes.md", "docs/plugins.md", "docs/rest-api.md",
+              "docs/hooks.md", "docs/migration-from-wordpress.md",
+              "docs/security-model.md", "docs/deployment.md",
+              "docs/architecture.md", "docs/mcp-and-ai-agents.md",
+              "core/docs/plugin-sdk.md"] {
+        assert!(root.join(f).exists(), "missing doc {f}");
+    }
+    // Every llms.txt link target exists.
+    let llms = std::fs::read_to_string(root.join("llms.txt")).unwrap();
+    for part in llms.split("](").skip(1) {
+        let target = part.split(')').next().unwrap();
+        assert!(root.join(target).exists(), "llms.txt dead link {target}");
+    }
+    // Documented public endpoints must exist as routes in main.rs.
+    let main_rs = std::fs::read_to_string(root.join("core/src/main.rs")).unwrap();
+    let routes: Vec<String> = main_rs.split(".route(\"").skip(1)
+        .filter_map(|p| p.split('"').next().map(|s| s.to_string())).collect();
+    let rest = std::fs::read_to_string(root.join("docs/rest-api.md")).unwrap();
+    for endpoint in ["/wp-json/wp/v2/posts", "/wp-json/wp/v2/pages",
+                     "/sitemap.xml", "/robots.txt", "/up", "/search",
+                     "/mcp", "/admin/api-keys"] {
+        assert!(rest.contains(endpoint), "rest-api.md must document {endpoint}");
+        let route_ok = routes.iter().any(|r| r == endpoint
+            || (endpoint.starts_with("/wp-json/wp/v2/")
+                && r == "/wp-json/wp/v2/{kind}"));
+        assert!(route_ok, "documented endpoint {endpoint} has no route");
+    }
+    // Agent files must teach the safety rules, not just exist.
+    let agents = std::fs::read_to_string(root.join("AGENTS.md")).unwrap();
+    assert!(agents.contains("create_draft") && agents.contains("VISIBLE"));
+    let skill = std::fs::read_to_string(root.join("SKILL.md")).unwrap();
+    assert!(skill.contains("name: rustywp") && skill.contains("/mcp"));
+}
