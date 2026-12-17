@@ -356,7 +356,10 @@ pub fn excerpt(content: &str) -> String {
 /// Post as template data. Title/categories/tags/fields are plain strings
 /// (autoescaped); content is ammonia-sanitized HTML, marked safe so
 /// formatting renders. Private (_-prefixed) fields never reach templates.
-pub fn post_value(p: &Post) -> Value {
+pub fn post_value(p: &Post) -> Value { post_value_excerpt(p, None) }
+
+/// post_value with a pre-filtered excerpt (the `excerpt` filter, chunk 7b).
+pub fn post_value_excerpt(p: &Post, excerpt_override: Option<String>) -> Value {
     let fields: Vec<Value> = p.meta.iter()
         .filter(|(k, _)| !k.starts_with('_'))
         .map(|(k, v)| context! { key => k.clone(), value => v.clone() })
@@ -373,7 +376,7 @@ pub fn post_value(p: &Post) -> Value {
         status => p.status.clone(),
         categories => p.categories.clone(),
         tags => p.tags.clone(),
-        excerpt => excerpt(&p.content),
+        excerpt => excerpt_override.unwrap_or_else(|| excerpt(&p.content)),
         content => Value::from_safe_string(db::sanitize_html(&p.content)),
         fields => fields,
         meta => meta,
@@ -401,6 +404,22 @@ fn site_context(state: &AppState) -> Value {
     // Menu URLs were scheme-validated on save; re-validate here so a
     // hand-edited DB row can never smuggle javascript: into the header.
     // Validated URLs are marked safe so autoescape does not mangle '/'.
+    // menu_items filter (WP-style): plugins may add/remove/relabel items.
+    // Output is re-validated item by item — bad URLs/labels are dropped,
+    // never trusted. DB lock is already released here.
+    let menu_json: Vec<serde_json::Value> = menu.iter()
+        .map(|(label, url)| serde_json::json!({"label": label, "url": url})).collect();
+    let filtered = crate::plugin::apply_filters(state, "menu_items",
+        serde_json::Value::Array(menu_json), serde_json::json!({}));
+    let menu: Vec<(String, String)> = match filtered {
+        serde_json::Value::Array(items) => items.into_iter().take(50).filter_map(|item| {
+            let label = item.get("label")?.as_str()?.trim().to_string();
+            let url = item.get("url")?.as_str()?.trim().to_string();
+            if label.is_empty() || label.chars().count() > 200 { return None; }
+            Some((label, url))
+        }).collect(),
+        _ => menu,
+    };
     let menu: Vec<Value> = menu.into_iter()
         .filter(|(_, url)| crate::admin::valid_menu_url(url))
         .map(|(label, url)| context! {

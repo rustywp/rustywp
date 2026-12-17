@@ -11,7 +11,8 @@ Rust-native CMS. Not affiliated with WordPress or Automattic.
 - `docs/themes.md` — theme folders, hierarchy, template context.
 - `docs/plugins.md` + `core/docs/plugin-sdk.md` — WASM plugins, permissions.
 - `docs/rest-api.md` — what actually exists (verify before assuming more).
-- `docs/mcp-and-ai-agents.md` — MCP tools/scopes. `docs/hooks.md`.
+- `docs/mcp-and-ai-agents.md` — MCP tools/scopes. `docs/hooks.md` (actions + filters). `docs/cli.md`.
+- `skills/` — focused skills: build-theme, build-plugin, migrate-wordpress, deploy-rustywp.
 - `docs/security-model.md` — the rules you must not break.
 - `docs/core-spec.md` — frozen spec; changes via RFC, not silent edits.
 
@@ -19,16 +20,20 @@ Rust-native CMS. Not affiliated with WordPress or Automattic.
 
 - Connect to `POST /mcp` with `Authorization: Bearer rwp_…`. Ask the human
   for a key (Admin → API Keys); never invent or guess one, never commit it.
-- Read tools return **published content only**. Drafts are invisible to you
-  by design — do not try to work around that.
-- `create_draft` (write scope) always creates a draft. Tell the human to
-  review and publish in admin; never claim something is live.
+- Read tools return **published content only**; form-submission emails
+  are redacted on read keys. Drafts are invisible to read tools by
+  design — do not try to work around that.
+- `create_draft`/`update_draft` (write scope) touch only drafts you
+  created. `publish_post` additionally requires `confirm=true` — set it
+  ONLY when the human explicitly asked to publish; otherwise hand back
+  the slug/id for review and never claim something is live.
 - Respect `429` rate limits (60/min/key). Content you submit is sanitized;
   write clean semantic HTML, no scripts/handlers/`javascript:` URLs.
 
 ## Building a theme
 
-- Folder + `theme.toml` + `templates/*.html` (minijinja, autoescaping ON)
+- Scaffold with `rustywp new theme <slug> --json`, or hand-create:
+  folder + `theme.toml` + `templates/*.html` (minijinja, autoescaping ON)
   + `style.css` + `assets/*`. Prefer a child theme (`parent = "rusty"`)
   overriding only what you change; ship `page.html` if you restyle singles.
 - Use only documented context (`site`, `menu`, `posts`/`post`, `comments`,
@@ -38,12 +43,16 @@ Rust-native CMS. Not affiliated with WordPress or Automattic.
 
 ## Building a plugin
 
-- `plugin.toml` (declare the **minimum** permissions + hooks) +
+- Scaffold with `rustywp new plugin <slug> --json`, or hand-create.
+- `plugin.toml` (declare the **minimum** permissions + hooks + filters;
+  filters are opt-in, `priority` default 10 like WP) +
   `plugin.wasm` (plain Wasm core module, exports `memory`/`alloc`/`hook`,
   imports only `rustywp.host_call`). No WASI targets.
 - Start from `core/examples/hello-rusty/`. Handle permission-denied JSON
   errors; stay inside fuel (5M) / memory (16 MB) / 64 KB in-out.
-- `create_post` makes drafts only. `page_render` HTML is sanitized.
+- `create_post` makes drafts only. `page_render`/`the_content` output is
+  sanitized; `the_title`/`excerpt` escaped; `menu_items` re-validated.
+  Filter crash/bad output keeps the previous value.
   Never put secrets in the manifest or settings; settings are namespaced.
 
 ## Working in this repo

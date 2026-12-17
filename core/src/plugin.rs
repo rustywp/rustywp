@@ -22,6 +22,10 @@ pub const PERMISSIONS: &[&str] = &["read_posts", "write_posts", "read_media",
     "send_email", "http_fetch", "settings"];
 pub const HOOKS: &[&str] = &["post_published", "comment_submitted",
     "page_render", "form_submitted"];
+/// WP-style filters (chunk 7b): declared in the manifest, applied in
+/// priority order, value in -> modified value out. Unlike hooks there is
+/// no "empty = all": a plugin only filters what it explicitly declares.
+pub const FILTERS: &[&str] = &["the_content", "the_title", "excerpt", "menu_items"];
 const MAX_WASM_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_ZIP_BYTES: usize = 10 * 1024 * 1024;
@@ -42,7 +46,12 @@ pub struct Manifest {
     #[serde(default)] pub http_domains: Vec<String>,
     /// Optional allowlist of hooks the plugin handles (empty = all).
     #[serde(default)] pub hooks: Vec<String>,
+    /// Filters this plugin applies (empty = none; must declare to filter).
+    #[serde(default)] pub filters: Vec<String>,
+    /// WP-style priority for filters: lower runs first, default 10.
+    #[serde(default = "default_priority")] pub priority: i64,
 }
+fn default_priority() -> i64 { 10 }
 
 #[derive(Clone, Debug)]
 pub struct PluginInfo {
@@ -95,10 +104,26 @@ pub fn parse_manifest(text: &str, slug: &str) -> Result<Manifest, String> {
             return Err(format!("Duplicate permission '{p}'."));
         }
     }
+    let mut seen_hooks = HashSet::new();
     for h in &m.hooks {
         if !HOOKS.contains(&h.as_str()) {
             return Err(format!("Unknown hook '{h}'. Allowed: {}.", HOOKS.join(", ")));
         }
+        if !seen_hooks.insert(h.clone()) {
+            return Err(format!("Duplicate hook '{h}'."));
+        }
+    }
+    let mut seen_filters = HashSet::new();
+    for f in &m.filters {
+        if !FILTERS.contains(&f.as_str()) {
+            return Err(format!("Unknown filter '{f}'. Allowed: {}.", FILTERS.join(", ")));
+        }
+        if !seen_filters.insert(f.clone()) {
+            return Err(format!("Duplicate filter '{f}'."));
+        }
+    }
+    if !(-1000..=1000).contains(&m.priority) {
+        return Err("priority must be between -1000 and 1000 (default 10).".into());
     }
     let wants_http = m.permissions.iter().any(|p| p == "http_fetch");
     if wants_http && m.http_domains.is_empty() {
@@ -440,6 +465,14 @@ pub fn run_hook(state: &AppState, info: &PluginInfo, hook: &str, payload: &Value
     if !manifest.hooks.is_empty() && !manifest.hooks.iter().any(|h| h == hook) {
         return Ok(None);
     }
+    run_hook_unchecked(state, info, hook, payload)
+}
+
+/// Run without the hooks-allowlist check (filters have their own
+/// declaration check in apply_filters).
+fn run_hook_unchecked(state: &AppState, info: &PluginInfo, hook: &str, payload: &Value)
+    -> Result<Option<String>, String> {
+    let manifest = info.manifest.as_ref().ok_or("plugin is invalid")?;
     let path = state.plugins.join(&info.slug).join("plugin.wasm");
     let bytes = read_small(&path, MAX_WASM_BYTES)?;
     let module = compile_cached(&path, &bytes)?;
@@ -564,6 +597,69 @@ pub fn fire_hook(state: &AppState, hook: &str, payload: Value) -> Vec<(String, S
         }
     }
     outputs
+}
+
+/// Apply a WP-style filter through every active plugin that declared it,
+/// in priority order (lower first, slug breaks ties — deterministic).
+/// The guest receives {"hook":"filter:<name>","payload":{"value":…,
+/// "context":…}} and returns JSON {"value":…} (a bare JSON value of the
+/// same type is also accepted). Crash/timeout/bad JSON/wrong type keeps
+/// the previous value and logs — a filter can never break the page.
+/// Callers sanitize/escape the final value for their surface.
+pub fn apply_filters(state: &AppState, filter: &str, value: Value, context: Value) -> Value {
+    let mut plugins: Vec<PluginInfo> = discover(state).into_iter()
+        .filter(|p| p.active && p.is_valid()
+            && p.manifest.as_ref().is_some_and(|m| m.filters.iter().any(|f| f == filter)))
+        .collect();
+    plugins.sort_by(|a, b| {
+        let pa = a.manifest.as_ref().map(|m| m.priority).unwrap_or(10);
+        let pb = b.manifest.as_ref().map(|m| m.priority).unwrap_or(10);
+        pa.cmp(&pb).then_with(|| a.slug.cmp(&b.slug))
+    });
+    let mut current = value;
+    for info in &plugins {
+        let payload = json!({"value": current, "context": context});
+        match run_hook_unchecked(state, info, &format!("filter:{filter}"), &payload) {
+            Ok(Some(out)) => match parse_filter_output(&out, &current) {
+                Some(next) => current = next,
+                None => log(state, &info.slug, "error",
+                    &format!("filter {filter}: output was not valid JSON of the same type; value kept")),
+            },
+            Ok(None) => {} // plugin declined to modify
+            Err(e) => log(state, &info.slug, "error", &format!("filter {filter}: {e}")),
+        }
+    }
+    current
+}
+
+fn parse_filter_output(out: &str, current: &Value) -> Option<Value> {
+    let parsed: Value = serde_json::from_str(out.trim()).ok()?;
+    let candidate = match &parsed {
+        Value::Object(map) if map.contains_key("value") => map["value"].clone(),
+        other => other.clone(),
+    };
+    // Type must match the incoming value (string stays string, array stays
+    // array) so a buggy plugin cannot corrupt the render context.
+    let same_type = matches!(
+        (current, &candidate),
+        (Value::String(_), Value::String(_))
+            | (Value::Array(_), Value::Array(_))
+            | (Value::Object(_), Value::Object(_))
+            | (Value::Bool(_), Value::Bool(_))
+            | (Value::Number(_), Value::Number(_)));
+    if !same_type { return None; }
+    if let Value::String(s) = &candidate {
+        if s.len() > 200_000 { return None; }
+    }
+    Some(candidate)
+}
+
+/// String convenience wrapper for the_content / the_title / excerpt.
+pub fn apply_string_filter(state: &AppState, filter: &str, value: &str, context: Value) -> String {
+    match apply_filters(state, filter, Value::String(value.to_string()), context) {
+        Value::String(s) => s,
+        _ => value.to_string(),
+    }
 }
 
 /// page_render filter: concatenated, ammonia-sanitized plugin HTML.

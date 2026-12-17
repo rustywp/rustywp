@@ -20,11 +20,16 @@ description = "What it does, in one line."
 permissions = ["settings"]   # read_posts, write_posts, read_media,
                              # send_email, http_fetch, settings
 hooks = ["page_render"]      # optional; omit for every hook
+filters = ["the_title"]      # optional; declare to filter (empty = none)
+priority = 10                # filter order, lower first (WP-style)
 ```
 
 - Hooks: `post_published`, `comment_submitted` (no email in payload),
   `page_render` (return HTML to append; sanitized by core),
-  `form_submitted`. See [hooks.md](hooks.md).
+  `form_submitted`. Filters (WP-style, priority order): `the_content`,
+  `the_title`, `excerpt`, `menu_items`. See [hooks.md](hooks.md).
+- Scaffold one: `rustywp new plugin my-plugin` (working starter with a
+  hook + filter). See [cli.md](cli.md).
 - `write_posts` can only create **drafts** — a human publishes.
 - Settings are namespaced per plugin; `http_fetch` is GET-only to an
   exact-host allowlist with private IPs refused (https not yet);

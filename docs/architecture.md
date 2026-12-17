@@ -28,8 +28,9 @@ Laravel Rust was evaluated and deferred (beta; Axum underneath either way)
 - **Sanitize on save and render**; escape everything else; templates
   autoescape; only core-sanitized HTML is marked safe.
 - **Extension territory stays out of core**: themes are templates, plugins
-  are sandboxed WASM with declared permissions, agents get scoped MCP keys
-  and draft-only writes. A human publishes.
+  are sandboxed WASM with declared permissions + WP-style hooks/filters,
+  agents get scoped MCP keys (own-draft writes; publish needs explicit
+  human confirm).
 - **Never hold the DB lock while rendering/firing hooks** (they lock it
   again — a real deadlock we caught in tests; the warning lives in code).
 - Every chunk ships with broad tests (happy/edge/abuse), clippy clean,
