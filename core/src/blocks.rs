@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 pub const MAX_BLOCKS: usize = 200;
 pub const MAX_BLOCKS_JSON: usize = 512 * 1024;
 const TYPES: &[&str] = &["paragraph", "heading", "image", "list", "quote",
-                         "code", "button", "columns", "form", "gallery"];
+                         "code", "button", "columns", "form", "gallery",
+                         "delimiter", "table"];
 pub const MAX_GALLERY_IMAGES: usize = 24;
 
 fn text_of(b: &Value, key: &str) -> String {
@@ -210,6 +211,7 @@ pub fn sanitize_inline(input: &str) -> String {
         let allowed: Option<&'static str> = match name.as_str() {
             "strong" => Some("strong"), "em" => Some("em"),
             "b" => Some("b"), "i" => Some("i"), "a" => Some("a"),
+            "code" => Some("code"), "mark" => Some("mark"),
             _ => None,
         };
         if name == "br" {
@@ -332,6 +334,18 @@ fn validate_block(b: &Value, depth: usize) -> Result<(), String> {
                             return Err(format!("gallery image field '{key}' is too long"));
                         }
                     }
+                }
+            }
+        }
+        "table" => {
+            let rows = obj.get("rows").and_then(|v| v.as_array())
+                .ok_or("table block needs a rows array")?;
+            if rows.len() > 100 { return Err("table block: max 100 rows".into()); }
+            for row in rows {
+                let cells = row.as_array().ok_or("table rows must be arrays")?;
+                if cells.len() > 12 { return Err("table block: max 12 columns".into()); }
+                if cells.iter().any(|c| c.as_str().is_none_or(|s| s.chars().count() > 2000)) {
+                    return Err("table cells must be text (max 2000 chars)".into());
                 }
             }
         }
@@ -458,6 +472,23 @@ fn render_block(b: &Value, depth: usize) -> String {
             if figures.is_empty() { String::new() }
             else { format!("<div class=\"gallery gallery-columns-{columns}\">{figures}</div>") }
         }
+        "delimiter" => "<hr>".to_string(),
+        "table" => {
+            let headings = b.get("headings").and_then(|v| v.as_bool()).unwrap_or(false);
+            let rows: Vec<String> = b.get("rows").and_then(|v| v.as_array())
+                .map(|a| a.iter().enumerate().map(|(i, row)| {
+                    let tag = if headings && i == 0 { "th" } else { "td" };
+                    let cells: String = row.as_array()
+                        .map(|cs| cs.iter().filter_map(|c| c.as_str())
+                            .map(|c| format!("<{tag}>{}</{tag}>", sanitize_inline(c.trim())))
+                            .collect())
+                        .unwrap_or_default();
+                    format!("<tr>{cells}</tr>")
+                }).collect())
+                .unwrap_or_default();
+            if rows.is_empty() { String::new() }
+            else { format!("<table>{}</table>", rows.join("")) }
+        }
         // Form embed: emits the same [form slug] token the raw editor uses;
         // tools::expand_form_embeds swaps in the real form after render.
         "form" => {
@@ -485,6 +516,149 @@ pub fn editor_blocks(blocks_json: &str, content: &str) -> Vec<Value> {
         }
     }
     blocks_from_content(content)
+}
+
+/// Chunk 14: Editor.js mapping. Our blocks_json stays the stored format;
+/// Editor.js JSON is only the editing surface. Conversion is server-side
+/// both ways and the result passes validate_block + render sanitization,
+/// so client HTML is never trusted.
+pub fn blocks_to_editorjs(blocks: &[Value]) -> Value {
+    let out: Vec<Value> = blocks.iter().filter_map(|b| {
+        let ty = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let data = match ty {
+            "paragraph" => json!({"text": text_of(b, "text")}),
+            "heading" => json!({"text": text_of(b, "text"),
+                "level": b.get("level").and_then(|v| v.as_u64()).unwrap_or(2).clamp(2, 4)}),
+            "quote" => json!({"text": text_of(b, "text"), "caption": text_of(b, "cite"),
+                "alignment": "left"}),
+            "code" => json!({"code": text_of(b, "text")}),
+            "delimiter" => json!({}),
+            "list" => {
+                let items: Vec<Value> = b.get("items").and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|i| i.as_str())
+                        .map(|i| json!({"content": i, "meta": {}, "items": []})).collect())
+                    .unwrap_or_default();
+                json!({"style": if b.get("ordered").and_then(|v| v.as_bool()).unwrap_or(false)
+                    { "ordered" } else { "unordered" }, "items": items})
+            }
+            "table" => json!({"withHeadings": b.get("headings")
+                .and_then(|v| v.as_bool()).unwrap_or(false),
+                "content": b.get("rows").cloned().unwrap_or_else(|| json!([]))}),
+            "image" => json!({"url": text_of(b, "url"), "alt": text_of(b, "alt"),
+                "caption": text_of(b, "caption")}),
+            "button" => json!({"text": text_of(b, "text"), "url": text_of(b, "url")}),
+            "gallery" => json!({"columns": b.get("columns").cloned().unwrap_or(json!(3)),
+                "images": b.get("images").cloned().unwrap_or_else(|| json!([]))}),
+            "form" => json!({"slug": text_of(b, "slug")}),
+            "columns" => json!({"columns": b.get("columns").cloned()
+                .unwrap_or_else(|| json!([]))}),
+            _ => return None,
+        };
+        let ejs_type = match ty { "form" => "rustyForm", "button" => "rustyButton",
+            "gallery" => "rustyGallery", "columns" => "rustyColumns",
+            "image" => "rustyImage", "heading" => "header", other => other };
+        Some(json!({"type": ejs_type, "data": data}))
+    }).collect();
+    json!({"blocks": out})
+}
+
+fn ejs_text(data: &Value, key: &str) -> String {
+    data.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string()
+}
+
+/// Editor.js output -> our blocks. Unknown/malformed blocks are dropped,
+/// text is kept (sanitized at render), caps enforced by validate_block.
+pub fn blocks_from_editorjs(raw: &str) -> Result<Vec<Value>, String> {
+    if raw.len() > MAX_BLOCKS_JSON { return Err("blocks are too large (max 512 KB)".into()); }
+    let v: Value = serde_json::from_str(raw)
+        .map_err(|_| "editor data is not valid JSON".to_string())?;
+    let arr = v.get("blocks").and_then(|b| b.as_array())
+        .ok_or("editor data has no blocks array")?;
+    if arr.len() > MAX_BLOCKS { return Err(format!("max {MAX_BLOCKS} blocks")); }
+    let mut out: Vec<Value> = Vec::new();
+    for b in arr {
+        let ty = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let data = b.get("data").cloned().unwrap_or_else(|| json!({}));
+        let block = match ty {
+            "paragraph" => {
+                let text = ejs_text(&data, "text");
+                if text.trim().is_empty() { continue; }
+                json!({"type": "paragraph", "text": text})
+            }
+            "header" => json!({"type": "heading", "text": ejs_text(&data, "text"),
+                "level": data.get("level").and_then(|v| v.as_u64()).unwrap_or(2).clamp(2, 4)}),
+            "quote" => json!({"type": "quote", "text": ejs_text(&data, "text"),
+                "cite": ejs_text(&data, "caption")}),
+            "code" => json!({"type": "code", "text": ejs_text(&data, "code")}),
+            "delimiter" => json!({"type": "delimiter"}),
+            "list" => {
+                // Editor.js list v2: items[{content,items[]}]; v1: items[str].
+                fn flatten(items: &[Value], out: &mut Vec<String>, depth: usize) {
+                    if depth > 4 { return; }
+                    for item in items {
+                        match item {
+                            Value::String(s) => out.push(s.clone()),
+                            Value::Object(_) => {
+                                if let Some(c) = item.get("content").and_then(|v| v.as_str()) {
+                                    out.push(c.to_string());
+                                }
+                                if let Some(sub) = item.get("items").and_then(|v| v.as_array()) {
+                                    flatten(sub, out, depth + 1);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let mut items: Vec<String> = Vec::new();
+                if let Some(a) = data.get("items").and_then(|v| v.as_array()) {
+                    flatten(a, &mut items, 0);
+                }
+                items.truncate(200);
+                json!({"type": "list", "ordered":
+                    data.get("style").and_then(|v| v.as_str()) == Some("ordered"),
+                    "items": items})
+            }
+            "table" => {
+                let rows: Vec<Value> = data.get("content").and_then(|v| v.as_array())
+                    .map(|a| a.iter().take(100).map(|row| {
+                        let cells: Vec<String> = row.as_array()
+                            .map(|cs| cs.iter().take(12)
+                                .map(|c| c.as_str().unwrap_or("").to_string()).collect())
+                            .unwrap_or_default();
+                        json!(cells)
+                    }).collect())
+                    .unwrap_or_default();
+                json!({"type": "table", "headings": data.get("withHeadings")
+                    .and_then(|v| v.as_bool()).unwrap_or(false), "rows": rows})
+            }
+            "rustyImage" | "image" => {
+                // Official image tool nests url under file.url; ours is flat.
+                let url = data.get("url").and_then(|v| v.as_str())
+                    .or_else(|| data.pointer("/file/url").and_then(|v| v.as_str()))
+                    .unwrap_or("").to_string();
+                if url.trim().is_empty() { continue; }
+                json!({"type": "image", "url": url, "alt": ejs_text(&data, "alt"),
+                    "caption": ejs_text(&data, "caption")})
+            }
+            "rustyButton" => json!({"type": "button", "text": ejs_text(&data, "text"),
+                "url": ejs_text(&data, "url")}),
+            "rustyGallery" => json!({"type": "gallery",
+                "columns": data.get("columns").cloned().unwrap_or(json!(3)),
+                "images": data.get("images").cloned().unwrap_or_else(|| json!([]))}),
+            "rustyForm" => json!({"type": "form", "slug": ejs_text(&data, "slug")}),
+            "rustyColumns" => {
+                // Columns carry our block JSON verbatim (edited as text in
+                // the custom tool); validated recursively below.
+                let cols = data.get("columns").cloned().unwrap_or_else(|| json!([]));
+                json!({"type": "columns", "columns": cols})
+            }
+            _ => continue, // unknown tool output: drop, never render raw
+        };
+        validate_block(&block, 0)?;
+        out.push(block);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -655,4 +829,67 @@ mod tests {
         assert!(html.contains("gallery-columns-4"), "{html}"); // clamped
         assert!(html.contains("&lt;b&gt;hi&lt;/b&gt;"), "{html}");
     }
+    #[test]
+    fn editorjs_round_trip_all_block_types() {
+        let ours = parse_blocks(r#"[
+          {"type":"paragraph","text":"Hi <strong>bold</strong> <code>x</code> <mark>y</mark>"},
+          {"type":"heading","level":3,"text":"Head"},
+          {"type":"list","ordered":true,"items":["one","two"]},
+          {"type":"quote","text":"wise","cite":"Rusty"},
+          {"type":"code","text":"fn main() {}"},
+          {"type":"delimiter"},
+          {"type":"table","headings":true,"rows":[["A","B"],["1","2"]]},
+          {"type":"image","url":"/uploads/a.jpg","alt":"A","caption":"cap"},
+          {"type":"button","text":"Go","url":"/about"},
+          {"type":"gallery","columns":2,"images":[{"url":"/uploads/a.jpg","alt":"A"}]},
+          {"type":"form","slug":"contact"},
+          {"type":"columns","columns":[[{"type":"paragraph","text":"L"}],
+                                       [{"type":"paragraph","text":"R"}]]}
+        ]"#).unwrap();
+        let ejs = blocks_to_editorjs(&ours);
+        let back = blocks_from_editorjs(&ejs.to_string()).unwrap();
+        assert_eq!(back.len(), ours.len(), "{back:?}");
+        for (a, b) in ours.iter().zip(back.iter()) {
+            assert_eq!(a["type"], b["type"]);
+        }
+        let html = render_blocks(&back);
+        for want in ["<strong>bold</strong>", "<code>x</code>", "<mark>y</mark>",
+                     "<h3>Head</h3>", "<ol>", "<blockquote>", "<hr>", "<table>",
+                     "<th>A</th>", "<td>1</td>", "/uploads/a.jpg", "gallery-columns-2",
+                     "[form contact]", "class=\"columns\""] {
+            assert!(html.contains(want), "missing {want} in {html}");
+        }
+    }
+
+    #[test]
+    fn editorjs_output_is_sanitized_and_capped() {
+        let raw = r#"{"blocks":[
+          {"type":"paragraph","data":{"text":"hi <script>alert(1)</script><img src=x onerror=alert(1)>"}},
+          {"type":"paragraph","data":{"text":"<a href=\"javascript:alert(1)\">click</a>"}},
+          {"type":"header","data":{"text":"H","level":1}},
+          {"type":"list","data":{"style":"unordered","items":[
+             {"content":"a","items":[{"content":"nested","items":[]}]},"plain"]}},
+          {"type":"rustyImage","data":{"url":"javascript:alert(1)","alt":"x"}},
+          {"type":"rustyButton","data":{"text":"Go","url":"javascript:alert(1)"}},
+          {"type":"table","data":{"withHeadings":false,"content":[["<script>x</script>"]]}},
+          {"type":"unknownTool","data":{"html":"<script>alert(1)</script>"}},
+          {"type":"paragraph","data":{"text":"   "}}
+        ]}"#;
+        let blocks = blocks_from_editorjs(raw).unwrap();
+        let html = render_blocks(&blocks);
+        assert!(!html.contains("<script") && !html.contains("<img")
+                && !html.contains("javascript:"), "{html}");
+        assert!(html.contains("click") && html.contains("nested")
+                && html.contains("plain"), "{html}");
+        assert!(html.contains("<h2>H</h2>"), "level clamped: {html}");
+        // Malformed / oversized / invalid nested columns refuse.
+        assert!(blocks_from_editorjs("{nope").is_err());
+        assert!(blocks_from_editorjs("{}").is_err());
+        assert!(blocks_from_editorjs(
+            r#"{"blocks":[{"type":"rustyColumns","data":{"columns":[[{"type":"nope"}]]}}]}"#)
+            .is_err());
+        assert!(blocks_from_editorjs(
+            r#"{"blocks":[{"type":"rustyForm","data":{"slug":"BAD SLUG!"}}]}"#).is_err());
+    }
+
 }

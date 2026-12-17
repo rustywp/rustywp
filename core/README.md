@@ -193,8 +193,16 @@ render. REST write: POST/PUT/PATCH/DELETE `/wp-json/wp/v2/{type}[/{id}]`
 with MCP API keys (write scope), draft by default, WP-shaped
 responses/errors, ownership rules, rate limit + audit. CLI content:
 `post list/create/publish`, `user list`, `plugin/theme list/activate`,
-`cache clear` — all `--json`. Version 0.14.0.
+`cache clear` — all `--json`. Version 0.15.0.
 
 Chunk 10: plugin/theme registry — Admin → Registry + `rustywp registry
 list|install`, HTTPS-only sha256-verified downloads, SSRF guards,
 seed `registry.json` (hello-rusty + rusty-starter). See docs/registry.md.
+
+## Chunk 14: Editor.js visual editor + Lucide icons
+
+Visual block editing with vendored Editor.js (Apache-2.0) + official
+tools and custom image/button/gallery/form/columns tools; server-side
+conversion to the stored block model with sanitization. New delimiter
+and table blocks. Admin emoji icons replaced with embedded Lucide SVG
+icons (ISC). See THIRD-PARTY-LICENSES.md. Version 0.15.0.

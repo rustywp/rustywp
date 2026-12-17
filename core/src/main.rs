@@ -26,6 +26,7 @@ mod admin;
 mod mail;
 mod updates;
 mod blocks;
+mod icons;
 mod rest;
 mod cli;
 mod mcp;
@@ -524,6 +525,10 @@ document.addEventListener('dragend',function(){
 async fn admin_editor_js() -> Response {
     ([(header::CONTENT_TYPE, "text/javascript")], admin::EDITOR_JS).into_response()
 }
+async fn editorjs_js() -> Response {
+    ([(header::CONTENT_TYPE, "text/javascript"),
+      (header::CACHE_CONTROL, "public, max-age=86400")], admin::EDITORJS_JS).into_response()
+}
 
 async fn security_headers(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let mut r = next.run(req).await;
@@ -670,6 +675,7 @@ fn router(state: AppState) -> Router {
         .route("/up", get(health))
         .route("/admin.js", get(admin_js))
         .route("/admin-editor.js", get(admin_editor_js))
+        .route("/admin-assets/editorjs.js", get(editorjs_js))
         .route("/search", get(search))
         .route("/category/{slug}", get(category_archive))
         .route("/tag/{slug}", get(tag_archive))

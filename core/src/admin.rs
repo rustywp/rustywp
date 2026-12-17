@@ -2,7 +2,7 @@
 //! users, settings. Brand: coral #FF6B4A / ink #2B211F, Baloo 2 + Nunito.
 use crate::auth;
 use crate::db::{self, esc, AppState, Post, User};
-use crate::{account, blocks, mail, registry, updates};
+use crate::{account, blocks, icons, mail, registry, updates};
 use crate::plugin;
 use crate::theme;
 use axum::{
@@ -62,6 +62,21 @@ input[type=color]{width:64px;height:44px;padding:4px}
 .menu-row[draggable=true]{cursor:grab}
 .warn{background:#fff7e6;border:1px solid #f2d8a0;padding:10px;border-radius:12px}
 .preview-frame{width:100%;height:520px;border:1px solid #e8d5cb;border-radius:14px;background:#fff}
+.icon{vertical-align:-3px;flex:0 0 auto}
+aside.sidebar a{display:flex;align-items:center;gap:9px}
+.btn .icon{vertical-align:-3px}
+.stat-icon{color:var(--coral)}
+.checklist{list-style:none;padding-left:2px}.checklist .icon{margin-right:6px}
+.health-ok .icon,.health-bad .icon{vertical-align:-3px}
+#editorjs-wrap{border:1px solid #e8d5cb;border-radius:14px;background:#fff;padding:8px 54px 24px;margin:6px 0 14px;min-height:220px}
+@media(max-width:760px){#editorjs-wrap{padding:8px 12px 20px 44px}}
+#editorjs .ce-block__content,#editorjs .ce-toolbar__content{max-width:100%}
+.ejs-tool{border:1px solid #f0e2da;border-radius:12px;padding:12px;margin:6px 0;background:#fffdfb}
+.ejs-field{display:block;margin:6px 0}.ejs-field span{display:block;font-size:12px}
+.ejs-preview{max-width:100%;max-height:240px;border-radius:10px;display:block}
+.editor-tabs{display:flex;gap:6px;margin:8px 0}
+.editor-tabs button{border:1px solid var(--mist);background:#fff;border-radius:999px;padding:6px 14px;font-weight:800;font-family:inherit;cursor:pointer;display:inline-flex;gap:6px;align-items:center}
+.editor-tabs button.active{background:var(--ink);color:#fff;border-color:var(--ink)}
 .two-col{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:900px){.two-col{grid-template-columns:1fr}}
 "#;
 
@@ -69,52 +84,56 @@ pub(crate) fn layout(title: &str, user: Option<&User>, csrf: &str, body: &str) -
     layout_active(title, user, csrf, body, "")
 }
 pub(crate) fn layout_active(title: &str, user: Option<&User>, csrf: &str, body: &str, active: &str) -> Html<String> {
-    let link = |href: &str, label: &str, key: &str| format!(
-        r#"<a href="{href}"{}>{label}</a>"#, if active == key { r#" class="active" aria-current="page""# } else { "" });
+    let link = |href: &str, icon: &str, label: &str, key: &str| format!(
+        r#"<a href="{href}"{}>{}{label}</a>"#,
+        if active == key { r#" class="active" aria-current="page""# } else { "" },
+        icons::icon(icon));
     let sidebar = match user {
         Some(u) => {
             let mut n = String::new();
-            n += &link("/admin", "🏠 Dashboard", "dashboard");
+            n += &link("/admin", "layout-dashboard", "Dashboard", "dashboard");
             n += r#"<div class="nav-group">Content</div>"#;
-            n += &link("/admin/posts?kind=post", "📝 Posts", "posts");
-            n += &link("/admin/posts?kind=page", "📄 Pages", "pages");
-            n += &link("/admin/categories", "🗂 Categories", "categories");
-            n += &link("/admin/tags", "🏷 Tags", "tags");
-            n += &link("/admin/media", "🖼 Media", "media");
-            n += &link("/admin/comments", "💬 Comments", "comments");
-            n += &link("/admin/types", "🧩 Types", "types");
+            n += &link("/admin/posts?kind=post", "file-text", "Posts", "posts");
+            n += &link("/admin/posts?kind=page", "file", "Pages", "pages");
+            n += &link("/admin/categories", "folder", "Categories", "categories");
+            n += &link("/admin/tags", "tags", "Tags", "tags");
+            n += &link("/admin/media", "image", "Media", "media");
+            n += &link("/admin/comments", "message-square", "Comments", "comments");
+            n += &link("/admin/types", "blocks", "Types", "types");
             if u.can_manage_terms() {
                 n += r#"<div class="nav-group">Appearance</div>"#;
-                n += &link("/admin/menus", "🧭 Menus", "menus");
+                n += &link("/admin/menus", "compass", "Menus", "menus");
             }
             if u.is_admin() {
                 if !u.can_manage_terms() { n += r#"<div class="nav-group">Appearance</div>"#; }
-                n += &link("/admin/themes", "🎨 Themes", "themes");
-                n += &link("/admin/customizer", "✨ Customizer", "customizer");
+                n += &link("/admin/themes", "palette", "Themes", "themes");
+                n += &link("/admin/customizer", "sparkles", "Customizer", "customizer");
                 n += r#"<div class="nav-group">Extend</div>"#;
-                n += &link("/admin/plugins", "🔌 Plugins", "plugins");
-                n += &link("/admin/registry", "🛒 Registry", "registry");
-                n += &link("/admin/forms", "📋 Forms", "forms");
+                n += &link("/admin/plugins", "plug", "Plugins", "plugins");
+                n += &link("/admin/registry", "store", "Registry", "registry");
+                n += &link("/admin/forms", "clipboard-list", "Forms", "forms");
                 n += r#"<div class="nav-group">Tools</div>"#;
-                n += &link("/admin/import", "📥 Import", "import");
-                n += &link("/admin/backup", "💾 Backup", "backup");
-                n += &link("/admin/redirects", "↪ Redirects", "redirects");
-                n += &link("/admin/api-keys", "🔑 API Keys", "api-keys");
+                n += &link("/admin/import", "download", "Import", "import");
+                n += &link("/admin/backup", "save", "Backup", "backup");
+                n += &link("/admin/redirects", "corner-down-right", "Redirects", "redirects");
+                n += &link("/admin/api-keys", "key-round", "API Keys", "api-keys");
                 n += r#"<div class="nav-group">Settings</div>"#;
-                n += &link("/admin/settings", "⚙ Settings", "settings");
-                n += &link("/admin/users", "👥 Users", "users");
-                n += &link("/admin/updates", "⬆ Updates", "updates");
+                n += &link("/admin/settings", "settings", "Settings", "settings");
+                n += &link("/admin/users", "users", "Users", "users");
+                n += &link("/admin/updates", "circle-arrow-up", "Updates", "updates");
             }
             n += r#"<div class="nav-group">You</div>"#;
-            n += &link("/admin/profile", "👤 Profile", "profile");
-            format!(r#"<div class="topbar"><button type="button" id="nav-toggle" aria-expanded="false" aria-controls="sidebar">☰ Menu</button><span class="brand">RustyWP 🦀</span></div>
+            n += &link("/admin/profile", "user", "Profile", "profile");
+            format!(r#"<div class="topbar"><button type="button" id="nav-toggle" aria-expanded="false" aria-controls="sidebar">{menu_icon} Menu</button><span class="brand">RustyWP 🦀</span></div>
             <aside class="sidebar" id="sidebar"><a class="brand" href="/admin">RustyWP 🦀</a>{n}
-            <div class="spacer"></div><a href="/" target="_blank">View site ↗</a>
+            <div class="spacer"></div><a href="/" target="_blank">{ext_icon}View site</a>
             <div class="who" title="{}">{} ({})</div>
             <form method="post" action="/admin/logout">
               <input type="hidden" name="csrf" value="{csrf}">
-              <button class="btn ghost" type="submit">Log out</button></form></aside>"#,
-            esc(&u.email), esc(&u.username), esc(&u.role))
+              <button class="btn ghost" type="submit">{logout_icon} Log out</button></form></aside>"#,
+            esc(&u.email), esc(&u.username), esc(&u.role),
+            menu_icon = icons::icon("menu"), ext_icon = icons::icon("external-link"),
+            logout_icon = icons::icon("log-out"))
         }
         None => String::new(),
     };
@@ -224,6 +243,10 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap, Form(f): 
 }
 
 // ---------- dashboard ----------
+fn health_icon(bad: bool) -> String {
+    if bad { format!(r#"<span class="health-bad">{}</span>"#, icons::icon("triangle-alert")) }
+    else { format!(r#"<span class="health-ok">{}</span>"#, icons::icon("circle-check")) }
+}
 pub async fn dashboard(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
     let (title, counts, recent, pending, health, checklist) = {
@@ -233,15 +256,15 @@ pub async fn dashboard(State(state): State<AppState>, headers: HeaderMap) -> Res
         let own = if s.user.can_manage_terms() { String::new() }
             else { format!(" AND author_id={}", s.user.id) };
         let counts = [
-            ("Posts", "/admin/posts?kind=post", n(&format!("SELECT COUNT(*) FROM posts WHERE kind='post'{own}"))),
-            ("Pages", "/admin/posts?kind=page", n(&format!("SELECT COUNT(*) FROM posts WHERE kind='page'{own}"))),
-            ("Media", "/admin/media", n(&if s.user.can_manage_terms() {
+            ("file-text", "Posts", "/admin/posts?kind=post", n(&format!("SELECT COUNT(*) FROM posts WHERE kind='post'{own}"))),
+            ("file", "Pages", "/admin/posts?kind=page", n(&format!("SELECT COUNT(*) FROM posts WHERE kind='page'{own}"))),
+            ("image", "Media", "/admin/media", n(&if s.user.can_manage_terms() {
                 "SELECT COUNT(*) FROM media".to_string()
             } else { format!("SELECT COUNT(*) FROM media WHERE uploaded_by={}", s.user.id) })),
-            ("Pending comments", "/admin/comments", n(&if s.user.can_manage_terms() {
+            ("message-square", "Pending comments", "/admin/comments", n(&if s.user.can_manage_terms() {
                 "SELECT COUNT(*) FROM comments WHERE status='pending'".to_string()
             } else { format!("SELECT COUNT(*) FROM comments cm JOIN posts p ON p.id=cm.post_id WHERE cm.status='pending' AND p.author_id={}", s.user.id) })),
-            ("Scheduled", "/admin/posts?kind=post", n(&format!("SELECT COUNT(*) FROM posts WHERE status='publish' AND publish_at > datetime('now'){own}"))),
+            ("calendar", "Scheduled", "/admin/posts?kind=post", n(&format!("SELECT COUNT(*) FROM posts WHERE status='publish' AND publish_at > datetime('now'){own}"))),
         ];
         let recent: Vec<Post> = db::list_posts(&c, false).into_iter()
             .filter(|p| s.user.can_edit_post(p.author_id)).take(5).collect();
@@ -269,8 +292,9 @@ pub async fn dashboard(State(state): State<AppState>, headers: HeaderMap) -> Res
         };
         (title_now, counts, recent, pending, health, checklist)
     };
-    let cards: String = counts.iter().map(|(k, href, v)| format!(
-        r#"<a class="card" href="{href}" style="text-decoration:none;color:inherit"><div class="stat">{v}</div><div class="muted">{k}</div></a>"#)).collect();
+    let cards: String = counts.iter().map(|(icon, k, href, v)| format!(
+        r#"<a class="card" href="{href}" style="text-decoration:none;color:inherit"><div class="stat-icon">{}</div><div class="stat">{v}</div><div class="muted">{k}</div></a>"#,
+        icons::icon(icon))).collect();
     let recent_rows: String = if recent.is_empty() {
         "<p class=\"muted\">No posts yet.</p>".into()
     } else { recent.iter().map(|p| format!(
@@ -285,11 +309,11 @@ pub async fn dashboard(State(state): State<AppState>, headers: HeaderMap) -> Res
     let health_rows = format!(
         r#"<p>{} Default password {}</p><p>{} Email (SMTP) {}</p>
            <p>{} Site URL {}</p><p>🦀 RustyWP v{} — <a href="/admin/updates">check for updates</a></p>"#,
-        if default_pw {"<span class=\"health-bad\">⚠</span>"} else {"<span class=\"health-ok\">✓</span>"},
+        health_icon(default_pw),
         if default_pw {r#"still in use — <a href="/admin/profile">change it</a>"#} else {"changed"},
-        if smtp_ok {"<span class=\"health-ok\">✓</span>"} else {"<span class=\"health-bad\">⚠</span>"},
+        health_icon(!smtp_ok),
         if smtp_ok {"configured"} else {"not configured — password reset and form mail won't send"},
-        if no_url {"<span class=\"health-bad\">⚠</span>"} else {"<span class=\"health-ok\">✓</span>"},
+        health_icon(no_url),
         if no_url {r#"not set — <a href="/admin/settings">set it for correct SEO links</a>"#} else {"set"},
         updates::CURRENT);
     let health_widget = if s.user.is_admin() {
@@ -299,7 +323,7 @@ pub async fn dashboard(State(state): State<AppState>, headers: HeaderMap) -> Res
         Some(items) => {
             let rows: String = items.iter().map(|(done, label, href)| format!(
                 r#"<li>{} <a href="{href}">{label}</a></li>"#,
-                if *done {"✅"} else {"⬜"})).collect();
+                if *done { icons::icon("circle-check") } else { icons::icon("square") })).collect();
             format!(r#"<div class="card"><h2>Getting started 🦀</h2>
                 <ul class="checklist">{rows}</ul>
                 <form method="post" action="/admin/onboarding/dismiss">
@@ -510,6 +534,9 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
     let initial_blocks = serde_json::to_string(&blocks::editor_blocks(
         p.map(|p| p.blocks_json.as_str()).unwrap_or(""), &content))
         .unwrap_or_else(|_| "[]".into());
+    let initial_editorjs = serde_json::to_string(&blocks::blocks_to_editorjs(
+        &blocks::editor_blocks(p.map(|p| p.blocks_json.as_str()).unwrap_or(""), &content)))
+        .unwrap_or_else(|_| "{\"blocks\":[]}".into());
     let media_options: String = media.iter().map(|(file, name, _)| format!(
         r#"<option value="/uploads/{}">{}</option>"#, esc(file), esc(name))).collect();
     let featured = p.map(|p| p.featured_image.clone()).unwrap_or_default();
@@ -551,6 +578,14 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
       <label>Content</label>
       <input type="hidden" name="editor_mode" id="editor-mode" value="raw">
       <input type="hidden" name="blocks_json" id="blocks-json" value="{}">
+      <input type="hidden" name="editorjs_json" id="editorjs-json" value="">
+      <textarea id="editorjs-initial" hidden aria-hidden="true">{initial_editorjs}</textarea>
+      <div class="editor-tabs" role="tablist">
+        <button type="button" id="tab-visual" class="active">Visual editor</button>
+        <button type="button" id="tab-raw">Raw HTML</button>
+      </div>
+      <div id="editorjs-wrap" hidden><div id="editorjs"></div>
+        <p class="muted">Click and type. Press + or / for blocks; select text for bold, links and more.</p></div>
       <div id="block-editor" hidden>
         <div id="blocks"></div>
         <div class="editor-bar">
@@ -572,6 +607,7 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
         <button class="btn ghost" type="button" id="toggle-blocks" hidden>Block editor</button>
       </div>
       <select id="media-options" hidden aria-hidden="true"><option value="">Choose from media library…</option>{}</select>
+      <script src="/admin-assets/editorjs.js"></script>
       <script src="/admin-editor.js"></script>
       <label>Featured image <span class="muted">(pick by sight)</span></label>
       <div class="media-grid">{featured_grid}</div>
@@ -608,7 +644,7 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
         esc(p.map(|p| p.seo_description.as_str()).unwrap_or("")),
         esc(p.map(|p| p.lang.as_str()).unwrap_or("en")),
         esc(p.map(|p| p.translation_group.as_str()).unwrap_or("")),
-        esc(&meta_text))
+        esc(&meta_text), initial_editorjs = esc(&initial_editorjs))
 }
 
 pub async fn new_post_form(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<KindQuery>) -> Response {
@@ -640,6 +676,15 @@ fn term_names(state: &AppState) -> (Vec<String>, Vec<String>) {
 /// words are never lost. Raw mode clears blocks unless content is
 /// unchanged (no-JS save of other fields keeps the block structure).
 fn resolve_content(f: &PostForm, existing: Option<&Post>) -> (String, String) {
+    if f.editor_mode.as_deref() == Some("editorjs") {
+        if let Some(raw) = f.editorjs_json.as_deref().filter(|b| !b.trim().is_empty()) {
+            if let Ok(parsed) = blocks::blocks_from_editorjs(raw) {
+                let normalized = serde_json::to_string(&parsed).unwrap_or_default();
+                return (blocks::render_blocks(&parsed), normalized);
+            }
+        }
+        return (db::sanitize_html(&f.content), String::new());
+    }
     if f.editor_mode.as_deref() == Some("blocks") {
         if let Some(raw) = f.blocks_json.as_deref().filter(|b| !b.trim().is_empty()) {
             if let Ok(parsed) = blocks::parse_blocks(raw) {
@@ -666,6 +711,7 @@ pub struct PostForm {
     #[serde(default)] seo_description: Option<String>,
     #[serde(default)] editor_mode: Option<String>,
     #[serde(default)] blocks_json: Option<String>,
+    #[serde(default)] editorjs_json: Option<String>,
     #[serde(default)] lang: Option<String>,
     #[serde(default)] translation_group: Option<String>,
     #[serde(default)] featured_image: Option<String>,
@@ -995,7 +1041,7 @@ pub async fn media_page(State(state): State<AppState>, headers: HeaderMap, Query
         let preview = if mime.starts_with("image/") {
             let src = if thumb.is_empty() { file } else { thumb };
             format!(r#"<img src="/uploads/{}" alt="{}" loading="lazy">"#, esc(src), esc(if alt.is_empty() { orig } else { alt }))
-        } else { r#"<div class="card" style="text-align:center">📄</div>"#.to_string() };
+        } else { r#"<div class="card" style="text-align:center">No screenshot</div>"#.to_string() };
         let del = if s.user.can_edit_post(*owner) { format!(
             r#"<form method="post" action="/admin/media/{id}/delete" data-confirm="Are you sure?">
               <input type="hidden" name="csrf" value="{}">
@@ -1341,7 +1387,7 @@ pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) ->
         _ => format!("<p class=\"muted\">Email is not set up yet — password reset and form notifications won't send. Fill the SMTP form below. {pending_mail} message(s) waiting.</p>"),
     };
     let url_warn = if site_url.is_empty() {
-        r#"<p class="warn">⚠ Site URL is blank: sitemap and SEO links will be relative, which search engines dislike. Set it below.</p>"#
+        r#"<p class="warn">Site URL is blank: sitemap and SEO links will be relative, which search engines dislike. Set it below.</p>"#
     } else { "" };
     let tls_sel = |v: &str| if smtp.4 == v { " selected" } else { "" };
     layout("Settings", Some(&s.user), &s.csrf, &format!(
@@ -1497,7 +1543,7 @@ pub async fn test_smtp(State(state): State<AppState>, headers: HeaderMap,
     match mail::send(&cfg, to, "RustyWP test email 🦀",
                      "Hello! Your RustyWP email settings work. Rusty carried this home.") {
         Ok(()) => layout("Settings", Some(&s.user), &s.csrf, &format!(
-            r#"<div class="card"><h1>Test email sent ✅</h1>
+            r#"<div class="card"><h1>Test email sent</h1>
                <p>Sent to {}. Check the inbox (and spam folder, just in case).</p>
                <p><a class="btn" href="/admin/settings">← Back to settings</a></p></div>"#,
             esc(to))).into_response(),
@@ -1614,9 +1660,9 @@ pub async fn menus_page(State(state): State<AppState>, headers: HeaderMap) -> Re
             let warn = format!("{}{}",
                 if dup { r#" <span class="badge pending">duplicate?</span>"# } else { "" },
                 if broken { r#" <span class="badge spam">broken link?</span>"# } else { "" });
-            let indent = if i.8 != 0 { "↳ " } else { "" };
+            let indent = if i.8 != 0 { "— " } else { "" };
             format!(r#"<tr class="menu-row" draggable="true" data-item-id="{}" data-menu-id="{menu_id}">
-                <td title="Drag to reorder">⠿ {}</td>
+                <td title="Drag to reorder">{} {}</td>
                 <td><strong>{indent}{}</strong>{warn}
                   <details><summary>Edit</summary>
                   <form method="post" action="/admin/menus/{menu_id}/items/{}/edit">
@@ -1631,7 +1677,7 @@ pub async fn menus_page(State(state): State<AppState>, headers: HeaderMap) -> Re
                 <td><form method="post" action="/admin/menus/{menu_id}/items/{}/delete" data-confirm="Are you sure?">
                   <input type="hidden" name="csrf" value="{}">
                   <button class="btn danger" type="submit">Delete</button></form></td></tr>"#,
-                i.0, i.5, esc(&i.2), i.0, s.csrf, esc(&i.2), esc(&i.3),
+                i.0, icons::icon("grip-vertical"), i.5, esc(&i.2), i.0, s.csrf, esc(&i.2), esc(&i.3),
                 menu_items.iter().filter(|j| j.8 == 0 && j.0 != i.0)
                     .map(|j| format!(r#"<option value="{}"{}>{}</option>"#, j.0,
                         if i.8 == j.0 { " selected" } else { "" }, esc(&j.2)))
@@ -2042,7 +2088,7 @@ pub async fn themes_page(State(state): State<AppState>, headers: HeaderMap) -> R
             if t.slug == active && t.is_valid() { r#" <span class="badge approved">active</span>"# } else { "" },
             if t.builtin { r#" <span class="badge">built-in</span>"# } else { "" });
         let error = t.error.as_ref()
-            .map(|e| format!(r#"<p class="err">⚠ {}</p>"#, esc(e))).unwrap_or_default();
+            .map(|e| format!(r#"<p class="err">{} {}</p>"#, icons::icon("triangle-alert"), esc(e))).unwrap_or_default();
         let action = if t.is_valid() && t.slug != active {
             format!(r#"<form method="post" action="/admin/themes/{}/activate">
                 <input type="hidden" name="csrf" value="{}">
@@ -2173,7 +2219,7 @@ pub async fn plugins_page(State(state): State<AppState>, headers: HeaderMap) -> 
                 r#" <span class="badge approved">active</span>"#
             } else { "" };
             let error = p.error.as_ref()
-                .map(|e| format!(r#"<p class="err">⚠ {}</p>"#, esc(e))).unwrap_or_default();
+                .map(|e| format!(r#"<p class="err">{} {}</p>"#, icons::icon("triangle-alert"), esc(e))).unwrap_or_default();
             let action = if p.is_valid() {
                 let (verb, label, cls) = if p.active {
                     ("deactivate", "Deactivate", "btn ghost")
@@ -2268,7 +2314,7 @@ pub async fn customizer_page(State(state): State<AppState>, headers: HeaderMap) 
     layout("Customizer", Some(&s.user), &s.csrf, &format!(
         r#"<h1>Customizer</h1>
            <p class="muted">Applied to the active theme (<strong>{}</strong>) immediately.
-             <a href="/" target="_blank">View site ↗</a></p>
+             <a href="/" target="_blank">View site</a></p>
            <div class="two-col"><div class="card">
            <form method="post" action="/admin/customizer" id="customizer-form">
              <input type="hidden" name="csrf" value="{}">
@@ -2426,6 +2472,19 @@ pub async fn revoke_api_key(State(state): State<AppState>, headers: HeaderMap,
 /// State = blocks array; hidden #blocks-json is the submit payload;
 /// #raw-content stays as the no-JS / corruption fallback.
 pub const EDITOR_JS: &str = include_str!("editor.js");
+/// Vendored Editor.js + official tools (Apache-2.0, THIRD-PARTY-LICENSES.md)
+/// concatenated with our glue; served same-origin for CSP script-src 'self'.
+pub const EDITORJS_JS: &str = concat!(
+    include_str!("../vendor/editorjs/editorjs.umd.js"), "\n;\n",
+    include_str!("../vendor/editorjs/header.umd.js"), "\n;\n",
+    include_str!("../vendor/editorjs/list.umd.js"), "\n;\n",
+    include_str!("../vendor/editorjs/quote.umd.js"), "\n;\n",
+    include_str!("../vendor/editorjs/code.umd.js"), "\n;\n",
+    include_str!("../vendor/editorjs/delimiter.umd.js"), "\n;\n",
+    include_str!("../vendor/editorjs/table.umd.js"), "\n;\n",
+    include_str!("../vendor/editorjs/inline-code.umd.js"), "\n;\n",
+    include_str!("../vendor/editorjs/marker.umd.js"), "\n;\n",
+    include_str!("editorjs-glue.js"));
 
 // ---------- registry (admin only, chunk 10) ----------
 #[derive(Deserialize)]
@@ -2449,7 +2508,7 @@ pub async fn registry_page(State(state): State<AppState>, headers: HeaderMap,
             esc(&query.installed))
     };
     let body = match result {
-        Err(e) => format!(r#"<div class="card"><p class="err">⚠ Could not load the registry: {}</p>
+        Err(e) => format!(r#"<div class="card"><p class="err">Could not load the registry: {}</p>
             <p class="muted">Source: <code>{}</code>. The index must be reachable over HTTPS
             (or a local file for self-hosted registries).</p></div>"#, esc(&e), esc(&source)),
         Ok(index) => {

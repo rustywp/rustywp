@@ -129,7 +129,7 @@ impl AppState {
 /// formatting tags; scripts, event handlers and javascript: URLs are stripped.
 pub fn sanitize_html(html: &str) -> String {
     ammonia::Builder::default()
-        .add_tags(["h1","h2","h3","h4","pre","code","blockquote","figure","figcaption"])
+        .add_tags(["h1","h2","h3","h4","pre","code","blockquote","figure","figcaption","mark","hr"])
         .add_tag_attributes("a", ["href","title","class"])
         .add_tag_attributes("div", ["class"])
         .add_tag_attributes("img", ["src","alt","title","width","height","loading"])

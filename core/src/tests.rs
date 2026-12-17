@@ -5180,3 +5180,71 @@ async fn chunk13_404_search_recent_and_no_admin_footer_link() {
     assert!(!body.contains("href=\"/admin\">Admin</a>"),
         "visitors must not see an Admin link");
 }
+
+#[tokio::test]
+async fn editorjs_asset_icons_and_save_flow() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    // Bundle served same-origin with cache headers, glue included.
+    let (st, headers, js) = get(&a, "/admin-assets/editorjs.js", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(headers.get(header::CACHE_CONTROL).unwrap().to_str().unwrap()
+        .contains("max-age=86400"));
+    assert!(js.contains("EditorJS") && js.contains("rustyGallery")
+            && js.contains("Tell your story"), "bundle+glue");
+    assert!(!js.contains("eval("), "CSP: no eval in bundle");
+    // Edit page: visual surface + tabs + initial Editor.js JSON.
+    let (_, _, page) = get(&a, "/admin/posts/4/edit", Some(&cookie)).await;
+    assert!(page.contains("id=\"editorjs\"") && page.contains("tab-visual")
+            && page.contains("editorjs-initial") && page.contains("/admin-assets/editorjs.js"),
+            "visual editor present");
+    // Sidebar/dashboard use Lucide SVG, no emoji icons (brand crab allowed).
+    let (_, _, dash) = get(&a, "/admin", Some(&cookie)).await;
+    assert!(dash.contains("class=\"icon\"") && !dash.contains("layout-dashboard"));
+    for emoji in ["🏠","📝","📄","🗂","🏷","🖼","💬","🧩","🧭","🎨","✨","🔌",
+                  "🛒","📋","📥","💾","🔑","⚙","👥","⬆","👤","☰","⚠","✅","⬜"] {
+        assert!(!dash.contains(emoji), "emoji icon {emoji} still in admin");
+        assert!(!page.contains(emoji), "emoji icon {emoji} still in editor page");
+    }
+    // Save via Editor.js mode: converted, sanitized, stored as our blocks.
+    let ejs = r#"{"blocks":[
+      {"type":"header","data":{"text":"Visual","level":2}},
+      {"type":"paragraph","data":{"text":"Hi <strong>there</strong><script>alert(1)</script>"}},
+      {"type":"delimiter","data":{}},
+      {"type":"table","data":{"withHeadings":true,"content":[["A"],["1"]]}}]}"#;
+    let body = form(&[("csrf",&csrf),("kind","post"),("title","Visual Post"),
+        ("slug",""),("content","<p>fallback</p>"),("status","publish"),
+        ("categories",""),("tags",""),("editor_mode","editorjs"),
+        ("editorjs_json",ejs)]);
+    assert_eq!(post_form(&a, "/admin/posts/new", Some(&cookie), body).await.0,
+               StatusCode::SEE_OTHER);
+    let p = db::list_posts(&a.state.db(), false).into_iter()
+        .find(|p| p.title == "Visual Post").unwrap();
+    assert!(p.content.contains("<h2>Visual</h2>") && p.content.contains("<hr>")
+            && p.content.contains("<th>A</th>") && !p.content.contains("<script"),
+            "{}", p.content);
+    assert!(p.blocks_json.contains("delimiter") && p.blocks_json.contains("table"));
+    // Corrupt Editor.js JSON falls back to raw HTML, words kept.
+    let body = form(&[("csrf",&csrf),("kind","post"),("title","Visual Post"),
+        ("slug",""),("content","<p>raw kept</p>"),("status","draft"),
+        ("categories",""),("tags",""),("editor_mode","editorjs"),
+        ("editorjs_json","{corrupt")]);
+    assert_eq!(post_form(&a, &format!("/admin/posts/{}/edit", p.id),
+                         Some(&cookie), body).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(db::get_post(&a.state.db(), p.id).unwrap().content, "<p>raw kept</p>");
+}
+
+#[test]
+fn third_party_licences_present() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+    let licences = std::fs::read_to_string(format!("{root}/THIRD-PARTY-LICENSES.md"))
+        .expect("THIRD-PARTY-LICENSES.md exists");
+    assert!(licences.contains("Apache License") && licences.contains("Editor.js"));
+    assert!(licences.contains("Lucide") && licences.contains("ISC"));
+    for f in ["editorjs.umd.js","header.umd.js","list.umd.js","quote.umd.js",
+              "code.umd.js","delimiter.umd.js","table.umd.js",
+              "inline-code.umd.js","marker.umd.js"] {
+        let path = format!("{}/vendor/editorjs/{f}", env!("CARGO_MANIFEST_DIR"));
+        assert!(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1000, "{f}");
+    }
+}
