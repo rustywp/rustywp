@@ -81,3 +81,6 @@ Point it at `llms.txt` on the docs site, `AGENTS.md` + `SKILL.md` +
 can read published content, draft/update its own drafts, and publish
 only with write scope + explicit `confirm=true` from you. See
 [mcp-and-ai-agents.md](mcp-and-ai-agents.md).
+
+
+Chunk 12 (QA P0): category/tag archives (`/category/{slug}`, `/tag/{slug}`), RSS `/feed`, featured images (cards, single, `og:image`), date/author/category links on cards, comments on/off per entry (pages off by default), homepage/feed filtered to the default language, grouped left-sidebar admin with Plugins link, dashboard widgets (recent, pending, quick draft, site health) and a dismissible onboarding checklist.

@@ -130,7 +130,7 @@ async fn home_shows_published_posts_only() {
     assert!(body.contains("Hello World") && body.contains("Author Post"));
     assert!(!body.contains("Secret Draft") && !body.contains("Author Draft"));
     assert!(!body.contains(">About<"), "pages must not list on home");
-    assert!(body.contains("Test Site") && body.contains("in News") && body.contains("tagged cms"));
+    assert!(body.contains("Test Site") && body.contains(">News</a>") && body.contains(">cms</a>"));
 }
 #[tokio::test]
 async fn single_published_page_and_draft_visibility() {
@@ -2958,7 +2958,7 @@ async fn wxr_dry_run_then_import_full() {
     assert!(body.contains("<title>SEO Title!</title>"), "yoast title mapped: {body:.400}");
     assert!(body.contains("Nice &lt;post&gt;"), "approved comment imported");
     assert!(!body.contains("buy stuff"), "spam comment dropped");
-    assert!(body.contains("in News") && body.contains("tagged rust"));
+    assert!(body.contains(">News</a>") && body.contains(">rust</a>"));
     // Private page became a draft (never public), CPT registered.
     assert_eq!(get(&a, "/secret-page", None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(get(&a, "/type/product", None).await.0, StatusCode::OK);
@@ -4905,4 +4905,118 @@ async fn mail_queue_and_form_notification() {
     assert!(!crate::updates::is_newer("0.11.0", "0.11.0"));
     assert!(crate::updates::parse_github_release(
         r#"{"tag_name":"v9.9.9","html_url":"https://github.com/x"}"#).is_some());
+}
+
+// ---------------- chunk 12: P0 QA fixes ----------------
+#[tokio::test]
+async fn category_tag_archives_and_feed() {
+    let a = app();
+    let (st, _, body) = get(&a, "/category/news", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("Category: News") && body.contains("Hello World"));
+    assert!(!body.contains("Secret Draft"));
+    let (st, _, body) = get(&a, "/tag/cms", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("Tag: cms") && body.contains("Hello World"));
+    assert_eq!(get(&a, "/category/nope", None).await.0, StatusCode::NOT_FOUND);
+    for uri in ["/feed", "/feed.xml"] {
+        let (st, h, body) = get(&a, uri, None).await;
+        assert_eq!(st, StatusCode::OK, "{uri}");
+        assert!(h[header::CONTENT_TYPE].to_str().unwrap().contains("rss+xml"));
+        assert!(body.contains("<rss") && body.contains("Hello World"));
+        assert!(!body.contains("Secret Draft"));
+        assert!(body.contains("<pubDate>"));
+    }
+    let (_, _, home) = get(&a, "/", None).await;
+    assert!(home.contains(r#"rel="alternate" type="application/rss+xml""#), "feed autodiscovery");
+    assert!(home.contains(r#"href="/category/news""#), "card category link");
+    assert!(home.contains("by admin"), "card author");
+}
+#[tokio::test]
+async fn featured_image_comments_toggle_and_home_language() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    // create post with featured image, comments off
+    let body = form(&[("csrf",&csrf),("kind","post"),("title","Pic Post"),("slug",""),
+        ("content","<p>x</p>"),("status","publish"),("categories","News"),("tags",""),
+        ("featured_image","/uploads/pic.jpg")]);
+    assert_eq!(post_form(&a, "/admin/posts/new", Some(&cookie), body).await.0, StatusCode::SEE_OTHER);
+    let (_, _, home) = get(&a, "/", None).await;
+    assert!(home.contains("/uploads/pic.jpg") && home.contains("card-img"));
+    let (_, _, single) = get(&a, "/pic-post", None).await;
+    assert!(single.contains("featured-img"));
+    assert!(single.contains("og:image"));
+    assert!(!single.contains("comment-form"), "comments off hides form");
+    // invalid featured image refused
+    let body = form(&[("csrf",&csrf),("kind","post"),("title","Bad Pic"),("slug",""),
+        ("content","<p>x</p>"),("status","publish"),("categories",""),("tags",""),
+        ("featured_image","javascript:alert(1)")]);
+    assert_eq!(post_form(&a, "/admin/posts/new", Some(&cookie), body).await.0, StatusCode::FORBIDDEN);
+    // FI post does not leak into EN home/feed
+    { let c = a.state.db();
+      c.execute("UPDATE posts SET lang='fi' WHERE slug='author-post'", []).unwrap(); }
+    let (_, _, home) = get(&a, "/", None).await;
+    assert!(!home.contains("Author Post"), "FI post leaked into EN home");
+    let (_, _, feed) = get(&a, "/feed", None).await;
+    assert!(!feed.contains("Author Post"));
+    // page comments off by default in editor
+    let (_, _, editor) = get(&a, "/admin/posts/new?kind=page", Some(&cookie)).await;
+    assert!(editor.contains("Allow comments"));
+    assert!(!editor.contains("structured JSON"), "implementation copy leak");
+    assert!(editor.contains("Featured image"));
+}
+#[tokio::test]
+async fn sidebar_dashboard_onboarding_quick_draft() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    let (st, _, body) = get(&a, "/admin", Some(&cookie)).await;
+    assert_eq!(st, StatusCode::OK);
+    for needle in ["sidebar", "nav-group", "Content", "Appearance", "Extend",
+                   "/admin/plugins", "Plugins", "Getting started", "Recent posts",
+                   "Pending comments", "Quick draft", "Site health", "nav-toggle"] {
+        assert!(body.contains(needle), "dashboard missing {needle}");
+    }
+    // quick draft creates draft + redirects to editor
+    let (st, h, _) = post_form(&a, "/admin/quick-draft", Some(&cookie),
+        form(&[("csrf",&csrf),("title","Quick Idea"),("content","notes")])).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert!(h[header::LOCATION].to_str().unwrap().contains("/edit"));
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE title='Quick Idea' AND status='draft'"), 1);
+    // dismiss onboarding (CSRF enforced)
+    assert_eq!(post_form(&a, "/admin/onboarding/dismiss", Some(&cookie),
+        form(&[("csrf","bad")])).await.0, StatusCode::FORBIDDEN);
+    post_form(&a, "/admin/onboarding/dismiss", Some(&cookie), form(&[("csrf",&csrf)])).await;
+    let (_, _, body) = get(&a, "/admin", Some(&cookie)).await;
+    assert!(!body.contains("Getting started"));
+    // categories typo fixed
+    let (_, _, body) = get(&a, "/admin/categories", Some(&cookie)).await;
+    assert!(body.contains("New category") && !body.contains("New categorie"));
+    // menu category picker
+    let (_, _, body) = get(&a, "/admin/menus", Some(&cookie)).await;
+    assert!(body.contains("term_url") || body.contains("New menu"));
+}
+#[tokio::test]
+async fn menu_term_picker_and_registry_error_styled() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    post_form(&a, "/admin/menus", Some(&cookie),
+        form(&[("csrf",&csrf),("name","Main"),("is_primary","1")])).await;
+    let (_, _, body) = get(&a, "/admin/menus", Some(&cookie)).await;
+    assert!(body.contains("/category/news") && body.contains("Category: News"), "picker: {body:.400}");
+    let menu_id = db_count(&a, "SELECT id FROM menus LIMIT 1");
+    let (st, _, _) = post_form(&a, &format!("/admin/menus/{menu_id}/items"), Some(&cookie),
+        form(&[("csrf",&csrf),("label",""),("url",""),("post_id",""),("position","0"),
+               ("term_url","/category/news")])).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let (_, _, home) = get(&a, "/", None).await;
+    assert!(home.contains(r#"href="/category/news""#));
+    // bogus term refused
+    assert_eq!(post_form(&a, &format!("/admin/menus/{menu_id}/items"), Some(&cookie),
+        form(&[("csrf",&csrf),("label","X"),("url",""),("post_id",""),("position","0"),
+               ("term_url","/category/ghost")])).await.0, StatusCode::FORBIDDEN);
+    // styled error page (forbidden) has chrome + back link, not raw
+    let (st, _, body) = post_form(&a, "/admin/onboarding/dismiss", Some(&cookie),
+        form(&[("csrf","bad")])).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(body.contains("Back to admin") && body.contains("RustyWP"));
 }

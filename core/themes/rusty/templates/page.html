@@ -9,5 +9,5 @@
   </dl>
   {% endif %}
 </article>
-{% include "comments.html" %}
+{% if post.comments_open %}{% include "comments.html" %}{% endif %}
 {% include "footer.html" %}

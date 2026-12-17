@@ -13,6 +13,8 @@
 //! Chunk 10: plugin/theme registry (sha256-verified installs).
 //! Chunk 11: password reset, TOTP 2FA, SMTP mail, media thumbnails + gallery,
 //! updates page, i18n translations/hreflang, REST completeness.
+//! Chunk 12: category/tag archives, RSS, featured images, sidebar admin,
+//! dashboard widgets, onboarding.
 //! Single binary, SQLite.
 //! This is the target the WP2Rust converter converts INTO.
 //! Modules: db (schema/state), auth (argon2 + sessions), admin (UI),
@@ -77,7 +79,9 @@ async fn theme_assets(State(state): State<AppState>, Path(rel): Path<String>) ->
 async fn home(State(state): State<AppState>) -> Html<String> {
     let raw: Vec<Post> = {
         let c = state.db();
-        db::list_posts(&c, true).into_iter().filter(|p| p.kind == "post").collect()
+        let lang = db::default_language(&c);
+        db::list_posts(&c, true).into_iter()
+            .filter(|p| p.kind == "post" && p.lang == lang).collect()
     };
     let posts: Vec<minijinja::Value> =
         raw.iter().map(|p| filtered_card(&state, p)).collect();
@@ -103,7 +107,11 @@ fn seo_value(state: &AppState, p: &Post) -> minijinja::Value {
         canonical => minijinja::Value::from_safe_string(
             format!("{base}/{}", p.slug)),
         type => if p.kind == "page" { "website" } else { "article" },
-        image => minijinja::Value::from_safe_string(custom.logo),
+        image => minijinja::Value::from_safe_string(
+            if p.featured_image.is_empty() { custom.logo }
+            else if p.featured_image.starts_with('/') && !base.is_empty() {
+                format!("{base}{}", p.featured_image)
+            } else { p.featured_image.clone() }),
     }
 }
 
@@ -216,6 +224,65 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
     })).into_response()
 }
 
+// ---------- category / tag archives + RSS (chunk 12) ----------
+async fn term_archive(State(state): State<AppState>, Path(slug): Path<String>,
+                      taxonomy: &'static str) -> Response {
+    let found = { let c = state.db(); db::term_archive(&c, taxonomy, &slug) };
+    let Some((name, raw)) = found else { return not_found(&state) };
+    let label = format!("{}: {}", if taxonomy=="category" {"Category"} else {"Tag"}, name);
+    let posts: Vec<minijinja::Value> = raw.iter().map(|p| filtered_card(&state, p)).collect();
+    Html(theme::render(&state, &theme::candidates_archive(taxonomy), context! {
+        page_title => label.clone(), archive_label => label.clone(), posts => posts,
+        breadcrumbs => vec![
+            context! { label => "Home", url => minijinja::Value::from_safe_string("/".to_string()) },
+            context! { label => label, url => "" }],
+    })).into_response()
+}
+async fn category_archive(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
+    term_archive(State(state), Path(slug), "category").await
+}
+async fn tag_archive(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
+    term_archive(State(state), Path(slug), "tag").await
+}
+fn rfc822(dt: &str) -> String {
+    // "YYYY-MM-DD HH:MM:SS" UTC -> RFC822 via days-from-civil (no chrono dep)
+    let (Ok(y),Ok(m),Ok(d)) = (dt.get(0..4).unwrap_or("1970").parse::<i64>(),
+        dt.get(5..7).unwrap_or("1").parse::<i64>(), dt.get(8..10).unwrap_or("1").parse::<i64>()) else {
+        return "Thu, 01 Jan 1970 00:00:00 GMT".into() };
+    let yy = if m <= 2 { y-1 } else { y };
+    let era = if yy >= 0 { yy } else { yy-399 } / 400;
+    let yoe = yy - era*400;
+    let mp = (m + 9) % 12;
+    let doy = (153*mp+2)/5 + d-1;
+    let doe = yoe*365 + yoe/4 - yoe/100 + doy;
+    let days = era*146097 + doe - 719468;
+    let wd = ["Thu","Fri","Sat","Sun","Mon","Tue","Wed"][days.rem_euclid(7) as usize];
+    let mon = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+        [(m.clamp(1,12)-1) as usize];
+    format!("{wd}, {d:02} {mon} {y} {} GMT", dt.get(11..19).unwrap_or("00:00:00"))
+}
+async fn feed(State(state): State<AppState>) -> Response {
+    let (title, tagline, base, posts) = {
+        let c = state.db();
+        let lang = db::default_language(&c);
+        (db::site_title(&c), db::get_setting(&c,"tagline").unwrap_or_default(),
+         db::site_url(&c),
+         db::list_posts(&c, true).into_iter()
+            .filter(|p| p.kind=="post" && p.lang==lang).take(20).collect::<Vec<_>>())
+    };
+    let mut xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\"><channel>\n<title>{}</title><link>{}/</link><description>{}</description>\n",
+        db::esc(&title), db::esc(&base), db::esc(&tagline));
+    for p in &posts {
+        xml += &format!("<item><title>{}</title><link>{}/{}</link><guid>{}/{}</guid><pubDate>{}</pubDate><description>{}</description>{}</item>\n",
+            db::esc(&p.title), db::esc(&base), p.slug, db::esc(&base), p.slug,
+            rfc822(if p.created_at.is_empty() {"1970-01-01 00:00:00"} else {&p.created_at}),
+            db::esc(&theme::excerpt(&p.content)),
+            p.categories.iter().map(|c|format!("<category>{}</category>",db::esc(c))).collect::<String>());
+    }
+    xml += "</channel></rss>\n";
+    ([(header::CONTENT_TYPE, "application/rss+xml; charset=utf-8")], xml).into_response()
+}
+
 // ---------- custom post type archive / single ----------
 async fn type_archive(State(state): State<AppState>, Path(kind): Path<String>) -> Response {
     // NB: never call not_found()/theme::render() while holding the DB lock —
@@ -272,6 +339,7 @@ async fn submit_comment(State(state): State<AppState>, headers: HeaderMap,
     // Lock released before not_found() (it re-locks for the header menu).
     let post = { let c = state.db(); db::visible_post_by_slug(&c, &slug) };
     let Some(post) = post else { return not_found(&state) };
+    if !post.comments_open { return not_found(&state); }
     // Honeypot filled = bot. Pretend success, store nothing.
     if !f.website.trim().is_empty() {
         return Redirect::to(&format!("/{slug}?commented=1#comments")).into_response();
@@ -398,7 +466,7 @@ async fn health() -> &'static str { "ok" }
 /// Confirm-before-delete without inline script (keeps CSP script-src 'self').
 async fn admin_js() -> Response {
     ([(header::CONTENT_TYPE, "text/javascript")],
-     "document.addEventListener('submit',function(e){var f=e.target;if(f.dataset&&f.dataset.confirm&&!confirm(f.dataset.confirm)){e.preventDefault();}});")
+     "document.addEventListener('submit',function(e){var f=e.target;if(f.dataset&&f.dataset.confirm&&!confirm(f.dataset.confirm)){e.preventDefault();}});document.addEventListener('click',function(e){if(e.target.id==='nav-toggle'){var s=document.getElementById('sidebar');var open=s.classList.toggle('open');e.target.setAttribute('aria-expanded',open);}});")
         .into_response()
 }
 
@@ -552,6 +620,10 @@ fn router(state: AppState) -> Router {
         .route("/admin.js", get(admin_js))
         .route("/admin-editor.js", get(admin_editor_js))
         .route("/search", get(search))
+        .route("/category/{slug}", get(category_archive))
+        .route("/tag/{slug}", get(tag_archive))
+        .route("/feed", get(feed))
+        .route("/feed.xml", get(feed))
         .route("/sitemap.xml", get(sitemap))
         .route("/robots.txt", get(robots))
         .route("/forms/{slug}/submit", post(tools::submit_form))
@@ -582,6 +654,8 @@ fn router(state: AppState) -> Router {
         .route("/admin/settings/drain-mail", post(admin::drain_mail))
         .route("/admin/logout", post(admin::logout))
         .route("/admin", get(admin::dashboard))
+        .route("/admin/onboarding/dismiss", post(admin::dismiss_onboarding))
+        .route("/admin/quick-draft", post(admin::quick_draft))
         .route("/admin/posts", get(admin::list_posts))
         .route("/admin/posts/new", get(admin::new_post_form).post(admin::create_post))
         .route("/admin/posts/{id}/edit", get(admin::edit_post_form).post(admin::update_post))
@@ -677,7 +751,11 @@ async fn main() {
     // Default loopback (reverse proxy in front). Containers set
     // RUSTYWP_BIND=0.0.0.0 explicitly — never expose by accident.
     let bind = std::env::var("RUSTYWP_BIND").unwrap_or_else(|_| "127.0.0.1".into());
-    println!("RustyWP core on http://{bind}:{port}  (admin: /admin)");
+    println!("\n🦀 RustyWP is running!");
+    println!("   Site:  http://{bind}:{port}");
+    println!("   Admin: http://{bind}:{port}/admin");
+    println!("   First run? Log in with admin / rusty-admin, then change the password.");
+    println!("   Keep this terminal open — closing it stops the site. Ctrl+C to stop.\n");
     let listener = tokio::net::TcpListener::bind(format!("{bind}:{port}")).await.unwrap();
     axum::serve(listener, router(state))
         .with_graceful_shutdown(async {

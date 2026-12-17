@@ -3,13 +3,8 @@
 <article class="prose">
   <p class="back"><a href="/">← {{ site.title }}</a></p>
   <h1>{{ post.title }}</h1>
-  {% if post.categories or post.tags %}
-  <p class="meta">
-    {% if post.categories %}in {{ post.categories | join(', ') }}{% endif %}
-    {% if post.categories and post.tags %} · {% endif %}
-    {% if post.tags %}tagged {{ post.tags | join(', ') }}{% endif %}
-  </p>
-  {% endif %}
+  <p class="meta">{% if post.date %}<time datetime="{{ post.date }}">{{ post.date }}</time>{% endif %}{% if post.author %} by {{ post.author }}{% endif %}{% if post.category_links %} in {% for c in post.category_links %}<a href="{{ c.url }}">{{ c.name }}</a>{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}{% if post.tag_links %} · tagged {% for c in post.tag_links %}<a href="{{ c.url }}">{{ c.name }}</a>{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}</p>
+  {% if post.featured_image %}<img class="featured-img" src="{{ post.featured_image }}" alt="">{% endif %}
   <div class="content">{{ post.content }}</div>
   {% if post.fields %}
   <dl class="fields">
@@ -17,5 +12,5 @@
   </dl>
   {% endif %}
 </article>
-{% include "comments.html" %}
+{% if post.comments_open %}{% include "comments.html" %}{% endif %}
 {% include "footer.html" %}

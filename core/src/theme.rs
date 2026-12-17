@@ -362,7 +362,7 @@ pub fn post_value(p: &Post) -> Value { post_value_excerpt(p, None) }
 pub fn post_value_excerpt(p: &Post, excerpt_override: Option<String>) -> Value {
     let fields: Vec<Value> = p.meta.iter()
         .filter(|(k, _)| !k.starts_with('_'))
-        .map(|(k, v)| context! { key => k.clone(), value => v.clone() })
+        .map(|(k, v)| context! { key => k.replace('_', " "), value => v.clone() })
         .collect();
     let meta: std::collections::BTreeMap<String, String> = p.meta.iter()
         .filter(|(k, _)| !k.starts_with('_'))
@@ -380,6 +380,12 @@ pub fn post_value_excerpt(p: &Post, excerpt_override: Option<String>) -> Value {
         content => Value::from_safe_string(db::sanitize_html(&p.content)),
         fields => fields,
         meta => meta,
+        featured_image => minijinja::Value::from_safe_string(p.featured_image.clone()),
+        comments_open => p.comments_open,
+        date => p.created_at.get(..10).unwrap_or("").to_string(),
+        author => p.author_name.clone(),
+        category_links => p.categories.iter().map(|n| context!{name=>n.clone(),url=>minijinja::Value::from_safe_string(format!("/category/{}",db::slugify(n)))}).collect::<Vec<_>>(),
+        tag_links => p.tags.iter().map(|n| context!{name=>n.clone(),url=>minijinja::Value::from_safe_string(format!("/tag/{}",db::slugify(n)))}).collect::<Vec<_>>(),
         seo_title => p.seo_title.clone(),
         seo_description => p.seo_description.clone(),
     }
