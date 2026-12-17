@@ -113,6 +113,9 @@ impl AppState {
                     (SELECT COALESCE(SUM(LENGTH(value)),0) FROM settings) || ':' ||
                     (SELECT COALESCE(SUM(LENGTH(title)+LENGTH(content)),0) FROM posts) || ':' ||
                     (SELECT COUNT(*) FROM menu_items) || ':' ||
+                    (SELECT COALESCE(SUM(sort_order),0) FROM menu_items) || ':' ||
+                    (SELECT COALESCE(SUM(parent_id),0) FROM menu_items) || ':' ||
+                    (SELECT COALESCE(SUM(position),0) FROM menu_items) || ':' ||
                     (SELECT COUNT(*) FROM comments WHERE status='approved') || ':' ||
                     (SELECT COUNT(*) FROM plugin_state WHERE active=1)",
             [], |r| r.get::<_, String>(0)).unwrap_or_default()
@@ -299,7 +302,8 @@ pub fn migrate(c: &Connection) {
          CREATE TABLE IF NOT EXISTS media(
            id INTEGER PRIMARY KEY, filename TEXT NOT NULL, original_name TEXT NOT NULL,
            mime TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0,
-           uploaded_by INTEGER, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+           uploaded_by INTEGER, created_at TEXT NOT NULL DEFAULT (datetime('now')),
+           alt_text TEXT NOT NULL DEFAULT '');
          CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS login_attempts(
            username TEXT NOT NULL, attempted_at TEXT NOT NULL DEFAULT (datetime('now')));
@@ -318,7 +322,9 @@ pub fn migrate(c: &Connection) {
            menu_id INTEGER NOT NULL REFERENCES menus(id) ON DELETE CASCADE,
            label TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '',
            post_id INTEGER REFERENCES posts(id) ON DELETE SET NULL,
-           position INTEGER NOT NULL DEFAULT 0);
+           position INTEGER NOT NULL DEFAULT 0,
+           parent_id INTEGER NOT NULL DEFAULT 0,
+           sort_order INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE IF NOT EXISTS comments(
            id INTEGER PRIMARY KEY,
            post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
@@ -399,6 +405,15 @@ pub fn migrate(c: &Connection) {
            created_at TEXT NOT NULL DEFAULT (datetime('now')));",
     ).expect("migrate");
     // Upgrade path for the chunk-0 skeleton DB (posts without author/timestamps).
+    let column_exists = |table: &str, name: &str| -> bool {
+        c.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"),
+            [name], |r| r.get(0)).unwrap_or(false)
+    };
+    // Chunk 13: sort_order replaces position as the menu ordering key;
+    // remember whether it is new so existing rows can be backfilled once
+    // (below) without later migrations clobbering an intentional 0.
+    let sort_order_is_new = !column_exists("menu_items", "sort_order");
     for (table, col) in [
         ("posts", "author_id INTEGER"), ("posts", "created_at TEXT"),
         ("posts", "updated_at TEXT"), ("posts", "publish_at TEXT"),
@@ -416,14 +431,22 @@ pub fn migrate(c: &Connection) {
         ("plugin_outbox", "error TEXT NOT NULL DEFAULT ''"),
         ("posts", "featured_image TEXT NOT NULL DEFAULT ''"),
         ("posts", "comments_open INTEGER NOT NULL DEFAULT 1"),
+        // Chunk 13: nested menus (parent_id 0 = top level, WP-style) +
+        // explicit ordering, and media alt text for accessibility/SEO.
+        ("menu_items", "parent_id INTEGER NOT NULL DEFAULT 0"),
+        ("menu_items", "sort_order INTEGER NOT NULL DEFAULT 0"),
+        ("media", "alt_text TEXT NOT NULL DEFAULT ''"),
     ] {
         let name = col.split(' ').next().unwrap();
-        let exists: bool = c.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"),
-            [name], |r| r.get(0)).unwrap_or(false);
-        if !exists {
+        if !column_exists(table, name) {
             c.execute(&format!("ALTER TABLE {table} ADD COLUMN {col}"), []).ok();
         }
+    }
+    if sort_order_is_new {
+        // One-time backfill so pre-chunk-13 menus keep their order.
+        // `position` stays as the legacy mirror (backup/MCP read it);
+        // writers must keep position = sort_order until it is dropped.
+        c.execute("UPDATE menu_items SET sort_order=position", []).ok();
     }
 }
 
@@ -442,12 +465,16 @@ pub fn seed(c: &Connection) {
            ('footer_text','Carried home by Rusty. 🦀'),
            ('active_theme','rusty'),
            ('site_url',''),('admin_email',''),('site_languages','en'),('default_language','en');").ok();
-    c.execute_batch(
-        "INSERT OR IGNORE INTO posts(slug,title,content,kind) VALUES
-           ('hello-rusty','Hello Rusty 🦀','<p>Your WordPress site, rebuilt in Rust.</p>','post'),
-           ('about','About','<p>Carried home by Rusty.</p>','page');
-         INSERT OR IGNORE INTO categories(slug,name) VALUES('uncategorized','Uncategorized');",
-    ).ok();
+    // Sample content (chunk 13): fresh installs only — i.e. no posts at
+    // all yet. Existing sites never get sample rows backfilled or
+    // resurrected after deletion, and a second seed() is a no-op here
+    // because the sample posts now exist. Fail closed if the count
+    // query itself fails.
+    let fresh = c.query_row("SELECT COUNT(*) FROM posts", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(1) == 0;
+    if fresh {
+        seed_sample_content(c);
+    }
     // First admin: env override, else documented dev default. Only when no users exist.
     let count: i64 = c.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0)).unwrap_or(0);
     if count == 0 {
@@ -457,6 +484,77 @@ pub fn seed(c: &Connection) {
         c.execute("INSERT INTO users(username,email,password_hash,role) VALUES(?1,'',?2,'admin')",
                   rusqlite::params![user, hash]).expect("seed admin");
         eprintln!("[rustywp] seeded admin user '{user}' (set RUSTYWP_ADMIN_USER/PASS before first run to change)");
+    }
+    if fresh {
+        // Byline for the sample post: the first admin, once one exists.
+        c.execute(
+            "UPDATE posts SET author_id=(SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1)
+             WHERE slug='hello-rusty' AND author_id IS NULL", []).ok();
+    }
+}
+
+/// Fresh-install sample content: News/Guides (+ Uncategorized) categories,
+/// a featured sample post in News with an excerpt, an About page, and a
+/// primary menu (Home / News category / About page). There is no excerpt
+/// column — excerpts derive from content — so the sample post carries a
+/// full first paragraph plus `seo_description` as its explicit excerpt.
+/// `featured_image` stays empty: no media ships with core, and a guessed
+/// path would render as a broken image. Every insert is OR IGNORE /
+/// existence-checked, so re-running on a partially seeded DB is safe.
+fn seed_sample_content(c: &Connection) {
+    c.execute_batch(
+        "INSERT OR IGNORE INTO categories(slug,name) VALUES
+           ('uncategorized','Uncategorized'),('news','News'),('guides','Guides');",
+    ).ok();
+    c.execute(
+        "INSERT OR IGNORE INTO posts(slug,title,content,kind,seo_description,comments_open)
+         VALUES('hello-rusty','Hello Rusty 🦀',?1,'post',?2,1)",
+        rusqlite::params![
+            "<p>Welcome to your new site — your WordPress site, rebuilt in Rust. \
+             This sample post shows how a published post looks on the home page, \
+             in the News category, and in search and RSS. Edit it, replace it, \
+             or delete it whenever you are ready; Rusty will not bring it back.</p>\
+             <p>Categories like News and Guides keep posts organised, the primary \
+             menu links Home, News and your About page, and every post gets an \
+             excerpt like the one on this card. Carried home by Rusty. 🦀</p>",
+            "Welcome to your new RustyWP site. This sample post shows how a \
+             published post, its excerpt and the News category look — edit or \
+             delete it whenever you are ready.",
+        ],
+    ).ok();
+    c.execute(
+        "INSERT OR IGNORE INTO posts(slug,title,content,kind,comments_open)
+         VALUES('about','About','<p>Tell your visitors who you are. Carried home by Rusty.</p>','page',0)",
+        [],
+    ).ok();
+    // Featured sample post lives in News so the menu's News archive
+    // is never an empty first click.
+    c.execute(
+        "INSERT OR IGNORE INTO post_categories(post_id,category_id)
+         SELECT p.id, cat.id FROM posts p, categories cat
+         WHERE p.slug='hello-rusty' AND cat.slug='news'",
+        [],
+    ).ok();
+    // Primary menu, only when the site has no menu at all — never steal
+    // or duplicate a menu someone already made.
+    let menus: i64 = c.query_row("SELECT COUNT(*) FROM menus", [], |r| r.get(0)).unwrap_or(1);
+    if menus == 0
+        && c.execute("INSERT INTO menus(name,is_primary) VALUES('Primary',1)", []).is_ok() {
+            let menu_id = c.last_insert_rowid();
+            let about_id: Option<i64> = c.query_row(
+                "SELECT id FROM posts WHERE slug='about'", [], |r| r.get(0)).ok();
+            // position mirrors sort_order (legacy readers: backup/MCP).
+            for (label, url, post_id, order) in [
+                ("Home", "/", None, 0i64),
+                ("News", "/category/news", None, 1),
+                ("About", "", about_id, 2),
+            ] {
+                c.execute(
+                    "INSERT INTO menu_items(menu_id,label,url,post_id,position,parent_id,sort_order)
+                     VALUES(?1,?2,?3,?4,?5,0,?5)",
+                    rusqlite::params![menu_id, label, url, post_id, order],
+                ).ok();
+            }
     }
 }
 
@@ -622,9 +720,46 @@ pub fn kind_label(c: &Connection, kind: &str) -> String {
 }
 
 // ---------- menus ----------
+/// One menu item row (chunk 13). `parent_id` 0 = top level (WP-style);
+/// a child points at its parent item's id in the same menu. `sort_order`
+/// is the ordering key; `position` is its legacy mirror — writers must
+/// set both to the same value until backup/MCP stop reading `position`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct MenuItem {
+    pub id: i64,
+    pub menu_id: i64,
+    pub label: String,
+    pub url: String,
+    pub post_id: Option<i64>,
+    pub parent_id: i64,
+    pub sort_order: i64,
+    pub position: i64,
+}
+
+/// All items of one menu, flat, in display order
+/// (`sort_order`, then legacy `position`, then id). Nesting is the
+/// caller's job: group by `parent_id` (0 = top level).
+#[allow(dead_code)]
+pub fn list_menu_items(c: &Connection, menu_id: i64) -> Vec<MenuItem> {
+    let mut st = match c.prepare(
+        "SELECT id,menu_id,label,url,post_id,parent_id,sort_order,position
+         FROM menu_items WHERE menu_id=?1 ORDER BY sort_order, position, id") {
+        Ok(s) => s, Err(_) => return vec![],
+    };
+    st.query_map([menu_id], |r| Ok(MenuItem {
+        id: r.get(0)?, menu_id: r.get(1)?, label: r.get(2)?, url: r.get(3)?,
+        post_id: r.get(4)?, parent_id: r.get(5)?, sort_order: r.get(6)?,
+        position: r.get(7)?,
+    })).map(|rows| rows.filter_map(|x| x.ok()).collect()).unwrap_or_default()
+}
+
 /// Items of the primary menu (else earliest menu) that are safe to show
 /// publicly: custom-URL items always; post-linked items only while the
 /// target is visible, so draft/scheduled titles never leak via the header.
+/// Flat list in `sort_order` order (children inline after their parent
+/// when sort_order says so); nested rendering groups by `parent_id`
+/// via [`list_menu_items`] instead.
 pub fn public_menu_items(c: &Connection) -> Vec<(String, String)> {
     let menu_id: Option<i64> = c.query_row(
         "SELECT id FROM menus ORDER BY is_primary DESC, id ASC LIMIT 1", [],
@@ -635,7 +770,7 @@ pub fn public_menu_items(c: &Connection) -> Vec<(String, String)> {
                 (p.id IS NOT NULL AND p.status='publish'
                  AND (p.publish_at IS NULL OR p.publish_at <= datetime('now')))
          FROM menu_items mi LEFT JOIN posts p ON p.id = mi.post_id
-         WHERE mi.menu_id=?1 ORDER BY mi.position, mi.id") {
+         WHERE mi.menu_id=?1 ORDER BY mi.sort_order, mi.position, mi.id") {
         Ok(s) => s, Err(_) => return vec![],
     };
     type MenuRow = (String, String, Option<i64>, Option<String>, Option<String>, bool);
@@ -801,6 +936,110 @@ mod tests {
         seed(&c);
         let n: i64 = c.query_row("SELECT COUNT(*) FROM users WHERE role='admin'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
+    }
+    #[test]
+    fn fresh_seed_sample_content_idempotent() {
+        let c = Connection::open_in_memory().unwrap();
+        migrate(&c);
+        seed(&c);
+        // Categories: News + Guides (+ legacy Uncategorized).
+        let cats: Vec<String> = {
+            let mut st = c.prepare("SELECT slug FROM categories ORDER BY slug").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().filter_map(|x| x.ok()).collect()
+        };
+        assert_eq!(cats, vec!["guides", "news", "uncategorized"]);
+        // Featured sample post: in News, excerpt text present, authored.
+        let hello = visible_post_by_slug(&c, "hello-rusty").unwrap();
+        assert_eq!(hello.categories, vec!["News"]);
+        assert!(!hello.seo_description.is_empty(), "explicit excerpt");
+        assert!(hello.content.contains("sample post"), "derived excerpt source");
+        assert!(hello.author_id.is_some(), "admin byline");
+        let about = visible_post_by_slug(&c, "about").unwrap();
+        assert!(!about.comments_open, "pages ship comments-off");
+        // Primary menu: Home / News category / About page, in order.
+        assert_eq!(public_menu_items(&c), vec![
+            ("Home".to_string(), "/".to_string()),
+            ("News".to_string(), "/category/news".to_string()),
+            ("About".to_string(), "/about".to_string()),
+        ]);
+        let menu_id: i64 = c.query_row(
+            "SELECT id FROM menus WHERE is_primary=1", [], |r| r.get(0)).unwrap();
+        let items = list_menu_items(&c, menu_id);
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().all(|i| i.parent_id == 0));
+        assert_eq!(items.iter().map(|i| i.sort_order).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(items.iter().map(|i| i.position).collect::<Vec<_>>(), vec![0, 1, 2],
+                   "position mirrors sort_order");
+        assert_eq!(items[2].post_id, Some(about.id));
+        // Idempotent: seeding again duplicates nothing.
+        seed(&c);
+        seed(&c);
+        for (table, want) in [("posts", 2), ("categories", 3), ("menus", 1),
+                              ("menu_items", 3), ("users", 1)] {
+            let n: i64 = c.query_row(
+                &format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, want, "{table} after re-seed");
+        }
+    }
+    #[test]
+    fn seed_never_backfills_existing_site() {
+        let c = Connection::open_in_memory().unwrap();
+        migrate(&c);
+        c.execute("INSERT INTO posts(slug,title,kind) VALUES('mine','Mine','post')", []).unwrap();
+        seed(&c);
+        // No sample post/page/categories/menu on a site that has content.
+        for (sql, want) in [
+            ("SELECT COUNT(*) FROM posts", 1),
+            ("SELECT COUNT(*) FROM categories", 0),
+            ("SELECT COUNT(*) FROM menus", 0),
+            ("SELECT COUNT(*) FROM menu_items", 0),
+        ] {
+            let n: i64 = c.query_row(sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(n, want, "{sql}");
+        }
+        assert!(visible_post_by_slug(&c, "mine").is_some());
+    }
+    #[test]
+    fn chunk13_columns_migrate_and_backfill_once() {
+        // Pre-chunk-13 menu_items/media (no parent_id/sort_order/alt_text).
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE menus(id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+               is_primary INTEGER NOT NULL DEFAULT 0,
+               created_at TEXT NOT NULL DEFAULT (datetime('now')));
+             CREATE TABLE menu_items(id INTEGER PRIMARY KEY,
+               menu_id INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '',
+               url TEXT NOT NULL DEFAULT '', post_id INTEGER,
+               position INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE media(id INTEGER PRIMARY KEY, filename TEXT NOT NULL,
+               original_name TEXT NOT NULL, mime TEXT NOT NULL DEFAULT '',
+               size INTEGER NOT NULL DEFAULT 0, uploaded_by INTEGER,
+               created_at TEXT NOT NULL DEFAULT (datetime('now')));
+             INSERT INTO menus(id,name,is_primary) VALUES(1,'Main',1);
+             INSERT INTO menu_items(menu_id,label,url,position) VALUES(1,'B','/b',7),(1,'A','/a',3);
+             INSERT INTO media(filename,original_name) VALUES('x.png','x.png');",
+        ).unwrap();
+        migrate(&c);
+        let items = list_menu_items(&c, 1);
+        assert_eq!(items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+                   vec!["A", "B"], "sort_order backfilled from position");
+        assert_eq!(items.iter().map(|i| (i.parent_id, i.sort_order)).collect::<Vec<_>>(),
+                   vec![(0, 3), (0, 7)]);
+        let alt: String = c.query_row("SELECT alt_text FROM media", [], |r| r.get(0)).unwrap();
+        assert_eq!(alt, "");
+        // Backfill is one-time: an intentional sort_order=0 survives
+        // later migrations, and new rows default parent_id/sort_order/alt.
+        c.execute("UPDATE menu_items SET sort_order=0 WHERE label='B'", []).unwrap();
+        migrate(&c);
+        let b = list_menu_items(&c, 1).into_iter().find(|i| i.label == "B").unwrap();
+        assert_eq!(b.sort_order, 0);
+        c.execute("INSERT INTO menu_items(menu_id,label,url) VALUES(1,'C','/c')", []).unwrap();
+        let items = list_menu_items(&c, 1);
+        let child_parent = items[0].id;
+        c.execute("UPDATE menu_items SET parent_id=?1 WHERE label='C'",
+                  [child_parent]).unwrap();
+        let items = list_menu_items(&c, 1);
+        assert_eq!(items.iter().find(|i| i.label == "C").unwrap().parent_id, child_parent);
     }
     #[test]
     fn role_rules() {

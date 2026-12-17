@@ -171,8 +171,8 @@ async fn health_and_security_headers_and_admin_js() {
     let (st, h, body) = get(&a, "/up", None).await;
     assert_eq!((st, body.as_str()), (StatusCode::OK, "ok"));
     assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
-    assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
-    assert!(h[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("frame-ancestors 'none'"));
+    assert_eq!(h[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+    assert!(h[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("frame-ancestors 'self'"));
     let (st, h, body) = get(&a, "/admin.js", None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(h[header::CONTENT_TYPE].to_str().unwrap().contains("javascript"));
@@ -4525,7 +4525,7 @@ fn registry_install_checksum_and_slug_gate() {
     let mut wrong = entry.clone();
     wrong.sha256 = "b".repeat(64);
     assert!(registry::install_bytes(&a.state, &wrong, &zip)
-        .unwrap_err().contains("checksum mismatch"));
+        .unwrap_err().contains("did not match"));
     assert!(!a.plugins.join("reg-plugin").exists());
     // Happy path: installed, inactive.
     assert_eq!(registry::install_bytes(&a.state, &entry, &zip).unwrap(), "reg-plugin");
@@ -4537,7 +4537,7 @@ fn registry_install_checksum_and_slug_gate() {
     let entry2 = registry_entry("promised-plugin", "plugin",
         "https://example.com/x.zip", &registry::sha256_hex(&zip2));
     assert!(registry::install_bytes(&a.state, &entry2, &zip2)
-        .unwrap_err().contains("rolled back"));
+        .unwrap_err().contains("removed it again"));
     assert!(!a.plugins.join("other-plugin").exists());
     // Theme install through the same gate.
     let tzip = registry_theme_zip("reg-theme");
@@ -5019,4 +5019,164 @@ async fn menu_term_picker_and_registry_error_styled() {
         form(&[("csrf","bad")])).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert!(body.contains("Back to admin") && body.contains("RustyWP"));
+}
+
+// ---------------- chunk 13: P1/P2 QA fixes ----------------
+#[tokio::test]
+async fn chunk13_posts_list_search_tabs_bulk_and_editor_sidebar() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    let (_, _, body) = get(&a, "/admin/posts?kind=post&status=draft&q=secret", Some(&cookie)).await;
+    assert!(body.contains("Secret Draft") && !body.contains("Hello World"));
+    assert!(body.contains("Published (") && body.contains("Bulk action"));
+    // Editor: sticky bar, category checkboxes, tag datalist, featured grid.
+    let (_, _, body) = get(&a, "/admin/posts/1/edit", Some(&cookie)).await;
+    assert!(body.contains("sticky-bar") && body.contains("category_checks")
+        && body.contains("tag-suggestions") && body.contains("featured_image"));
+    // Bulk draft then publish; author cannot bulk others' posts.
+    let (st, _, _) = post_form(&a, "/admin/posts/bulk", Some(&cookie),
+        format!("csrf={csrf}&kind=post&action=draft&id_1=1&id_3=1")).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE id IN (1,3) AND status='draft'"), 2);
+    let (acookie, acsrf) = session(&a, AUTHOR);
+    post_form(&a, "/admin/posts/bulk", Some(&acookie),
+        format!("csrf={acsrf}&kind=post&action=publish&id_1=1&id_3=1")).await;
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE id=1 AND status='draft'"), 1,
+        "author must not publish admin post");
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE id=3 AND status='publish'"), 1);
+    // Bad CSRF refused.
+    let (st, _, _) = post_form(&a, "/admin/posts/bulk", Some(&cookie),
+        "csrf=wrong&kind=post&action=delete&id_1=1".into()).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM posts WHERE id=1"), 1);
+}
+
+#[tokio::test]
+async fn chunk13_media_search_alt_copy_and_customizer_preview() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    { let c = a.state.db();
+      c.execute("INSERT INTO media(filename,original_name,mime,size,uploaded_by,thumb_filename,alt_text)
+                 VALUES('cat.png','cat.png','image/png',10,1,'thumb-cat.png','A cat')", []).unwrap(); }
+    let (_, _, body) = get(&a, "/admin/media?q=cat", Some(&cookie)).await;
+    assert!(body.contains("Copy URL") && body.contains("A cat") && body.contains("data-copy"));
+    let (_, _, body) = get(&a, "/admin/media?q=zzz", Some(&cookie)).await;
+    assert!(!body.contains("cat.png"));
+    let (st, _, _) = post_form(&a, "/admin/media/1/alt", Some(&cookie),
+        form(&[("csrf",&csrf),("alt_text","Orange cat sleeping")])).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM media WHERE alt_text='Orange cat sleeping'"), 1);
+    // Author cannot edit admin's media alt.
+    let (acookie, acsrf) = session(&a, AUTHOR);
+    let (st, _, _) = post_form(&a, "/admin/media/1/alt", Some(&acookie),
+        form(&[("csrf",&acsrf),("alt_text","hacked")])).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (_, _, body) = get(&a, "/admin/customizer", Some(&cookie)).await;
+    assert!(body.contains("preview-frame") && body.contains("accent-picker")
+        && body.contains("logo-preview"));
+}
+
+#[tokio::test]
+async fn chunk13_smtp_settings_form_and_site_url_warning() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    let (_, _, body) = get(&a, "/admin/settings", Some(&cookie)).await;
+    assert!(body.contains("Email (SMTP)") && body.contains("Site URL is blank"));
+    let (st, _, _) = post_form(&a, "/admin/settings/smtp", Some(&cookie), form(&[
+        ("csrf",&csrf),("smtp_host","smtp.example.com"),("smtp_port","587"),
+        ("smtp_user","site@example.com"),("smtp_pass","secret-pass"),
+        ("smtp_from","site@example.com"),("smtp_tls","starttls")])).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let (_, _, body) = get(&a, "/admin/settings", Some(&cookie)).await;
+    assert!(body.contains("smtp.example.com"));
+    assert!(!body.contains("secret-pass"), "password must never be echoed");
+    // Blank password keeps saved one.
+    post_form(&a, "/admin/settings/smtp", Some(&cookie), form(&[
+        ("csrf",&csrf),("smtp_host","smtp2.example.com"),("smtp_port","465"),
+        ("smtp_user","site@example.com"),("smtp_pass",""),
+        ("smtp_from","site@example.com"),("smtp_tls","implicit")])).await;
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM settings WHERE key='smtp_pass' AND value='secret-pass'"), 1);
+    // Invalid port refused; author refused.
+    let (st, _, _) = post_form(&a, "/admin/settings/smtp", Some(&cookie), form(&[
+        ("csrf",&csrf),("smtp_host","x"),("smtp_port","99999"),
+        ("smtp_user",""),("smtp_pass",""),("smtp_from",""),("smtp_tls","off")])).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (acookie, acsrf) = session(&a, AUTHOR);
+    let (st, _, _) = post_form(&a, "/admin/settings/smtp", Some(&acookie),
+        form(&[("csrf",&acsrf),("smtp_host","evil.example.com")])).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn chunk13_menu_nesting_edit_reorder_warnings() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    post_form(&a, "/admin/menus", Some(&cookie),
+        form(&[("csrf",&csrf),("name","Main"),("is_primary","1")])).await;
+    let menu_id = db_count(&a, "SELECT MAX(id) FROM menus");
+    for (label, url) in [("Home","/"),("Home","/"),("Broken","/no-such-page")] {
+        post_form(&a, &format!("/admin/menus/{menu_id}/items"), Some(&cookie),
+            form(&[("csrf",&csrf),("label",label),("url",url),("post_id",""),("position","0")])).await;
+    }
+    let (_, _, body) = get(&a, "/admin/menus", Some(&cookie)).await;
+    assert!(body.contains("duplicate?") && body.contains("broken link?")
+        && body.contains("draggable=\"true\""));
+    let first = db_count(&a, "SELECT MIN(id) FROM menu_items");
+    let second = first + 1;
+    // Nest second under first, rename it.
+    let (st, _, _) = post_form(&a,
+        &format!("/admin/menus/{menu_id}/items/{second}/edit"), Some(&cookie),
+        form(&[("csrf",&csrf),("label","Nested"),("url","/hello"),
+               ("parent_id",&first.to_string())])).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(db_count(&a, &format!(
+        "SELECT COUNT(*) FROM menu_items WHERE id={second} AND parent_id={first} AND label='Nested'")), 1);
+    // Reorder: broken first.
+    let third = first + 2;
+    post_form(&a, &format!("/admin/menus/{menu_id}/reorder"), Some(&cookie),
+        form(&[("csrf",&csrf),("ids",&format!("{third},{first},{second}"))])).await;
+    assert_eq!(db_count(&a, &format!(
+        "SELECT COUNT(*) FROM menu_items WHERE id={third} AND sort_order=0 AND position=0")), 1);
+}
+
+#[tokio::test]
+async fn chunk13_users_edit_delete_reset_and_author_dashboard() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    // Edit author2: role editor + password reset revokes sessions.
+    let (u2cookie, _) = session(&a, AUTHOR2);
+    let (st, _, _) = post_form(&a, "/admin/users/4/edit", Some(&cookie), form(&[
+        ("csrf",&csrf),("email","two@example.com"),("role","editor"),
+        ("password","new-password-123")])).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM users WHERE id=4 AND role='editor'"), 1);
+    let (st, _, _) = get(&a, "/admin", Some(&u2cookie)).await;
+    assert_eq!(st, StatusCode::SEE_OTHER, "old session revoked after reset");
+    // Last admin cannot be demoted or deleted; self-delete refused.
+    let (st, _, _) = post_form(&a, "/admin/users/1/edit", Some(&cookie), form(&[
+        ("csrf",&csrf),("email","a@example.com"),("role","author"),("password","")])).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = post_form(&a, "/admin/users/1/delete", Some(&cookie),
+        form(&[("csrf",&csrf)])).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = post_form(&a, "/admin/users/4/delete", Some(&cookie),
+        form(&[("csrf",&csrf)])).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM users WHERE id=4"), 0);
+    // Author dashboard counts are own-only (1 published + 1 draft = 2 posts).
+    let (acookie, _) = session(&a, AUTHOR);
+    let (_, _, body) = get(&a, "/admin", Some(&acookie)).await;
+    assert!(body.contains("<div class=\"stat\">2</div>"), "{body:.400}");
+}
+
+#[tokio::test]
+async fn chunk13_404_search_recent_and_no_admin_footer_link() {
+    let a = app();
+    let (st, _, body) = get(&a, "/definitely-not-here", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(body.contains("Search the site") && body.contains("Recent posts")
+        && body.contains("Hello World"));
+    let (_, _, body) = get(&a, "/", None).await;
+    assert!(!body.contains("href=\"/admin\">Admin</a>"),
+        "visitors must not see an Admin link");
 }

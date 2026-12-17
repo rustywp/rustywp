@@ -15,6 +15,8 @@
 //! updates page, i18n translations/hreflang, REST completeness.
 //! Chunk 12: category/tag archives, RSS, featured images, sidebar admin,
 //! dashboard widgets, onboarding.
+//! Chunk 13: P1/P2 QA fixes — rich-text editor, media grid, SMTP settings,
+//! menu nesting/drag, customizer preview, user management, polish.
 //! Single binary, SQLite.
 //! This is the target the WP2Rust converter converts INTO.
 //! Modules: db (schema/state), auth (argon2 + sessions), admin (UI),
@@ -62,8 +64,15 @@ fn filtered_card(state: &AppState, p: &Post) -> minijinja::Value {
 }
 
 fn not_found(state: &AppState) -> Response {
+    let recent: Vec<minijinja::Value> = {
+        let c = state.db();
+        let lang = db::default_language(&c);
+        db::list_posts(&c, true).into_iter()
+            .filter(|p| p.kind == "post" && p.lang == lang).take(5)
+            .map(|p| theme::post_value(&p)).collect()
+    };
     (StatusCode::NOT_FOUND, Html(theme::render(state, &theme::candidates_404(),
-        context! { page_title => "Not found" }))).into_response()
+        context! { page_title => "Not found", posts => recent }))).into_response()
 }
 
 /// Theme assets: /theme-assets/style.css and /theme-assets/assets/{file}.
@@ -466,9 +475,51 @@ async fn health() -> &'static str { "ok" }
 /// Confirm-before-delete without inline script (keeps CSP script-src 'self').
 async fn admin_js() -> Response {
     ([(header::CONTENT_TYPE, "text/javascript")],
-     "document.addEventListener('submit',function(e){var f=e.target;if(f.dataset&&f.dataset.confirm&&!confirm(f.dataset.confirm)){e.preventDefault();}});document.addEventListener('click',function(e){if(e.target.id==='nav-toggle'){var s=document.getElementById('sidebar');var open=s.classList.toggle('open');e.target.setAttribute('aria-expanded',open);}});")
-        .into_response()
+     format!("{ADMIN_JS}\n{}", tools::FIELD_BUILDER_JS)).into_response()
 }
+
+const ADMIN_JS: &str = r#"
+document.addEventListener('submit',function(e){var f=e.target;
+  if(f.dataset&&f.dataset.confirm&&!confirm(f.dataset.confirm)){e.preventDefault();}});
+document.addEventListener('click',function(e){
+  if(e.target.id==='nav-toggle'){var s=document.getElementById('sidebar');
+    var open=s.classList.toggle('open');e.target.setAttribute('aria-expanded',open);}
+  var copy=e.target.closest?e.target.closest('[data-copy]'):null;
+  if(copy){var url=location.origin+copy.dataset.copy;
+    if(navigator.clipboard){navigator.clipboard.writeText(url);}
+    copy.textContent='Copied!';setTimeout(function(){copy.textContent='Copy URL';},1500);}
+});
+document.addEventListener('input',function(e){
+  if(e.target.id==='accent-picker'){var t=document.getElementById('accent-text');
+    if(t){t.value=e.target.value.toUpperCase();}}
+  if(e.target.id==='accent-text'){var pk=document.getElementById('accent-picker');
+    if(pk&&/^#[0-9a-fA-F]{6}$/.test(e.target.value)){pk.value=e.target.value;}}
+  if(e.target.id==='logo-select'){var img=document.getElementById('logo-preview');
+    if(img){img.src=e.target.value;img.style.display=e.target.value?'':'none';}}
+});
+// Menu drag reorder: drag rows, then POST the new order (CSRF from page form).
+var dragRow=null;
+document.addEventListener('dragstart',function(e){
+  dragRow=e.target.closest?e.target.closest('.menu-row'):null;});
+document.addEventListener('dragover',function(e){
+  var row=e.target.closest?e.target.closest('.menu-row'):null;
+  if(dragRow&&row&&row!==dragRow&&row.dataset.menuId===dragRow.dataset.menuId){
+    e.preventDefault();
+    var rect=row.getBoundingClientRect();
+    var after=(e.clientY-rect.top)>rect.height/2;
+    row.parentNode.insertBefore(dragRow,after?row.nextSibling:row);}});
+document.addEventListener('dragend',function(){
+  if(!dragRow){return;}
+  var menuId=dragRow.dataset.menuId;
+  var rows=document.querySelectorAll('.menu-row[data-menu-id="'+menuId+'"]');
+  var ids=[].map.call(rows,function(r){return r.dataset.itemId;}).join(',');
+  var csrf=document.querySelector('input[name="csrf"]');
+  var body=new URLSearchParams();body.set('csrf',csrf?csrf.value:'');body.set('ids',ids);
+  fetch('/admin/menus/'+menuId+'/reorder',{method:'POST',
+    headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body})
+    .then(function(){location.reload();});
+  dragRow=null;});
+"#;
 
 async fn admin_editor_js() -> Response {
     ([(header::CONTENT_TYPE, "text/javascript")], admin::EDITOR_JS).into_response()
@@ -478,11 +529,11 @@ async fn security_headers(req: axum::extract::Request, next: axum::middleware::N
     let mut r = next.run(req).await;
     let h = r.headers_mut();
     h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
-    h.insert(header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
+    h.insert(header::X_FRAME_OPTIONS, "SAMEORIGIN".parse().unwrap());
     h.insert(header::REFERRER_POLICY, "same-origin".parse().unwrap());
     // Only set CSP if the handler did not (uploads use the stricter sandbox).
     h.entry(header::CONTENT_SECURITY_POLICY).or_insert_with(|| {
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;          font-src https://fonts.gstatic.com; img-src 'self' https: data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;          font-src https://fonts.gstatic.com; img-src 'self' https: data:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
             .parse().unwrap()
     });
     r
@@ -652,6 +703,8 @@ fn router(state: AppState) -> Router {
         .route("/admin/profile/totp/disable", post(admin::totp_disable))
         .route("/admin/updates", get(admin::updates_page))
         .route("/admin/settings/drain-mail", post(admin::drain_mail))
+        .route("/admin/settings/smtp", post(admin::save_smtp))
+        .route("/admin/settings/smtp/test", post(admin::test_smtp))
         .route("/admin/logout", post(admin::logout))
         .route("/admin", get(admin::dashboard))
         .route("/admin/onboarding/dismiss", post(admin::dismiss_onboarding))
@@ -660,19 +713,25 @@ fn router(state: AppState) -> Router {
         .route("/admin/posts/new", get(admin::new_post_form).post(admin::create_post))
         .route("/admin/posts/{id}/edit", get(admin::edit_post_form).post(admin::update_post))
         .route("/admin/posts/{id}/delete", post(admin::delete_post))
+        .route("/admin/posts/bulk", post(admin::bulk_posts))
         .route("/admin/categories", get(admin::categories).post(admin::create_category))
         .route("/admin/categories/{id}/delete", post(admin::delete_category))
         .route("/admin/tags", get(admin::tags).post(admin::create_tag))
         .route("/admin/tags/{id}/delete", post(admin::delete_tag))
         .route("/admin/media", get(admin::media_page).post(admin::upload_media))
         .route("/admin/media/{id}/delete", post(admin::delete_media))
+        .route("/admin/media/{id}/alt", post(admin::save_media_alt))
         .route("/admin/users", get(admin::users_page).post(admin::create_user))
+        .route("/admin/users/{id}/edit", post(admin::edit_user))
+        .route("/admin/users/{id}/delete", post(admin::delete_user))
         .route("/admin/settings", get(admin::settings_page).post(admin::save_settings))
         .route("/admin/posts/{id}/revisions/{rev_id}/restore", post(admin::restore_revision))
         .route("/admin/menus", get(admin::menus_page).post(admin::create_menu))
         .route("/admin/menus/{id}/delete", post(admin::delete_menu))
         .route("/admin/menus/{id}/items", post(admin::create_menu_item))
         .route("/admin/menus/{menu_id}/items/{item_id}/delete", post(admin::delete_menu_item))
+        .route("/admin/menus/{menu_id}/items/{item_id}/edit", post(admin::edit_menu_item))
+        .route("/admin/menus/{menu_id}/reorder", post(admin::reorder_menu_items))
         .route("/admin/comments", get(admin::comments_page))
         .route("/admin/comments/{id}/approve", post(admin::approve_comment))
         .route("/admin/comments/{id}/spam", post(admin::spam_comment))
@@ -734,8 +793,10 @@ async fn main() {
     let pool = db::DbPool::open(std::path::Path::new(&db_path));
     println!("[rustywp] db pool: {} connections (WAL)", pool.size());
     let state = AppState::new(pool, uploads, themes, plugins);
-    // Mail queue drainer: every 60s when SMTP configured (chunk 11).
-    if mail::configured() {
+    // Mail queue drainer: every 60s (chunk 11/13). Always spawned so
+    // SMTP added later in Admin → Settings starts draining without a
+    // restart; drain() no-ops while unconfigured.
+    {
         let st = state.clone();
         tokio::spawn(async move {
             loop {
