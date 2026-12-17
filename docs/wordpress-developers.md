@@ -1,0 +1,79 @@
+# For WordPress developers 🦀
+
+RustyWP keeps the concepts you know and drops the parts that hurt.
+Same mental model, safer machinery. Not affiliated with WordPress or
+Automattic; your PHP code does not run here — you rebuild it, usually
+smaller.
+
+## Concept map
+
+| WordPress | RustyWP | Honest difference |
+|---|---|---|
+| `add_action('publish_post', …)` | `post_published` hook in a WASM plugin | JSON payload, sandboxed, declare it in `plugin.toml` |
+| `add_filter('the_content', …)` | `page_render` hook returning HTML to append | Append-only for now; output is sanitized; no mutating core HTML yet |
+| Other actions/filters | `comment_submitted`, `form_submitted` | Only 4 hooks today — see [hooks.md](hooks.md); more via RFC |
+| Plugin = PHP folder, full server access | Plugin = `plugin.toml` + `plugin.wasm`, declared permissions | No filesystem/network/WASI; crash or loop = killed + logged, site stays up |
+| `register_post_type()` | Custom post types in Admin → Types | Same idea: own archive `/type/{slug}`, own REST collection |
+| Custom fields / post meta | Custom fields (`key=value`, `_key` = private) | Private keys never reach public pages or REST |
+| Theme hierarchy (`single.php`, `page.php`…) | `single.html`, `page.html`, `archive.html`, `search.html`, `404.html`, `home.html` | minijinja templates, autoescaping on; child → parent → built-in fallback per template |
+| Child themes | `parent = "rusty"` in `theme.toml` | Override only what you change |
+| `functions.php` | Nothing — by design | Logic belongs in a plugin, presentation in the theme |
+| Shortcodes `[contact-form]` | `[form slug]` built-in embed | One built-in embed today; no general shortcode API yet |
+| `wp-json/wp/v2/posts` | Same paths: `/wp-json/wp/v2/posts`, `/pages`, `/{type}` | Read-only collections today; no write REST yet |
+| Options API (`get_option`) | Settings + per-plugin namespaced settings | Plugins cannot read each other's or core's settings |
+| Transients / object cache | Not yet | Single binary + SQLite is fast; cache layer is on the spec, not shipped |
+| `wp_remote_get()` | `http_fetch` host call | GET-only, exact-host allowlist in manifest, private IPs refused, https not yet |
+| `wp_mail()` | `send_email` host call | Queues to an outbox; no SMTP transport yet |
+| Roles & capabilities | admin / editor / author + ownership rules | Fewer roles, enforced on every route |
+| Media library | Media library, extension allowlist, safe filenames | No image resizing/WebP yet |
+| Menus, widgets | Menus yes; widgets no | Use theme templates + customizer instead |
+| Revisions, scheduling | Both built in | Scheduled posts invisible everywhere until due |
+| Comments + moderation | Built in, pending by default | Honeypot + rate limit; email never public |
+| SEO plugins (Yoast/RankMath) | SEO built in; Yoast/RankMath meta imported from WXR | Meta/OG/Twitter, sitemap, robots, redirects, breadcrumbs |
+| Form plugins (CF7 etc.) | Forms built in | Fields, inbox, CSV export, `form_submitted` hook |
+| Backup plugins | Backup export/restore built in | Content + media zip; themes/plugins folders not included yet |
+| `wp-config.php` | Environment variables | `RUSTYWP_ADMIN_USER/PASS`, `PORT`, `RUSTYWP_DB`… see [deployment.md](deployment.md) |
+| WP-CLI | Not yet | Admin + MCP + REST today; CLI is planned (chunk 7) |
+| Multisite | Not yet | Data model is multisite-ready; UI is not shipped |
+| WooCommerce / Elementor | Not supported | Honest no. Converter labels these manual today |
+
+## How a plugin differs, concretely
+
+WordPress: drop PHP in `wp-content/plugins`, it runs with full access.
+RustyWP: compile to WebAssembly, declare minimum permissions, admin
+reviews them before activation:
+
+```toml
+name = "Hello Rusty"
+version = "0.1.0"
+permissions = ["settings"]        # read_posts, write_posts, read_media,
+                                  # send_email, http_fetch, settings
+hooks = ["page_render"]
+```
+
+`write_posts` can only create **drafts** — a human publishes, always.
+Full reference: [plugins.md](plugins.md) and the
+[plugin SDK](../core/docs/plugin-sdk.md). Start from
+`core/examples/hello-rusty/`.
+
+## How a theme differs, concretely
+
+No PHP in templates. `templates/single.html` with documented context
+(`site`, `menu`, `post`, `comments`, `seo`, `breadcrumbs`), autoescaping
+on, never `|safe` user data. A broken theme cannot take the site down —
+the built-in Rusty theme is the final fallback for every template.
+Guide: [themes.md](themes.md).
+
+## Moving a site over
+
+Scan first at [rustywp.com](https://rustywp.com) for a migration score,
+then export WXR from WordPress and import at **Admin → Import**
+(dry-run report before anything changes). Limits are listed honestly in
+[migration-from-wordpress.md](migration-from-wordpress.md).
+
+## For your AI agent
+
+Point it at `llms.txt` on the docs site, `AGENTS.md` + `SKILL.md` in
+the repo, and give it an MCP key (Admin → API Keys). It can read
+published content and create drafts; it cannot publish. See
+[mcp-and-ai-agents.md](mcp-and-ai-agents.md).
