@@ -6,15 +6,29 @@
 //! and AUTH PLAIN, header-injection guards, RFC 2047 encoded-word subjects,
 //! quoted-printable bodies and dot-stuffing.
 //!
-//! Configuration comes from the environment:
-//! - `RUSTYWP_SMTP_HOST` (required) — hostname or IP of the SMTP server.
-//! - `RUSTYWP_SMTP_PORT` — defaults: 587 (STARTTLS), 465 (implicit), 25 (off).
-//! - `RUSTYWP_SMTP_USER` / `RUSTYWP_SMTP_PASS` — both or neither.
-//! - `RUSTYWP_SMTP_FROM` — bare address or `Name <addr>`; falls back to
-//!   `RUSTYWP_SMTP_USER` when that is itself an email address.
-//! - `RUSTYWP_SMTP_TLS` — `off` | `starttls` | `implicit`. When unset:
-//!   implicit on port 465, STARTTLS otherwise (including port 25 — set
-//!   `off` explicitly for a plaintext local relay).
+//! Configuration is layered (chunk 13): the `settings` table keys
+//! `smtp_host` / `smtp_port` / `smtp_user` / `smtp_pass` / `smtp_from` /
+//! `smtp_tls` (set from Admin → Settings) form the base, and each
+//! `RUSTYWP_SMTP_*` environment variable overrides the matching setting
+//! when set to a non-empty value (empty/whitespace env values are ignored
+//! and fall through to the setting; the password is the exception — it is
+//! taken verbatim, so only a fully empty env password falls through).
+//! Resolve with [`smtp_config`]; [`smtp_source`] reports where the winning
+//! values came from. The fields:
+//! - host (required) — hostname or IP of the SMTP server.
+//! - port — defaults: 587 (STARTTLS), 465 (implicit), 25 (off).
+//! - user / pass — both or neither (after layering).
+//! - from — bare address or `Name <addr>`; falls back to the user when
+//!   that is itself an email address.
+//! - tls — `off` | `starttls` | `implicit`. When unset: implicit on
+//!   port 465, STARTTLS otherwise (including port 25 — set `off`
+//!   explicitly for a plaintext local relay).
+//!
+//! `smtp_pass` is stored as-is (plaintext) in the settings table — there
+//! is no encryption at rest for it, so protect the database file like a
+//! credential, never render the stored value back into a page, and prefer
+//! `RUSTYWP_SMTP_PASS` from the environment / a secrets manager where
+//! available. `Debug` for [`SmtpConfig`] redacts it.
 //!
 //! Limits (deliberate, KISS): plain text only — no HTML, attachments, Cc/Bcc
 //! or multiple recipients; ASCII email addresses only (no SMTPUTF8 / quoted
@@ -48,8 +62,9 @@ pub enum TlsMode {
     Implicit,
 }
 
-/// SMTP server configuration. Build with [`SmtpConfig::from_env`], or by
-/// hand in tests. `Debug` redacts the password.
+/// SMTP server configuration. Build with [`smtp_config`] (settings +
+/// env), [`SmtpConfig::from_env`] (env only), or by hand in tests.
+/// `Debug` redacts the password.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SmtpConfig {
     pub host: String,
@@ -74,8 +89,13 @@ impl std::fmt::Debug for SmtpConfig {
     }
 }
 
+/// Short alias for [`SmtpConfig`] (the resolved-config type).
+pub type Config = SmtpConfig;
+
 impl SmtpConfig {
-    /// Read config from `RUSTYWP_SMTP_*` environment variables.
+    /// Read config from `RUSTYWP_SMTP_*` environment variables only,
+    /// ignoring the settings table. Prefer [`smtp_config`] (layered);
+    /// this remains for env-only checks and tests.
     /// `None` when unconfigured or misconfigured (missing host/From,
     /// user without password, unparseable port/TLS mode, …) — callers treat
     /// that as "mail not set up" and keep messages queued.
@@ -84,7 +104,106 @@ impl SmtpConfig {
     }
 }
 
-/// True when SMTP is configured via the environment.
+/// The `RUSTYWP_SMTP_*` keys, in field order.
+const SMTP_ENV_KEYS: [&str; 6] = [
+    "RUSTYWP_SMTP_HOST",
+    "RUSTYWP_SMTP_PORT",
+    "RUSTYWP_SMTP_USER",
+    "RUSTYWP_SMTP_PASS",
+    "RUSTYWP_SMTP_FROM",
+    "RUSTYWP_SMTP_TLS",
+];
+
+/// Settings-table key matching an env key (`RUSTYWP_SMTP_HOST` → `smtp_host`).
+fn setting_key_for_env(env_key: &str) -> &'static str {
+    match env_key {
+        "RUSTYWP_SMTP_HOST" => "smtp_host",
+        "RUSTYWP_SMTP_PORT" => "smtp_port",
+        "RUSTYWP_SMTP_USER" => "smtp_user",
+        "RUSTYWP_SMTP_PASS" => "smtp_pass",
+        "RUSTYWP_SMTP_FROM" => "smtp_from",
+        _ => "smtp_tls",
+    }
+}
+
+/// An env value counts as set when non-empty; whitespace-only counts as
+/// unset for every field except the password, where spaces may be
+/// significant and only a fully empty value is unset.
+fn env_value_counts(env_key: &str, value: &str) -> bool {
+    if env_key == "RUSTYWP_SMTP_PASS" {
+        !value.is_empty()
+    } else {
+        !value.trim().is_empty()
+    }
+}
+
+/// Layered resolution, factored over two lookups so tests need no real
+/// environment or database. Each env value that counts (see
+/// [`env_value_counts`]) overrides the matching setting; the merged
+/// values then go through the same validation as env-only config, so a
+/// bad host/port/From/TLS value from either layer — or a user without a
+/// password after layering — yields `None` rather than silently falling
+/// back to the other layer.
+fn resolve_config<E, S>(env: E, setting: S) -> (Option<SmtpConfig>, &'static str)
+where
+    E: Fn(&str) -> Option<String>,
+    S: Fn(&str) -> Option<String>,
+{
+    let env_overrides = SMTP_ENV_KEYS
+        .iter()
+        .any(|key| env(key).is_some_and(|v| env_value_counts(key, &v)));
+    let cfg = parse_config(|key| {
+        env(key)
+            .filter(|v| env_value_counts(key, v))
+            .or_else(|| setting(setting_key_for_env(key)))
+    });
+    let source = match &cfg {
+        None => "not configured",
+        Some(_) if env_overrides => "environment",
+        Some(_) => "settings",
+    };
+    (cfg, source)
+}
+
+/// Resolve the effective SMTP config: `smtp_*` rows from the settings
+/// table, overridden per-field by any set `RUSTYWP_SMTP_*` env vars.
+/// `None` when the merged result is missing/invalid (no host, bad
+/// port/From/TLS, user without password, …) — mail stays queued.
+/// `smtp_pass` is read as-is from the settings table (plaintext at rest;
+/// see the module docs).
+pub fn smtp_config(c: &Connection) -> Option<Config> {
+    resolve_config(
+        |key| std::env::var(key).ok(),
+        |key| crate::db::get_setting(c, key),
+    )
+    .0
+}
+
+/// Where the effective SMTP config comes from, for the admin UI:
+/// `"environment"` when a valid config has at least one field overridden
+/// by a `RUSTYWP_SMTP_*` env var (remaining fields may still come from
+/// settings — editing those in admin still works, editing an overridden
+/// field does not take effect until the env var is removed),
+/// `"settings"` when a valid config comes purely from the settings
+/// table, and `"not configured"` when there is no valid config at all
+/// (nothing set, or set-but-invalid in either layer).
+pub fn smtp_source(c: &Connection) -> &'static str {
+    resolve_config(
+        |key| std::env::var(key).ok(),
+        |key| crate::db::get_setting(c, key),
+    )
+    .1
+}
+
+/// True when a valid SMTP config resolves from settings and/or env.
+pub fn smtp_configured(c: &Connection) -> bool {
+    smtp_config(c).is_some()
+}
+
+/// True when SMTP is configured via the environment alone. Kept for
+/// callers without a DB connection; prefer [`smtp_configured`] so
+/// settings-table config counts too.
+#[allow(dead_code)]
 pub fn configured() -> bool {
     SmtpConfig::from_env().is_some()
 }
@@ -327,7 +446,7 @@ pub struct DrainReport {
 /// while borrowing `c` — call it on a pooled connection of its own, not
 /// while holding a lock other request handlers need.
 pub fn drain(c: &Connection) -> DrainReport {
-    drain_with(c, SmtpConfig::from_env().as_ref())
+    drain_with(c, smtp_config(c).as_ref())
 }
 
 fn drain_with(c: &Connection, cfg: Option<&SmtpConfig>) -> DrainReport {
@@ -424,7 +543,7 @@ pub fn send(cfg: &SmtpConfig, to: &str, subject: &str, body: &str) -> Result<(),
     if cfg.tls == TlsMode::Off && cfg.user.is_some() && !is_loopback_host(&cfg.host) {
         return Err(
             "refusing to send SMTP credentials over an unencrypted connection \
-             (set RUSTYWP_SMTP_TLS=starttls or implicit)"
+             (set the smtp_tls setting / RUSTYWP_SMTP_TLS to starttls or implicit)"
                 .to_string(),
         );
     }
@@ -517,8 +636,8 @@ fn connect_session(cfg: &SmtpConfig) -> Result<(Box<dyn ReadWrite>, Extensions),
             let before = ehlo(&mut tcp, ehlo_name)?;
             if !before.starttls {
                 return Err("SMTP server does not advertise STARTTLS; refusing to \
-                     continue unencrypted (set RUSTYWP_SMTP_TLS=off only for \
-                     a trusted plaintext relay)"
+                     continue unencrypted (set the smtp_tls setting / \
+                     RUSTYWP_SMTP_TLS to off only for a trusted plaintext relay)"
                     .to_string());
             }
             write_command(&mut tcp, "STARTTLS")?;
@@ -1164,6 +1283,175 @@ mod tests {
         ])
         .unwrap();
         assert!(!format!("{cfg:?}").contains("hunter2"));
+    }
+
+    fn resolve_from(
+        env_pairs: &[(&str, &str)],
+        setting_pairs: &[(&str, &str)],
+    ) -> (Option<SmtpConfig>, &'static str) {
+        let env: HashMap<String, String> = env_pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let settings: HashMap<String, String> = setting_pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        resolve_config(
+            |key| env.get(key).cloned(),
+            |key| settings.get(key).cloned(),
+        )
+    }
+
+    const DB_SMTP: &[(&str, &str)] = &[
+        ("smtp_host", "mail.example.com"),
+        ("smtp_port", "2525"),
+        ("smtp_user", "site@example.com"),
+        ("smtp_pass", " db secret "),
+        ("smtp_from", "Site <site@example.com>"),
+        ("smtp_tls", "starttls"),
+    ];
+
+    #[test]
+    fn smtp_settings_only_and_source() {
+        let (cfg, source) = resolve_from(&[], DB_SMTP);
+        let cfg = cfg.unwrap();
+        assert_eq!(source, "settings");
+        assert_eq!(cfg.host, "mail.example.com");
+        assert_eq!(cfg.port, 2525);
+        assert_eq!(cfg.user.as_deref(), Some("site@example.com"));
+        // Password stored/used as-is, spaces included; Debug redacts it.
+        assert_eq!(cfg.pass.as_deref(), Some(" db secret "));
+        assert!(!format!("{cfg:?}").contains("db secret"));
+        assert_eq!(cfg.from, "site@example.com");
+        assert_eq!(cfg.tls, TlsMode::StartTls);
+        // Nothing anywhere → not configured.
+        assert_eq!(resolve_from(&[], &[]), (None, "not configured"));
+    }
+
+    #[test]
+    fn smtp_env_overrides_settings_per_field() {
+        // Env wins for the fields it sets; the rest still come from settings.
+        let (cfg, source) = resolve_from(
+            &[
+                ("RUSTYWP_SMTP_HOST", "env.example.com"),
+                ("RUSTYWP_SMTP_PORT", "465"),
+                ("RUSTYWP_SMTP_TLS", "implicit"),
+            ],
+            DB_SMTP,
+        );
+        let cfg = cfg.unwrap();
+        assert_eq!(source, "environment");
+        assert_eq!(
+            (cfg.host.as_str(), cfg.port, cfg.tls),
+            ("env.example.com", 465, TlsMode::Implicit)
+        );
+        assert_eq!(cfg.user.as_deref(), Some("site@example.com"));
+        assert_eq!(cfg.from, "site@example.com");
+
+        // Empty/whitespace env values fall through to settings…
+        let (cfg, source) = resolve_from(
+            &[
+                ("RUSTYWP_SMTP_HOST", "  "),
+                ("RUSTYWP_SMTP_PASS", ""),
+                ("RUSTYWP_SMTP_TLS", ""),
+            ],
+            DB_SMTP,
+        );
+        assert_eq!(source, "settings");
+        assert_eq!(cfg.unwrap().host, "mail.example.com");
+        // …except a whitespace password, which is a real (verbatim) value.
+        let (cfg, source) = resolve_from(&[("RUSTYWP_SMTP_PASS", " ")], DB_SMTP);
+        assert_eq!(source, "environment");
+        assert_eq!(cfg.unwrap().pass.as_deref(), Some(" "));
+    }
+
+    #[test]
+    fn smtp_layered_validation_fails_closed() {
+        // Invalid values in settings: no config, whatever the field.
+        for bad in [
+            ("smtp_host", "bad host"),
+            ("smtp_port", "notaport"),
+            ("smtp_port", "0"),
+            ("smtp_port", "99999"),
+            ("smtp_from", "not-an-email"),
+            ("smtp_tls", "sometimes"),
+        ] {
+            let mut pairs: Vec<(&str, &str)> =
+                DB_SMTP.iter().filter(|(k, _)| *k != bad.0).copied().collect();
+            pairs.push(bad);
+            assert_eq!(
+                resolve_from(&[], &pairs),
+                (None, "not configured"),
+                "setting {bad:?} must be rejected"
+            );
+        }
+        // Half a credential after layering (user in settings, no password).
+        let pairs: Vec<(&str, &str)> =
+            DB_SMTP.iter().filter(|(k, _)| *k != "smtp_pass").copied().collect();
+        assert_eq!(resolve_from(&[], &pairs), (None, "not configured"));
+        // …but an env password completes a settings user, and vice versa.
+        let (cfg, source) =
+            resolve_from(&[("RUSTYWP_SMTP_PASS", "env-secret")], &pairs);
+        assert_eq!(source, "environment");
+        assert_eq!(cfg.unwrap().pass.as_deref(), Some("env-secret"));
+
+        // An invalid env override blocks a valid settings config instead
+        // of silently falling back to it.
+        assert_eq!(
+            resolve_from(&[("RUSTYWP_SMTP_PORT", "bogus")], DB_SMTP),
+            (None, "not configured")
+        );
+        assert_eq!(
+            resolve_from(&[("RUSTYWP_SMTP_HOST", "bad host")], DB_SMTP),
+            (None, "not configured")
+        );
+    }
+
+    #[test]
+    fn smtp_config_reads_settings_table() {
+        // Ambient env would override; the pure-resolver tests above cover
+        // that layer, so only assert the DB wiring in a clean env.
+        if SMTP_ENV_KEYS.iter().any(|k| std::env::var_os(k).is_some()) {
+            return;
+        }
+        let c = outbox_db();
+        c.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            .unwrap();
+        assert_eq!(smtp_source(&c), "not configured");
+        assert!(!smtp_configured(&c));
+        for (k, v) in DB_SMTP {
+            c.execute(
+                "INSERT INTO settings(key,value) VALUES(?1,?2)",
+                params![k, v],
+            )
+            .unwrap();
+        }
+        assert_eq!(smtp_source(&c), "settings");
+        assert!(smtp_configured(&c));
+        assert_eq!(smtp_config(&c).unwrap().host, "mail.example.com");
+        // drain() resolves through settings too: an unreachable settings
+        // server marks the row failed rather than leaving it queued.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        for (k, v) in [
+            ("smtp_host", "127.0.0.1".to_string()),
+            ("smtp_port", port.to_string()),
+            ("smtp_user", String::new()),
+            ("smtp_pass", String::new()),
+            ("smtp_tls", "off".to_string()),
+        ] {
+            c.execute(
+                "UPDATE settings SET value=?2 WHERE key=?1",
+                params![k, v],
+            )
+            .unwrap();
+        }
+        queue(&c, "core", "reader@example.org", "Hi", "Body").unwrap();
+        let report = drain(&c);
+        assert_eq!((report.sent, report.failed, report.pending), (0, 1, 0));
+        assert!(report.configured);
     }
 
     #[test]

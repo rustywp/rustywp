@@ -52,6 +52,17 @@ label{font-weight:800;font-size:14px}.muted{color:#8a7468}.err{background:#fdece
 button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid var(--teal);outline-offset:1px}
 .block textarea,.block input,.block select{margin:4px 0 8px}.editor-bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0}
 .editor-bar select{width:auto;margin:0}
+.sticky-bar{position:sticky;top:0;background:var(--cream);padding:10px 0;z-index:5;display:flex;gap:8px;align-items:center}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+.thumb{width:64px;height:44px;object-fit:cover;border-radius:8px}
+.media-card img{width:100%;height:110px;object-fit:cover;border-radius:10px}
+input[type=color]{width:64px;height:44px;padding:4px}
+.cat-checks{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:4px;margin:6px 0 14px}
+.cat-checks label{font-weight:400}
+.menu-row[draggable=true]{cursor:grab}
+.warn{background:#fff7e6;border:1px solid #f2d8a0;padding:10px;border-radius:12px}
+.preview-frame{width:100%;height:520px;border:1px solid #e8d5cb;border-radius:14px;background:#fff}
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:900px){.two-col{grid-template-columns:1fr}}
 "#;
 
 pub(crate) fn layout(title: &str, user: Option<&User>, csrf: &str, body: &str) -> Html<String> {
@@ -218,20 +229,30 @@ pub async fn dashboard(State(state): State<AppState>, headers: HeaderMap) -> Res
     let (title, counts, recent, pending, health, checklist) = {
         let c = state.db();
         let n = |sql: &str| c.query_row::<i64, _, _>(sql, [], |r| r.get(0)).unwrap_or(0);
+        // Authors see only their own numbers; editors/admins see the site.
+        let own = if s.user.can_manage_terms() { String::new() }
+            else { format!(" AND author_id={}", s.user.id) };
         let counts = [
-            ("Posts", "/admin/posts?kind=post", n("SELECT COUNT(*) FROM posts WHERE kind='post'")),
-            ("Pages", "/admin/posts?kind=page", n("SELECT COUNT(*) FROM posts WHERE kind='page'")),
-            ("Media", "/admin/media", n("SELECT COUNT(*) FROM media")),
-            ("Pending comments", "/admin/comments", n("SELECT COUNT(*) FROM comments WHERE status='pending'")),
-            ("Scheduled", "/admin/posts?kind=post", n("SELECT COUNT(*) FROM posts WHERE status='publish' AND publish_at > datetime('now')")),
+            ("Posts", "/admin/posts?kind=post", n(&format!("SELECT COUNT(*) FROM posts WHERE kind='post'{own}"))),
+            ("Pages", "/admin/posts?kind=page", n(&format!("SELECT COUNT(*) FROM posts WHERE kind='page'{own}"))),
+            ("Media", "/admin/media", n(&if s.user.can_manage_terms() {
+                "SELECT COUNT(*) FROM media".to_string()
+            } else { format!("SELECT COUNT(*) FROM media WHERE uploaded_by={}", s.user.id) })),
+            ("Pending comments", "/admin/comments", n(&if s.user.can_manage_terms() {
+                "SELECT COUNT(*) FROM comments WHERE status='pending'".to_string()
+            } else { format!("SELECT COUNT(*) FROM comments cm JOIN posts p ON p.id=cm.post_id WHERE cm.status='pending' AND p.author_id={}", s.user.id) })),
+            ("Scheduled", "/admin/posts?kind=post", n(&format!("SELECT COUNT(*) FROM posts WHERE status='publish' AND publish_at > datetime('now'){own}"))),
         ];
         let recent: Vec<Post> = db::list_posts(&c, false).into_iter()
             .filter(|p| s.user.can_edit_post(p.author_id)).take(5).collect();
         let mut st = c.prepare("SELECT cm.author_name,cm.body,p.title FROM comments cm
-            JOIN posts p ON p.id=cm.post_id WHERE cm.status='pending' ORDER BY cm.id DESC LIMIT 5").unwrap();
-        let pending: Vec<(String,String,String)> = st.query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
+            JOIN posts p ON p.id=cm.post_id WHERE cm.status='pending'
+            AND (?1=1 OR p.author_id=?2) ORDER BY cm.id DESC LIMIT 5").unwrap();
+        let pending: Vec<(String,String,String)> = st.query_map(
+            rusqlite::params![s.user.can_manage_terms() as i64, s.user.id],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
             .unwrap().filter_map(|x| x.ok()).collect();
-        let smtp_ok = mail::SmtpConfig::from_env().is_some();
+        let smtp_ok = mail::smtp_configured(&c);
         let health = (default_password_in_use(&c), smtp_ok,
                       db::site_url(&c).is_empty());
         let title_now = db::site_title(&c);
@@ -341,7 +362,7 @@ pub async fn quick_draft(State(state): State<AppState>, headers: HeaderMap, Form
 
 // ---------- posts / pages ----------
 #[derive(Deserialize)]
-pub struct KindQuery { kind: Option<String> }
+pub struct KindQuery { kind: Option<String>, #[serde(default)] q: Option<String>, #[serde(default)] status: Option<String> }
 /// Valid kinds: post, page, or a registered custom type; anything else -> post.
 fn kind_of(state: &AppState, q: &KindQuery) -> String {
     let k = q.kind.as_deref().unwrap_or("post");
@@ -358,33 +379,98 @@ pub async fn list_posts(State(state): State<AppState>, headers: HeaderMap, Query
     let kind = kind_of(&state, &q);
     let heading = kind_heading(&state, &kind);
     let now = { let c = state.db(); db::now_utc(&c) };
-    let posts: Vec<Post> = {
+    let search = q.q.as_deref().unwrap_or("").trim().to_lowercase();
+    let status_filter = match q.status.as_deref() {
+        Some("publish") => "publish", Some("draft") => "draft",
+        Some("scheduled") => "scheduled", _ => "all",
+    };
+    let all: Vec<Post> = {
         let c = state.db();
         db::list_posts(&c, false).into_iter()
             .filter(|p| p.kind == kind && s.user.can_edit_post(p.author_id)).collect()
     };
+    let count = |st: &str| all.iter().filter(|p| st == "all" || p.display_status(&now) == st).count();
+    let posts: Vec<&Post> = all.iter().filter(|p|
+        (status_filter == "all" || p.display_status(&now) == status_filter)
+        && (search.is_empty() || p.title.to_lowercase().contains(&search)
+            || p.slug.contains(&search))).collect();
+    let tabs: String = [("all","All"),("publish","Published"),("draft","Drafts"),("scheduled","Scheduled")]
+        .iter().map(|(k,label)| format!(
+            r#"<a class="btn {}" href="/admin/posts?kind={kind}&status={k}">{label} ({})</a>"#,
+            if *k == status_filter { "" } else { "ghost" }, count(k))).collect();
     let rows: String = posts.iter().map(|p| {
         let status = p.display_status(&now);
         let when = if status == "scheduled" {
-            format!("<br><span class=\"muted\">{}</span>", esc(p.publish_at.as_deref().unwrap_or("")))
+            format!("<br><span class=\"muted\">{}</span>",
+                esc(p.publish_at.as_deref().unwrap_or("")))
         } else { String::new() };
+        let thumb = if p.featured_image.is_empty() { String::new() } else {
+            format!(r#"<img class="thumb" src="{}" alt=""> "#, esc(&p.featured_image)) };
         format!(
-        r#"<tr><td><a href="/admin/posts/{}/edit"><strong>{}</strong></a><br>
+        r#"<tr><td><input type="checkbox" name="id_{}" value="1" aria-label="Select {}"></td>
+           <td>{thumb}<a href="/admin/posts/{}/edit"><strong>{}</strong></a><br>
            <span class="muted">/{}</span></td>
-           <td><span class="badge {status}">{status}</span>{when}</td><td>{}</td><td>{}</td>
+           <td><span class="badge {status}">{status}</span>{when}</td>
+           <td>{}</td><td>{}</td><td class="muted">{}</td>
            <td><form method="post" action="/admin/posts/{}/delete" data-confirm="Are you sure?">
              <input type="hidden" name="csrf" value="{}">
              <button class="btn danger" type="submit">Delete</button></form></td></tr>"#,
-        p.id, esc(&p.title), esc(&p.slug),
-        esc(&p.categories.join(", ")), esc(&p.tags.join(", ")), p.id, s.csrf)
+        p.id, esc(&p.title), p.id, esc(&p.title), esc(&p.slug),
+        esc(&p.categories.join(", ")), esc(&p.tags.join(", ")),
+        esc(p.created_at.get(..10).unwrap_or("")), p.id, s.csrf)
     }).collect();
     layout(&heading, Some(&s.user), &s.csrf, &format!(
         r#"<h1>{}</h1><p><a class="btn" href="/admin/posts/new?kind={kind}">+ New entry</a></p>
-           <div class="card"><table><tr><th>Title</th><th>Status</th><th>Categories</th><th>Tags</th><th></th></tr>
-           {rows}</table>{}</div>"#,
-        esc(&heading),
+           <div class="tabs">{tabs}</div>
+           <form method="get" action="/admin/posts" class="editor-bar">
+             <input type="hidden" name="kind" value="{kind}">
+             <input type="search" name="q" value="{}" placeholder="Search titles…" style="max-width:320px;margin:0">
+             <button class="btn ghost" type="submit">Search</button></form>
+           <form method="post" action="/admin/posts/bulk">
+           <input type="hidden" name="csrf" value="{}">
+           <input type="hidden" name="kind" value="{kind}">
+           <div class="editor-bar"><label>Bulk action</label>
+             <select name="action"><option value="publish">Publish</option>
+             <option value="draft">Move to draft</option>
+             <option value="delete">Delete</option></select>
+             <button class="btn ghost" type="submit" data-confirm="Apply to selected?">Apply</button></div>
+           <div class="card"><table><tr><th></th><th>Title</th><th>Status</th><th>Categories</th><th>Tags</th><th>Date</th><th></th></tr>
+           {rows}</table>{}</div></form>"#,
+        esc(&heading), esc(q.q.as_deref().unwrap_or("")), s.csrf,
         if posts.is_empty() { "<p class=\"muted\">Nothing here yet. Rusty is waiting.</p>" } else { "" }
     )).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct BulkForm {
+    #[serde(default)] csrf: String, #[serde(default)] kind: String,
+    action: String,
+    #[serde(flatten)] extra: std::collections::HashMap<String, String>,
+}
+pub async fn bulk_posts(State(state): State<AppState>, headers: HeaderMap,
+                        Form(f): Form<BulkForm>) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    if !["publish", "draft", "delete"].contains(&f.action.as_str()) {
+        return forbidden("Unknown bulk action.");
+    }
+    let kind = clean_kind(&state, &f.kind);
+    {
+        let c = state.db();
+        let ids: Vec<i64> = f.extra.keys()
+            .filter_map(|k| k.strip_prefix("id_")?.parse().ok()).take(200).collect();
+        for id in &ids {
+            // Only posts this user may edit; others are silently skipped.
+            let Some(p) = db::get_post(&c, *id) else { continue };
+            if !s.user.can_edit_post(p.author_id) || p.kind != kind { continue; }
+            match f.action.as_str() {
+                "delete" => { c.execute("DELETE FROM posts WHERE id=?1", [id]).ok(); }
+                st => { c.execute("UPDATE posts SET status=?1,updated_at=datetime('now') WHERE id=?2",
+                                  rusqlite::params![st, id]).ok(); }
+            }
+        }
+    }
+    redirect(&format!("/admin/posts?kind={kind}"))
 }
 
 fn capitalize(s: &str) -> String {
@@ -392,8 +478,8 @@ fn capitalize(s: &str) -> String {
     ch.next().map(|c| c.to_ascii_uppercase().to_string() + ch.as_str()).unwrap_or_default()
 }
 
-fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::Revision], media: &[(String, String)]) -> String {
-    let (action, title, slug, content, status, cats, tags, heading) = match p {
+fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::Revision], media: &[(String, String, String)], cats_all: &[String], tags_all: &[String]) -> String {
+    let (action, title, slug, content, status, _cats, tags, heading) = match p {
         Some(p) => (format!("/admin/posts/{}/edit", p.id), p.title.clone(), p.slug.clone(),
                     p.content.clone(), p.status.clone(), p.categories.join(", "),
                     p.tags.join(", "), format!("Edit {kind}")),
@@ -424,14 +510,32 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
     let initial_blocks = serde_json::to_string(&blocks::editor_blocks(
         p.map(|p| p.blocks_json.as_str()).unwrap_or(""), &content))
         .unwrap_or_else(|_| "[]".into());
-    let media_options: String = media.iter().map(|(file, name)| format!(
+    let media_options: String = media.iter().map(|(file, name, _)| format!(
         r#"<option value="/uploads/{}">{}</option>"#, esc(file), esc(name))).collect();
     let featured = p.map(|p| p.featured_image.clone()).unwrap_or_default();
-    let featured_options: String = media.iter().map(|(file, name)| {
+    let mut featured_grid = format!(
+        r#"<label><input type="radio" name="featured_image" value=""{}> — none —</label>"#,
+        if featured.is_empty() { " checked" } else { "" });
+    if !featured.is_empty() && !featured.starts_with("/uploads/") {
+        featured_grid += &format!(
+            r#"<label><input type="radio" name="featured_image" value="{}" checked> {} (current)</label>"#,
+            esc(&featured), esc(&featured));
+    }
+    for (file, name, thumb) in media {
         let url = format!("/uploads/{file}");
-        format!(r#"<option value="{}"{}>{}</option>"#, esc(&url),
-            if url == featured { " selected" } else { "" }, esc(name))
+        let src = if thumb.is_empty() { file } else { thumb };
+        featured_grid += &format!(
+            r#"<label class="media-card"><input type="radio" name="featured_image" value="{}"{}><img src="/uploads/{}" alt="{}" loading="lazy"><span>{}</span></label>"#,
+            esc(&url), if url == featured { " checked" } else { "" },
+            esc(src), esc(name), esc(name));
+    }
+    let cat_checks: String = cats_all.iter().map(|c| {
+        let on = p.map(|p| p.categories.iter().any(|x| x.eq_ignore_ascii_case(c))).unwrap_or(false);
+        format!(r#"<label><input type="checkbox" name="category_checks" value="{}"{}> {}</label>"#,
+            esc(c), if on { " checked" } else { "" }, esc(c))
     }).collect();
+    let tag_list: String = tags_all.iter().map(|t|
+        format!(r#"<option value="{}">"#, esc(t))).collect();
     let featured_preview = if featured.is_empty() { String::new() } else {
         format!(r#"<p><img src="{}" alt="Featured image preview" style="max-width:320px;border-radius:12px"></p>"#, esc(&featured))
     };
@@ -439,6 +543,9 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
     format!(r#"<h1>{heading}</h1><div class="card">
       <form method="post" action="{action}">
       <input type="hidden" name="csrf" value="{}"><input type="hidden" name="kind" value="{kind}">
+      <div class="sticky-bar"><strong>{heading}</strong><span class="spacer"></span>
+        <a class="btn ghost" href="/admin/posts?kind={kind}">Cancel</a>
+        <button class="btn" type="submit">Save {kind}</button></div>
       <label>Title</label><input name="title" required value="{}">
       <label>Slug <span class="muted">(blank = from title)</span></label><input name="slug" value="{}">
       <label>Content</label>
@@ -466,16 +573,19 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
       </div>
       <select id="media-options" hidden aria-hidden="true"><option value="">Choose from media library…</option>{}</select>
       <script src="/admin-editor.js"></script>
-      <label>Featured image</label>
-      <select name="featured_image"><option value="">— none —</option>{featured_options}</select>
+      <label>Featured image <span class="muted">(pick by sight)</span></label>
+      <div class="media-grid">{featured_grid}</div>
       {featured_preview}
       <label><input type="checkbox" name="comments_open" value="1"{comments_checked}> Allow comments</label>
       <label>Status</label><select name="status">
         <option value="publish"{}>Publish</option><option value="draft"{}>Draft</option></select>
-      <label>Categories <span class="muted">(comma separated)</span></label>
-      <input name="categories" value="{}" placeholder="News, Rust">
+      <label>Categories</label>
+      <div class="cat-checks">{cat_checks}</div>
+      <label>More categories <span class="muted">(comma separated, new ones are created)</span></label>
+      <input name="categories" value="" placeholder="News, Rust">
       <label>Tags <span class="muted">(comma separated)</span></label>
-      <input name="tags" value="{}" placeholder="cms, wasm">
+      <input name="tags" value="{}" placeholder="cms, wasm" list="tag-suggestions">
+      <datalist id="tag-suggestions">{tag_list}</datalist>
       <label>Publish at <span class="muted">(UTC, blank = immediately; future date = scheduled)</span></label>
       <input name="publish_at" type="datetime-local" value="{}">
       <label>SEO title <span class="muted">(blank = post title)</span></label>
@@ -492,7 +602,7 @@ fn post_form(s: &auth::Session, kind: &str, p: Option<&Post>, revisions: &[db::R
       <a class="btn ghost" href="/admin/posts?kind={kind}">Cancel</a>
       </form></div>{rev_html}"#,
         s.csrf, esc(&title), esc(&slug), esc(&initial_blocks), esc(&content), media_options,
-        sel("publish"), sel("draft"), esc(&cats), esc(&tags),
+        sel("publish"), sel("draft"), esc(&tags),
         esc(&publish_at),
         esc(p.map(|p| p.seo_title.as_str()).unwrap_or("")),
         esc(p.map(|p| p.seo_description.as_str()).unwrap_or("")),
@@ -505,17 +615,24 @@ pub async fn new_post_form(State(state): State<AppState>, headers: HeaderMap, Qu
     let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
     let kind = kind_of(&state, &q);
     let media = media_options(&state);
-    layout(&format!("New {kind}"), Some(&s.user), &s.csrf, &post_form(&s, &kind, None, &[], &media)).into_response()
+    let (cats, tags) = term_names(&state);
+    layout(&format!("New {kind}"), Some(&s.user), &s.csrf, &post_form(&s, &kind, None, &[], &media, &cats, &tags)).into_response()
 }
 
-fn media_options(state: &AppState) -> Vec<(String, String)> {
+fn media_options(state: &AppState) -> Vec<(String, String, String)> {
     let c = state.db();
     let mut st = match c.prepare(
-        "SELECT filename,original_name FROM media ORDER BY id DESC LIMIT 200") {
+        "SELECT filename,original_name,thumb_filename FROM media ORDER BY id DESC LIMIT 200") {
         Ok(s) => s, Err(_) => return vec![],
     };
-    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .map(|rows| rows.filter_map(|x| x.ok()).collect()).unwrap_or_default()
+}
+
+fn term_names(state: &AppState) -> (Vec<String>, Vec<String>) {
+    let c = state.db();
+    (db::list_terms(&c, "category").into_iter().map(|(_, n, _)| n).collect(),
+     db::list_terms(&c, "tag").into_iter().map(|(_, n, _)| n).collect())
 }
 
 /// Resolve submitted content: block mode renders validated blocks and
@@ -553,6 +670,7 @@ pub struct PostForm {
     #[serde(default)] translation_group: Option<String>,
     #[serde(default)] featured_image: Option<String>,
     #[serde(default)] comments_open: Option<String>,
+    #[serde(default)] category_checks: Vec<String>,
 }
 fn clean_lang_group(f: &PostForm, existing: Option<&Post>) -> Result<(String, String), Response> {
     let lang = f.lang.as_deref().map(|v| v.trim().to_string())
@@ -656,6 +774,15 @@ fn validate_post(f: &PostForm) -> Result<(), Response> {
     Ok(())
 }
 
+fn merged_categories(f: &PostForm) -> String {
+    let mut v: Vec<String> = f.category_checks.iter().map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty()).collect();
+    for c in f.categories.split(',').map(|c| c.trim()).filter(|c| !c.is_empty()) {
+        if !v.iter().any(|x| x.eq_ignore_ascii_case(c)) { v.push(c.to_string()); }
+    }
+    v.join(", ")
+}
+
 pub async fn create_post(State(state): State<AppState>, headers: HeaderMap, Form(f): Form<PostForm>) -> Response {
     let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
     if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
@@ -683,7 +810,7 @@ pub async fn create_post(State(state): State<AppState>, headers: HeaderMap, Form
             return forbidden("Could not save the post.");
         }
         let id = c.last_insert_rowid();
-        db::assign_terms(&c, id, &f.categories, &f.tags);
+        db::assign_terms(&c, id, &merged_categories(&f), &f.tags);
         db::set_meta(&c, id, &meta);
         let now = db::now_utc(&c);
         published_event = (clean_status(&f.status) == "publish"
@@ -704,9 +831,10 @@ pub async fn edit_post_form(State(state): State<AppState>, headers: HeaderMap, P
         (db::get_post(&c, id), db::list_revisions(&c, id))
     };
     let media = media_options(&state);
+    let (cats, tags) = term_names(&state);
     match post {
         Some(p) if s.user.can_edit_post(p.author_id) =>
-            layout("Edit", Some(&s.user), &s.csrf, &post_form(&s, &p.kind.clone(), Some(&p), &revisions, &media)).into_response(),
+            layout("Edit", Some(&s.user), &s.csrf, &post_form(&s, &p.kind.clone(), Some(&p), &revisions, &media, &cats, &tags)).into_response(),
         Some(_) => (StatusCode::NOT_FOUND, Html("<h1>404</h1>".to_string())).into_response(),
         None => (StatusCode::NOT_FOUND, Html("<h1>404</h1>".to_string())).into_response(),
     }
@@ -760,7 +888,7 @@ pub async fn update_post(State(state): State<AppState>, headers: HeaderMap, Path
                   rusqlite::params![slug, new_title, new_content, new_status, new_publish, new_seo_title, new_seo_desc, new_blocks, lang, group, featured, comments_open, id]).is_err() {
             return forbidden("Could not save the post.");
         }
-        db::assign_terms(&c, id, &f.categories, &f.tags);
+        db::assign_terms(&c, id, &merged_categories(&f), &f.tags);
         if let Some(meta) = &meta { db::set_meta(&c, id, meta); }
         let now = db::now_utc(&c);
         let was_visible = existing.status == "publish"
@@ -851,26 +979,38 @@ pub async fn delete_category(State(st): State<AppState>, h: HeaderMap, Path(id):
 pub async fn delete_tag(State(st): State<AppState>, h: HeaderMap, Path(id): Path<i64>, Form(f): Form<CsrfForm>) -> Response { delete_term(&st, &h, "tags", id, &f) }
 
 // ---------- media ----------
-pub async fn media_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub async fn media_page(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<KindQuery>) -> Response {
     let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
     #[allow(clippy::type_complexity)]
-    let items: Vec<(i64, String, String, String, i64, Option<i64>, i64, i64, String)> = {
+    let items: Vec<(i64, String, String, String, i64, Option<i64>, i64, i64, String, String)> = {
         let c = state.db();
-        let mut st = c.prepare("SELECT id,filename,original_name,mime,size,uploaded_by,width,height,thumb_filename FROM media ORDER BY id DESC").unwrap();
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))
+        let mut st = c.prepare("SELECT id,filename,original_name,mime,size,uploaded_by,width,height,thumb_filename,alt_text FROM media ORDER BY id DESC").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))
             .unwrap().filter_map(|x| x.ok()).collect()
     };
-    let cards: String = items.iter().map(|(id, file, orig, mime, size, owner, w, h, thumb)| {
+    let search = q.q.as_deref().unwrap_or("").trim().to_lowercase();
+    let items: Vec<_> = items.into_iter().filter(|i| search.is_empty()
+        || i.2.to_lowercase().contains(&search) || i.9.to_lowercase().contains(&search)).collect();
+    let cards: String = items.iter().map(|(id, file, orig, mime, size, owner, w, h, thumb, alt)| {
         let preview = if mime.starts_with("image/") {
             let src = if thumb.is_empty() { file } else { thumb };
-            format!(r#"<img src="/uploads/{}" alt="{}" loading="lazy">"#, esc(src), esc(orig))
+            format!(r#"<img src="/uploads/{}" alt="{}" loading="lazy">"#, esc(src), esc(if alt.is_empty() { orig } else { alt }))
         } else { r#"<div class="card" style="text-align:center">📄</div>"#.to_string() };
         let del = if s.user.can_edit_post(*owner) { format!(
             r#"<form method="post" action="/admin/media/{id}/delete" data-confirm="Are you sure?">
               <input type="hidden" name="csrf" value="{}">
               <button class="btn danger" type="submit">Delete</button></form>"#, s.csrf) } else { String::new() };
-        format!(r#"<div>{preview}<div><a href="/uploads/{f}">{o}</a></div>
-            <div class="muted">{mime} · {size} bytes{}</div>{del}</div>"#,
+        let alt_form = if s.user.can_edit_post(*owner) { format!(
+            r#"<form method="post" action="/admin/media/{id}/alt">
+               <input type="hidden" name="csrf" value="{}">
+               <label>Alt text</label>
+               <input name="alt_text" value="{}" maxlength="300" placeholder="Describe the image">
+               <button class="btn ghost" type="submit">Save alt</button></form>"#,
+            s.csrf, esc(alt)) } else { String::new() };
+        format!(r#"<div class="media-card">{preview}<div><a href="/uploads/{f}">{o}</a></div>
+            <div class="muted">{mime} · {size} bytes{}</div>
+            <p><button class="btn ghost" type="button" data-copy="/uploads/{f}">Copy URL</button></p>
+            {alt_form}{del}</div>"#,
             if *w > 0 { format!(" · {w}×{h}") } else { String::new() },
             f = esc(file), o = esc(orig))
     }).collect();
@@ -881,10 +1021,36 @@ pub async fn media_page(State(state): State<AppState>, headers: HeaderMap) -> Re
              <label>Upload file <span class="muted">(images, PDF, text · max 10 MB)</span></label>
              <input type="file" name="file" required>
              <button class="btn" type="submit">Upload</button></form></div>
+           <form method="get" action="/admin/media" class="editor-bar">
+             <input type="search" name="q" value="{}" placeholder="Search media…" style="max-width:320px;margin:0">
+             <button class="btn ghost" type="submit">Search</button></form>
            <div class="card"><div class="media-grid">{cards}</div>{}</div>"#,
-        s.csrf,
-        if items.is_empty() { "<p class=\"muted\">No media yet.</p>" } else { "" }
+        s.csrf, esc(q.q.as_deref().unwrap_or("")),
+        if items.is_empty() { "<p class=\"muted\">No media found.</p>" } else { "" }
     )).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct AltForm { #[serde(default)] csrf: String, #[serde(default)] alt_text: String }
+pub async fn save_media_alt(State(state): State<AppState>, headers: HeaderMap,
+                            Path(id): Path<i64>, Form(f): Form<AltForm>) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    let alt = f.alt_text.trim();
+    if alt.chars().count() > 300 {
+        return forbidden("Alt text is too long (max 300 characters).");
+    }
+    let c = state.db();
+    let owner: Option<Option<i64>> = c.query_row(
+        "SELECT uploaded_by FROM media WHERE id=?1", [id], |r| r.get(0)).ok();
+    match owner {
+        Some(o) if s.user.can_edit_post(o) => {
+            c.execute("UPDATE media SET alt_text=?1 WHERE id=?2",
+                      rusqlite::params![alt, id]).ok();
+            redirect("/admin/media")
+        }
+        _ => (StatusCode::NOT_FOUND, Html("<h1>404</h1>".to_string())).into_response(),
+    }
 }
 
 const ALLOWED_EXT: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg", "pdf", "txt"];
@@ -1022,9 +1188,25 @@ pub async fn users_page(State(state): State<AppState>, headers: HeaderMap) -> Re
         let mut st = c.prepare("SELECT id,username,email,role FROM users ORDER BY id").unwrap();
         let items: Vec<(i64, String, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .unwrap().filter_map(|x| x.ok()).collect();
-        items.iter().map(|(id, u, e, role)| format!(
-            "<tr><td>{id}</td><td><strong>{}</strong></td><td>{}</td><td>{}</td></tr>",
-            esc(u), esc(e), esc(role))).collect()
+        items.iter().map(|(id, u, e, role)| {
+            let sel = |r: &str| if role == r { " selected" } else { "" };
+            let del = if *id == s.user.id { String::new() } else { format!(
+                r#"<form method="post" action="/admin/users/{id}/delete" data-confirm="Delete this user? Their posts stay, author becomes none.">
+                   <input type="hidden" name="csrf" value="{}">
+                   <button class="btn danger" type="submit">Delete</button></form>"#, s.csrf) };
+            format!(
+            r#"<tr><td>{id}</td><td><strong>{}</strong></td><td colspan="2">
+               <form method="post" action="/admin/users/{id}/edit" class="editor-bar">
+                 <input type="hidden" name="csrf" value="{}">
+                 <input name="email" type="email" value="{}" aria-label="Email" style="max-width:220px;margin:0">
+                 <select name="role" aria-label="Role">
+                   <option value="author"{}>Author</option>
+                   <option value="editor"{}>Editor</option>
+                   <option value="admin"{}>Admin</option></select>
+                 <input name="password" type="password" placeholder="New password (blank = keep)" minlength="8" style="max-width:220px;margin:0">
+                 <button class="btn ghost" type="submit">Save</button></form>{del}</td></tr>"#,
+            esc(u), s.csrf, esc(e), sel("author"), sel("editor"), sel("admin"))
+        }).collect()
     };
     layout("Users", Some(&s.user), &s.csrf, &format!(
         r#"<h1>Users</h1><div class="card"><h2>Add user</h2>
@@ -1037,7 +1219,7 @@ pub async fn users_page(State(state): State<AppState>, headers: HeaderMap) -> Re
                <option value="author">Author</option><option value="editor">Editor</option>
                <option value="admin">Admin</option></select>
              <button class="btn" type="submit">Create user</button></form></div>
-           <div class="card"><table><tr><th>ID</th><th>Username</th><th>Email</th><th>Role</th></tr>{rows}</table></div>"#,
+           <div class="card"><table><tr><th>ID</th><th>Username</th><th>Email · Role · Reset password</th></tr>{rows}</table></div>"#,
         s.csrf)).into_response()
 }
 
@@ -1070,26 +1252,100 @@ pub async fn create_user(State(state): State<AppState>, headers: HeaderMap, Form
     }
 }
 
+#[derive(Deserialize)]
+pub struct UserEditForm { #[serde(default)] csrf: String, email: String,
+    role: String, #[serde(default)] password: String }
+
+pub async fn edit_user(State(state): State<AppState>, headers: HeaderMap,
+                       Path(id): Path<i64>, Form(f): Form<UserEditForm>) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    if !s.user.is_admin() { return forbidden("Only admins manage users."); }
+    let role = match f.role.as_str() { "admin" => "admin", "editor" => "editor", _ => "author" };
+    let email = f.email.trim();
+    if !email.is_empty() && (email.len() > 254 || !email.contains('@') || email.contains(char::is_whitespace)) {
+        return forbidden("That email address does not look valid.");
+    }
+    let c = state.db();
+    let exists: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1)",
+        [id], |r| r.get(0)).unwrap_or(false);
+    if !exists { return forbidden("That user does not exist."); }
+    // Never demote the last admin (lockout protection).
+    if role != "admin" {
+        let admins: i64 = c.query_row(
+            "SELECT COUNT(*) FROM users WHERE role='admin' AND id<>?1", [id],
+            |r| r.get(0)).unwrap_or(0);
+        let was_admin: bool = c.query_row(
+            "SELECT role='admin' FROM users WHERE id=?1", [id], |r| r.get(0)).unwrap_or(false);
+        if was_admin && admins == 0 {
+            return forbidden("This is the last admin — promote someone else first.");
+        }
+    }
+    if f.password.is_empty() {
+        c.execute("UPDATE users SET email=?1,role=?2 WHERE id=?3",
+                  rusqlite::params![email, role, id]).ok();
+    } else {
+        if f.password.chars().count() < 8 || f.password.len() > 256 {
+            return forbidden("Password must be at least 8 characters.");
+        }
+        let hash = match auth::hash_password(&f.password) {
+            Ok(h) => h, Err(_) => return forbidden("Hashing failed.") };
+        c.execute("UPDATE users SET email=?1,role=?2,password_hash=?3 WHERE id=?4",
+                  rusqlite::params![email, role, hash, id]).ok();
+        // Password reset by admin revokes that user's sessions.
+        c.execute("DELETE FROM sessions WHERE user_id=?1", [id]).ok();
+    }
+    redirect("/admin/users")
+}
+
+pub async fn delete_user(State(state): State<AppState>, headers: HeaderMap,
+                         Path(id): Path<i64>, Form(f): Form<CsrfForm>) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    if !s.user.is_admin() { return forbidden("Only admins manage users."); }
+    if id == s.user.id { return forbidden("You cannot delete your own account."); }
+    let c = state.db();
+    let admins: i64 = c.query_row(
+        "SELECT COUNT(*) FROM users WHERE role='admin' AND id<>?1", [id],
+        |r| r.get(0)).unwrap_or(0);
+    let was_admin: bool = c.query_row(
+        "SELECT role='admin' FROM users WHERE id=?1", [id], |r| r.get(0)).unwrap_or(false);
+    if was_admin && admins == 0 {
+        return forbidden("This is the last admin — promote someone else first.");
+    }
+    c.execute("DELETE FROM users WHERE id=?1", [id]).ok();
+    redirect("/admin/users")
+}
+
 // ---------- settings (admin only) ----------
 pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
     if !s.user.is_admin() { return forbidden("Only admins change settings."); }
-    let (title, site_url, admin_email, languages, default_lang, pending_mail) = {
+    let (title, site_url, admin_email, languages, default_lang, pending_mail,
+         smtp, smtp_source, smtp_pass_set) = {
         let c = state.db();
-        (db::site_title(&c), db::site_url(&c),
-         db::get_setting(&c, "admin_email").unwrap_or_default(),
+        let get = |k: &str| db::get_setting(&c, k).unwrap_or_default();
+        (db::site_title(&c), db::site_url(&c), get("admin_email"),
          db::get_setting(&c, "site_languages").unwrap_or_else(|| "en".into()),
          db::get_setting(&c, "default_language").unwrap_or_else(|| "en".into()),
          c.query_row("SELECT COUNT(*) FROM plugin_outbox WHERE status='queued'",
-                     [], |r| r.get::<_, i64>(0)).unwrap_or(0))
+                     [], |r| r.get::<_, i64>(0)).unwrap_or(0),
+         (get("smtp_host"), get("smtp_port"), get("smtp_user"),
+          get("smtp_from"), get("smtp_tls")),
+         mail::smtp_source(&c),
+         !get("smtp_pass").is_empty())
     };
-    let mail_note = if mail::configured() {
-        format!("<p class=\"muted\">SMTP configured via environment. {pending_mail} message(s) queued.</p>")
-    } else {
-        format!("<p class=\"muted\">SMTP not configured (set RUSTYWP_SMTP_HOST/PORT/USER/PASS/FROM). {pending_mail} message(s) waiting in the outbox — nothing is sent until SMTP is set.</p>")
+    let mail_note = match smtp_source {
+        "environment" => format!("<p class=\"muted\">Email is set up via server environment variables (they override the form below). {pending_mail} message(s) queued.</p>"),
+        "settings" => format!("<p class=\"muted\">Email is set up. {pending_mail} message(s) queued.</p>"),
+        _ => format!("<p class=\"muted\">Email is not set up yet — password reset and form notifications won't send. Fill the SMTP form below. {pending_mail} message(s) waiting.</p>"),
     };
+    let url_warn = if site_url.is_empty() {
+        r#"<p class="warn">⚠ Site URL is blank: sitemap and SEO links will be relative, which search engines dislike. Set it below.</p>"#
+    } else { "" };
+    let tls_sel = |v: &str| if smtp.4 == v { " selected" } else { "" };
     layout("Settings", Some(&s.user), &s.csrf, &format!(
-        r#"<h1>Settings</h1><div class="card">
+        r#"<h1>Settings</h1>{url_warn}<div class="card">
            <form method="post" action="/admin/settings">
              <input type="hidden" name="csrf" value="{}">
              <label>Site title</label><input name="site_title" required value="{}">
@@ -1104,9 +1360,36 @@ pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) ->
              <button class="btn" type="submit">Save settings</button></form>{mail_note}
              <form method="post" action="/admin/settings/drain-mail">
                <input type="hidden" name="csrf" value="{}">
-               <button class="btn ghost" type="submit">Send queued mail now</button></form></div>"#,
+               <button class="btn ghost" type="submit">Send queued mail now</button></form></div>
+           <div class="card"><h2>Email (SMTP)</h2>
+             <p class="muted">Used for password reset, form notifications and plugin mail.
+               Server environment variables (RUSTYWP_SMTP_*) override these values.</p>
+             <form method="post" action="/admin/settings/smtp">
+               <input type="hidden" name="csrf" value="{}">
+               <label>SMTP host</label><input name="smtp_host" value="{}" placeholder="smtp.example.com">
+               <label>Port</label><input name="smtp_port" type="number" min="1" max="65535" value="{}" placeholder="587">
+               <label>Username</label><input name="smtp_user" value="{}" autocomplete="off">
+               <label>Password <span class="muted">({})</span></label>
+               <input name="smtp_pass" type="password" value="" autocomplete="new-password"
+                      placeholder="{}">
+               <label>From address</label><input name="smtp_from" type="email" value="{}" placeholder="site@example.com">
+               <label>Encryption</label><select name="smtp_tls">
+                 <option value="starttls"{}>STARTTLS (usually port 587)</option>
+                 <option value="implicit"{}>SSL/TLS (usually port 465)</option>
+                 <option value="off"{}>None (local testing only)</option></select>
+               <button class="btn" type="submit">Save email settings</button></form>
+             <form method="post" action="/admin/settings/smtp/test">
+               <input type="hidden" name="csrf" value="{}">
+               <label>Send a test email to</label>
+               <input name="test_to" type="email" value="{}">
+               <button class="btn ghost" type="submit">Send test</button></form></div>"#,
         s.csrf, esc(&title), esc(&site_url), esc(&admin_email),
-        esc(&languages), esc(&default_lang), s.csrf)).into_response()
+        esc(&languages), esc(&default_lang), s.csrf, s.csrf,
+        esc(&smtp.0), esc(&smtp.1), esc(&smtp.2),
+        if smtp_pass_set { "saved — leave blank to keep it" } else { "not saved yet" },
+        if smtp_pass_set { "••••••••" } else { "" },
+        esc(&smtp.3), tls_sel("starttls"), tls_sel("implicit"), tls_sel("off"),
+        s.csrf, esc(&admin_email))).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1153,6 +1436,74 @@ pub async fn save_settings(State(state): State<AppState>, headers: HeaderMap, Fo
     if let Some(langs) = &langs { db::set_setting(&c, "site_languages", &langs.join(",")); }
     if let Some(d) = &f.default_language { db::set_setting(&c, "default_language", d.trim()); }
     redirect("/admin/settings")
+}
+
+#[derive(Deserialize)]
+pub struct SmtpForm {
+    #[serde(default)] csrf: String,
+    #[serde(default)] smtp_host: String, #[serde(default)] smtp_port: String,
+    #[serde(default)] smtp_user: String, #[serde(default)] smtp_pass: String,
+    #[serde(default)] smtp_from: String, #[serde(default)] smtp_tls: String,
+}
+pub async fn save_smtp(State(state): State<AppState>, headers: HeaderMap,
+                       Form(f): Form<SmtpForm>) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    if !s.user.is_admin() { return forbidden("Only admins change settings."); }
+    let host = f.smtp_host.trim();
+    if !host.is_empty() && (host.len() > 253 || host.contains(char::is_whitespace)
+        || host.contains("://")) {
+        return forbidden("SMTP host should look like smtp.example.com.");
+    }
+    let port = f.smtp_port.trim();
+    if !port.is_empty() && port.parse::<u16>().map(|p| p == 0).unwrap_or(true) {
+        return forbidden("SMTP port must be a number like 587 or 465.");
+    }
+    let from = f.smtp_from.trim();
+    if !from.is_empty() && !mail::valid_email(from) {
+        return forbidden("From address does not look like an email address.");
+    }
+    if !["starttls", "implicit", "off", ""].contains(&f.smtp_tls.trim()) {
+        return forbidden("Encryption must be STARTTLS, SSL/TLS or None.");
+    }
+    let c = state.db();
+    db::set_setting(&c, "smtp_host", host);
+    db::set_setting(&c, "smtp_port", port);
+    db::set_setting(&c, "smtp_user", f.smtp_user.trim());
+    // Blank password = keep the saved one; it is never echoed back.
+    if !f.smtp_pass.is_empty() {
+        db::set_setting(&c, "smtp_pass", &f.smtp_pass);
+    }
+    db::set_setting(&c, "smtp_from", from);
+    db::set_setting(&c, "smtp_tls", f.smtp_tls.trim());
+    redirect("/admin/settings")
+}
+
+#[derive(Deserialize)]
+pub struct SmtpTestForm { #[serde(default)] csrf: String, #[serde(default)] test_to: String }
+pub async fn test_smtp(State(state): State<AppState>, headers: HeaderMap,
+                       Form(f): Form<SmtpTestForm>) -> Response {
+    let s = match require(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    if !s.user.is_admin() { return forbidden("Only admins change settings."); }
+    let to = f.test_to.trim();
+    if !mail::valid_email(to) {
+        return forbidden("Enter a valid email address for the test.");
+    }
+    let cfg = { let c = state.db(); mail::smtp_config(&c) };
+    let Some(cfg) = cfg else {
+        return forbidden("Email is not set up yet — save the SMTP settings first, then send a test.");
+    };
+    match mail::send(&cfg, to, "RustyWP test email 🦀",
+                     "Hello! Your RustyWP email settings work. Rusty carried this home.") {
+        Ok(()) => layout("Settings", Some(&s.user), &s.csrf, &format!(
+            r#"<div class="card"><h1>Test email sent ✅</h1>
+               <p>Sent to {}. Check the inbox (and spam folder, just in case).</p>
+               <p><a class="btn" href="/admin/settings">← Back to settings</a></p></div>"#,
+            esc(to))).into_response(),
+        Err(e) => forbidden(&format!(
+            "The test email could not be sent. Check host, port, username and password, then try again. ({e})")),
+    }
 }
 
 // ---------- revisions ----------
@@ -1213,13 +1564,13 @@ pub async fn menus_page(State(state): State<AppState>, headers: HeaderMap) -> Re
         let menus: Vec<(i64, String, i64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap().filter_map(|x| x.ok()).collect();
         let mut st = c.prepare(
-            "SELECT mi.id,mi.menu_id,mi.label,mi.url,mi.post_id,mi.position,p.title,p.status
+            "SELECT mi.id,mi.menu_id,mi.label,mi.url,mi.post_id,mi.position,p.title,p.status,mi.parent_id
              FROM menu_items mi LEFT JOIN posts p ON p.id=mi.post_id
              ORDER BY mi.menu_id,mi.position,mi.id").unwrap();
-        type MenuItemRow = (i64, i64, String, String, Option<i64>, i64, Option<String>, Option<String>);
+        type MenuItemRow = (i64, i64, String, String, Option<i64>, i64, Option<String>, Option<String>, i64);
         let items: Vec<MenuItemRow> =
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,
-                                     r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
+                                     r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))
               .unwrap().filter_map(|x| x.ok()).collect();
         let posts = db::list_posts(&c, false);
         let cats = db::list_terms(&c, "category");
@@ -1240,18 +1591,52 @@ pub async fn menus_page(State(state): State<AppState>, headers: HeaderMap) -> Re
             <label><input type="checkbox" name="is_primary" value="1" style="width:auto"> Primary (shown in site header)</label>
             <p><button class="btn" type="submit">Create menu</button></p></form></div>"#, s.csrf);
     for (menu_id, name, primary) in &menus {
-        let rows: String = items.iter().filter(|i| i.1 == *menu_id).map(|i| {
+        let menu_items: Vec<_> = items.iter().filter(|i| i.1 == *menu_id).collect();
+        let known: std::collections::HashSet<String> = posts.iter()
+            .map(|p| format!("/{}", p.slug))
+            .chain(cats.iter().map(|(slug,_,_)| format!("/category/{slug}")))
+            .chain(tags.iter().map(|(slug,_,_)| format!("/tag/{slug}")))
+            .chain(["/".into(), "/search".into(), "/feed".into()])
+            .collect();
+        let parent_options: String = menu_items.iter().filter(|i| i.8 == 0)
+            .map(|i| format!(r#"<option value="{}">{}</option>"#, i.0, esc(&i.2))).collect();
+        let rows: String = menu_items.iter().map(|i| {
             let target = match i.4 {
                 Some(_) => format!("→ {} <span class=\"muted\">({})</span>",
                     esc(i.6.as_deref().unwrap_or("(deleted)")),
                     esc(i.7.as_deref().unwrap_or(""))),
                 None => format!("→ {}", esc(&i.3)),
             };
-            format!(r#"<tr><td>{}</td><td><strong>{}</strong></td><td>{target}</td>
+            let dup = menu_items.iter().filter(|j| j.0 != i.0
+                && j.2.eq_ignore_ascii_case(&i.2) && j.3 == i.3 && j.4 == i.4).count() > 0;
+            let broken = i.4.is_none() && i.3.starts_with('/')
+                && !known.contains(i.3.split(['?', '#']).next().unwrap_or(""));
+            let warn = format!("{}{}",
+                if dup { r#" <span class="badge pending">duplicate?</span>"# } else { "" },
+                if broken { r#" <span class="badge spam">broken link?</span>"# } else { "" });
+            let indent = if i.8 != 0 { "↳ " } else { "" };
+            format!(r#"<tr class="menu-row" draggable="true" data-item-id="{}" data-menu-id="{menu_id}">
+                <td title="Drag to reorder">⠿ {}</td>
+                <td><strong>{indent}{}</strong>{warn}
+                  <details><summary>Edit</summary>
+                  <form method="post" action="/admin/menus/{menu_id}/items/{}/edit">
+                    <input type="hidden" name="csrf" value="{}">
+                    <label>Label</label><input name="label" value="{}">
+                    <label>URL <span class="muted">(blank keeps post link)</span></label>
+                    <input name="url" value="{}">
+                    <label>Parent item</label>
+                    <select name="parent_id"><option value="">— top level —</option>{}</select>
+                    <button class="btn ghost" type="submit">Save item</button></form></details></td>
+                <td>{target}</td>
                 <td><form method="post" action="/admin/menus/{menu_id}/items/{}/delete" data-confirm="Are you sure?">
                   <input type="hidden" name="csrf" value="{}">
                   <button class="btn danger" type="submit">Delete</button></form></td></tr>"#,
-                i.5, esc(&i.2), i.0, s.csrf)
+                i.0, i.5, esc(&i.2), i.0, s.csrf, esc(&i.2), esc(&i.3),
+                menu_items.iter().filter(|j| j.8 == 0 && j.0 != i.0)
+                    .map(|j| format!(r#"<option value="{}"{}>{}</option>"#, j.0,
+                        if i.8 == j.0 { " selected" } else { "" }, esc(&j.2)))
+                    .collect::<String>(),
+                i.0, s.csrf)
         }).collect();
         body += &format!(r#"<div class="card"><h2>{} {}</h2>
             <table><tr><th>Order</th><th>Label</th><th>Target</th><th></th></tr>{rows}</table>
@@ -1265,7 +1650,10 @@ pub async fn menus_page(State(state): State<AppState>, headers: HeaderMap) -> Re
               <select name="term_url"><option value="">— none —</option>{term_options}</select>
               <label>Custom URL <span class="muted">(/path, https://…, mailto:…)</span></label>
               <input name="url" placeholder="/about">
+              <label>Parent item <span class="muted">(nesting, one level)</span></label>
+              <select name="parent_id"><option value="">— top level —</option>{parent_options}</select>
               <label>Order</label><input name="position" type="number" value="0">
+              <p class="muted">Tip: drag rows to reorder.</p>
               <button class="btn" type="submit">Add item</button></form>
             <form method="post" action="/admin/menus/{menu_id}/delete" data-confirm="Delete this menu and its items?">
               <input type="hidden" name="csrf" value="{csrf}">
@@ -1316,6 +1704,7 @@ pub struct MenuItemForm {
     #[serde(default)] csrf: String, label: String, url: String,
     #[serde(default)] post_id: String, #[serde(default)] position: String,
     #[serde(default)] term_url: String,
+    #[serde(default)] parent_id: String,
 }
 
 pub async fn create_menu_item(State(state): State<AppState>, headers: HeaderMap, Path(menu_id): Path<i64>, Form(f): Form<MenuItemForm>) -> Response {
@@ -1326,6 +1715,7 @@ pub async fn create_menu_item(State(state): State<AppState>, headers: HeaderMap,
         return forbidden("Menu label is too long (max 100 characters).");
     }
     let position: i64 = f.position.trim().parse().unwrap_or(0).clamp(-1000, 1000);
+    let parent_id: i64 = f.parent_id.trim().parse().unwrap_or(0);
     let c = state.db();
     if !c.query_row("SELECT EXISTS(SELECT 1 FROM menus WHERE id=?1)", [menu_id],
                     |r| r.get::<_, bool>(0)).unwrap_or(false) {
@@ -1352,8 +1742,8 @@ pub async fn create_menu_item(State(state): State<AppState>, headers: HeaderMap,
             if db::get_post(&c, pid).is_none() {
                 return forbidden("That post does not exist.");
             }
-            c.execute("INSERT INTO menu_items(menu_id,label,url,post_id,position) VALUES(?1,?2,'',?3,?4)",
-                      rusqlite::params![menu_id, label, pid, position]).ok();
+            c.execute("INSERT INTO menu_items(menu_id,label,url,post_id,position,parent_id,sort_order) VALUES(?1,?2,'',?3,?4,?5,?4)",
+                      rusqlite::params![menu_id, label, pid, position, parent_id]).ok();
         }
         None => {
             if label.is_empty() && term_url.is_empty() { return forbidden("Custom-URL items need a label."); }
@@ -1364,8 +1754,8 @@ pub async fn create_menu_item(State(state): State<AppState>, headers: HeaderMap,
             if !valid_menu_url(url) {
                 return forbidden("URL must be a /path, https://…, http://…, mailto:… or tel:… link.");
             }
-            c.execute("INSERT INTO menu_items(menu_id,label,url,post_id,position) VALUES(?1,?2,?3,NULL,?4)",
-                      rusqlite::params![menu_id, label, url, position]).ok();
+            c.execute("INSERT INTO menu_items(menu_id,label,url,post_id,position,parent_id,sort_order) VALUES(?1,?2,?3,NULL,?4,?5,?4)",
+                      rusqlite::params![menu_id, label, url, position, parent_id]).ok();
         }
     }
     redirect("/admin/menus")
@@ -1377,6 +1767,60 @@ pub async fn delete_menu_item(State(state): State<AppState>, headers: HeaderMap,
     { let c = state.db();
       c.execute("DELETE FROM menu_items WHERE id=?1 AND menu_id=?2",
                 rusqlite::params![item_id, menu_id]).ok(); }
+    redirect("/admin/menus")
+}
+
+#[derive(Deserialize)]
+pub struct MenuItemEditForm {
+    #[serde(default)] csrf: String, label: String,
+    #[serde(default)] url: String, #[serde(default)] parent_id: String,
+}
+pub async fn edit_menu_item(State(state): State<AppState>, headers: HeaderMap,
+    Path((menu_id, item_id)): Path<(i64, i64)>, Form(f): Form<MenuItemEditForm>) -> Response {
+    let s = match require_menu_manager(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    let label = f.label.trim();
+    if label.chars().count() > 100 {
+        return forbidden("Menu label is too long (max 100 characters).");
+    }
+    let url = f.url.trim();
+    if !url.is_empty() && !valid_menu_url(url) {
+        return forbidden("URL must be a /path, https://…, http://…, mailto:… or tel:… link.");
+    }
+    let parent_id: i64 = f.parent_id.trim().parse().unwrap_or(0);
+    let parent_id = if parent_id == item_id { 0 } else { parent_id };
+    let c = state.db();
+    // Parent must be a top-level item of the same menu (one nesting level).
+    if parent_id != 0 { let pid = parent_id;
+        let ok: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM menu_items WHERE id=?1 AND menu_id=?2 AND parent_id=0)",
+            rusqlite::params![pid, menu_id], |r| r.get(0)).unwrap_or(false);
+        if !ok { return forbidden("Parent must be a top-level item in this menu."); }
+    }
+    if url.is_empty() {
+        c.execute("UPDATE menu_items SET label=?1,parent_id=?2 WHERE id=?3 AND menu_id=?4",
+                  rusqlite::params![label, parent_id, item_id, menu_id]).ok();
+    } else {
+        c.execute("UPDATE menu_items SET label=?1,url=?2,post_id=NULL,parent_id=?3 WHERE id=?4 AND menu_id=?5",
+                  rusqlite::params![label, url, parent_id, item_id, menu_id]).ok();
+    }
+    redirect("/admin/menus")
+}
+
+#[derive(Deserialize)]
+pub struct MenuReorderForm {
+    #[serde(default)] csrf: String, #[serde(default)] ids: String,
+}
+pub async fn reorder_menu_items(State(state): State<AppState>, headers: HeaderMap,
+    Path(menu_id): Path<i64>, Form(f): Form<MenuReorderForm>) -> Response {
+    let s = match require_menu_manager(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
+    let c = state.db();
+    for (pos, id) in f.ids.split(',').filter_map(|x| x.trim().parse::<i64>().ok())
+        .take(200).enumerate() {
+        c.execute("UPDATE menu_items SET position=?1,sort_order=?1 WHERE id=?2 AND menu_id=?3",
+                  rusqlite::params![pos as i64, id, menu_id]).ok();
+    }
     redirect("/admin/menus")
 }
 
@@ -1605,7 +2049,10 @@ pub async fn themes_page(State(state): State<AppState>, headers: HeaderMap) -> R
                 <button class="btn" type="submit">Activate</button></form>"#,
                 esc(&t.slug), s.csrf)
         } else { String::new() };
-        format!(r#"<div class="card"><h2>{}{badges}</h2>{meta}{error}{action}</div>"#,
+        let shot = t.screenshot_url().map(|u| format!(
+            r#"<p><img src="{}" alt="{} preview" style="width:100%;border-radius:12px"></p>"#,
+            esc(&u), esc(t.display_name()))).unwrap_or_default();
+        format!(r#"<div class="card"><h2>{}{badges}</h2>{shot}{meta}{error}{action}</div>"#,
             esc(t.display_name()))
     }).collect();
     layout("Themes", Some(&s.user), &s.csrf, &format!(
@@ -1822,25 +2269,34 @@ pub async fn customizer_page(State(state): State<AppState>, headers: HeaderMap) 
         r#"<h1>Customizer</h1>
            <p class="muted">Applied to the active theme (<strong>{}</strong>) immediately.
              <a href="/" target="_blank">View site ↗</a></p>
-           <div class="card">
-           <form method="post" action="/admin/customizer">
+           <div class="two-col"><div class="card">
+           <form method="post" action="/admin/customizer" id="customizer-form">
              <input type="hidden" name="csrf" value="{}">
              <label>Site title</label>
              <input name="site_title" required maxlength="200" value="{}">
              <label>Tagline</label>
              <input name="tagline" maxlength="200" value="{}"
                     placeholder="Your WordPress site, rebuilt in Rust.">
-             <label>Accent color <span class="muted">(hex, e.g. #FF6B4A)</span>
-               <span class="badge" style="background:{}">&nbsp;&nbsp;</span></label>
-             <input name="accent_color" required maxlength="7" value="{}">
+             <label>Accent color</label>
+             <div class="editor-bar">
+               <input type="color" id="accent-picker" value="{}" aria-label="Pick accent color">
+               <input name="accent_color" id="accent-text" required maxlength="7" value="{}" style="max-width:140px;margin:0">
+             </div>
              <label>Logo <span class="muted">(from the media library)</span></label>
-             <select name="logo_url">{options}</select>
+             <select name="logo_url" id="logo-select">{options}</select>
+             <p><img id="logo-preview" src="{}" alt="Logo preview"
+                style="max-height:80px;{}"></p>
              <label>Footer text</label>
              <input name="footer_text" maxlength="300" value="{}">
              <button class="btn" type="submit">Save &amp; apply</button>
-           </form></div>"#,
+           </form></div>
+           <div class="card"><h2>Live preview</h2>
+             <p class="muted">Your homepage as visitors see it. Save to apply changes, then preview refreshes.</p>
+             <iframe class="preview-frame" src="/" title="Site preview"></iframe></div></div>"#,
         esc(&theme::active_slug(&state)), s.csrf, esc(&custom.title),
         esc(&custom.tagline), esc(&custom.accent), esc(&custom.accent),
+        esc(&custom.logo),
+        if custom.logo.is_empty() { "display:none" } else { "" },
         esc(&custom.footer))).into_response()
 }
 
@@ -1969,119 +2425,7 @@ pub async fn revoke_api_key(State(state): State<AppState>, headers: HeaderMap,
 /// Block editor JS (chunk 9): vanilla, no deps, CSP-safe external file.
 /// State = blocks array; hidden #blocks-json is the submit payload;
 /// #raw-content stays as the no-JS / corruption fallback.
-pub const EDITOR_JS: &str = r#"
-(function(){
-var mode=document.getElementById('editor-mode'),hidden=document.getElementById('blocks-json'),
-raw=document.getElementById('raw-content'),wrap=document.getElementById('block-editor'),
-rawWrap=document.getElementById('raw-wrap'),list=document.getElementById('blocks');
-if(!mode||!hidden||!raw||!wrap)return;
-var blocks=[];
-try{blocks=JSON.parse(hidden.value||'[]');}catch(e){blocks=[];}
-if(!Array.isArray(blocks)||!blocks.length)blocks=[{type:'paragraph',text:raw.value||''}];
-var rawAtToggle=null;
-function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
-function sync(){hidden.value=JSON.stringify(blocks);
-  raw.value=blocks.map(function(b){return b.text?'<p>'+esc(b.text)+'</p>':'';}).join('\n');}
-function el(tag,text){var e=document.createElement(tag);if(text)e.textContent=text;return e;}
-function field(label,input){var w=el('div');var l=el('label',label);l.appendChild(input);w.appendChild(l);return w;}
-function textInput(val,on){var i=el('input');i.value=val||'';i.addEventListener('input',function(){on(i.value);sync();});return i;}
-function textArea(val,rows,on){var i=el('textarea');i.rows=rows;i.value=val||'';
-  i.addEventListener('input',function(){on(i.value);sync();});return i;}
-function colText(col){return (col||[]).map(function(b){
-  return b.text||(b.items||[]).join('\n')||'';}).join('\n\n');}
-function render(focusIdx){
-  list.innerHTML='';
-  blocks.forEach(function(b,idx){
-    var card=el('div');card.className='block';
-    var head=el('div');head.className='block-head';
-    head.appendChild(el('b',b.type));
-    [['↑','Move block up',function(){if(idx>0){var t=blocks[idx-1];blocks[idx-1]=blocks[idx];blocks[idx]=t;sync();render(idx-1);}}],
-     ['↓','Move block down',function(){if(idx<blocks.length-1){var t=blocks[idx+1];blocks[idx+1]=blocks[idx];blocks[idx]=t;sync();render(idx+1);}}],
-     ['Delete','Delete block',function(){blocks.splice(idx,1);if(!blocks.length)blocks=[{type:'paragraph',text:''}];sync();render(Math.max(0,idx-1));}]
-    ].forEach(function(spec){var btn=el('button',spec[0]);btn.type='button';
-      btn.setAttribute('aria-label',spec[1]);btn.addEventListener('click',spec[2]);head.appendChild(btn);});
-    card.appendChild(head);
-    if(b.type==='paragraph'||b.type==='quote'||b.type==='code'){
-      card.appendChild(field(b.type==='code'?'Code':'Text',
-        textArea(b.text,b.type==='code'?6:4,function(v){b.text=v;})));
-      if(b.type==='quote')card.appendChild(field('Cite',
-        textInput(b.cite,function(v){b.cite=v;})));
-    }else if(b.type==='heading'){
-      var sel=el('select');[2,3,4].forEach(function(n){var o=el('option','H'+n);o.value=n;
-        if((b.level||2)===n)o.selected=true;sel.appendChild(o);});
-      sel.addEventListener('change',function(){b.level=parseInt(sel.value,10);sync();});
-      card.appendChild(field('Level',sel));
-      card.appendChild(field('Text',textInput(b.text,function(v){b.text=v;})));
-    }else if(b.type==='image'){
-      var picker=el('select');var src=document.getElementById('media-options');
-      if(src)picker.innerHTML=src.innerHTML;
-      picker.setAttribute('aria-label','Choose image from media library');
-      var url=textInput(b.url,function(v){b.url=v;});
-      picker.addEventListener('change',function(){if(picker.value){b.url=picker.value;url.value=picker.value;sync();}});
-      card.appendChild(field('Media library',picker));
-      card.appendChild(field('Image URL',url));
-      card.appendChild(field('Alt text',textInput(b.alt,function(v){b.alt=v;})));
-      card.appendChild(field('Caption',textInput(b.caption,function(v){b.caption=v;})));
-    }else if(b.type==='list'){
-      card.appendChild(field('Items (one per line)',
-        textArea((b.items||[]).join('\n'),5,function(v){
-          b.items=v.split('\n').filter(function(x){return x.trim();});})));
-      var chk=el('input');chk.type='checkbox';chk.checked=!!b.ordered;
-      chk.addEventListener('change',function(){b.ordered=chk.checked;sync();});
-      card.appendChild(field('Numbered list',chk));
-    }else if(b.type==='button'){
-      card.appendChild(field('Button text',textInput(b.text,function(v){b.text=v;})));
-      card.appendChild(field('Link URL',textInput(b.url,function(v){b.url=v;})));
-    }else if(b.type==='columns'){
-      b.columns=b.columns||[[{type:'paragraph',text:''}],[{type:'paragraph',text:''}]];
-      b.columns.forEach(function(col,ci){
-        card.appendChild(field('Column '+(ci+1),
-          textArea(colText(col),4,function(v){
-            b.columns[ci]=[{type:'paragraph',text:v}];})));
-      });
-    }else if(b.type==='form'){
-      card.appendChild(field('Form slug',textInput(b.slug,function(v){b.slug=v.trim();})));
-    }else if(b.type==='gallery'){
-      var cols=el('select');[2,3,4].forEach(function(n){var o=el('option',n+' columns');o.value=n;
-        if((b.columns||3)===n)o.selected=true;cols.appendChild(o);});
-      cols.addEventListener('change',function(){b.columns=parseInt(cols.value,10);sync();});
-      card.appendChild(field('Columns',cols));
-      card.appendChild(field('Image URLs (one per line, from media library or https)',
-        textArea((b.images||[]).map(function(i){return i.url||'';}).join('\n'),6,function(v){
-          b.images=v.split('\n').map(function(x){return x.trim();}).filter(Boolean)
-            .map(function(u){return {url:u,alt:''};});})));
-    }
-    list.appendChild(card);
-  });
-  if(focusIdx!=null&&list.children[focusIdx]){
-    var btn=list.children[focusIdx].querySelector('button');
-    if(btn)btn.focus();
-  }
-}
-document.getElementById('add-block').addEventListener('click',function(){
-  var t=document.getElementById('add-block-type').value;
-  var b={type:t};
-  if(t==='list')b.items=[''];
-  if(t==='columns')b.columns=[[{type:'paragraph',text:''}],[{type:'paragraph',text:''}]];
-  if(t==='heading')b.level=2;
-  if(t==='gallery'){b.columns=3;b.images=[];}
-  blocks.push(b);sync();render(blocks.length-1);
-});
-function showBlocks(){mode.value='blocks';wrap.hidden=false;rawWrap.hidden=true;render();}
-function showRaw(){sync();rawAtToggle=raw.value;mode.value='raw';
-  wrap.hidden=true;rawWrap.hidden=false;
-  document.getElementById('toggle-blocks').hidden=false;raw.focus();}
-document.getElementById('toggle-raw').addEventListener('click',showRaw);
-document.getElementById('toggle-blocks').addEventListener('click',function(){
-  if(rawAtToggle!==null&&raw.value!==rawAtToggle){
-    blocks=[{type:'paragraph',text:raw.value}];sync();
-  }
-  showBlocks();
-});
-raw.form.addEventListener('submit',function(){if(mode.value==='blocks')sync();});
-showBlocks();sync();
-})();
-"#;
+pub const EDITOR_JS: &str = include_str!("editor.js");
 
 // ---------- registry (admin only, chunk 10) ----------
 #[derive(Deserialize)]

@@ -17,6 +17,18 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+/// Plain-language error for the admin/CLI, with the technical detail
+/// (status codes, DNS/TLS reasons) kept in the server log instead.
+/// A failed check must read as "could not check", never "up to date".
+fn plain(detail: impl std::fmt::Display, user: impl Into<String>) -> String {
+    eprintln!("[rustywp] updates: {detail}");
+    user.into()
+}
+
+const COULD_NOT_CHECK: &str = "RustyWP could not check for updates \
+    just now. This does not mean your site is up to date; check your \
+    internet connection and try again later.";
+
 /// Version of this build, from Cargo.toml.
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
@@ -173,21 +185,36 @@ pub fn check_core() -> Result<Option<CoreUpdate>, String> {
     let (status, body) = fetch_latest_release()?;
     match status {
         200 => {
-            let text = String::from_utf8(body)
-                .map_err(|_| "GitHub release response was not valid UTF-8".to_string())?;
-            let update = parse_github_release(&text)
-                .ok_or("GitHub release response was not recognised".to_string())?;
+            let text = String::from_utf8(body).map_err(|e| plain(
+                format!("GitHub release response was not valid UTF-8: {e}"),
+                COULD_NOT_CHECK))?;
+            let update = parse_github_release(&text).ok_or_else(|| plain(
+                "GitHub release response was not recognised",
+                COULD_NOT_CHECK))?;
             Ok(is_newer(&update.latest, CURRENT).then_some(update))
         }
-        404 => Err("no RustyWP release found on GitHub yet (HTTP 404)".into()),
-        403 | 429 => Err(format!(
-            "GitHub rate-limited the update check (HTTP {status}); try again later"
-        )),
-        300..=399 => Err("GitHub redirected the update check; refusing to follow it".into()),
-        _ => Err(format!(
-            "GitHub answered HTTP {status} for the update check"
-        )),
+        _ => Err(core_status_error(status)),
     }
+}
+
+/// What a non-200 answer from GitHub means, in plain words. The status
+/// code itself goes to the log, not the admin.
+fn core_status_error(status: u16) -> String {
+    plain(format!("GitHub answered HTTP {status} for the update check"),
+        match status {
+            404 => "RustyWP could not find its release list on GitHub. \
+                    There may be no release yet, or it may have moved; \
+                    this does not mean your site is up to date.",
+            403 | 429 => "GitHub is asking RustyWP to slow down its \
+                          update checks. Wait a little and try again; \
+                          this does not mean your site is up to date.",
+            300..=399 => COULD_NOT_CHECK,
+            500..=599 => "GitHub ran into a problem of its own, so \
+                          RustyWP could not check for updates. Try \
+                          again later; this does not mean your site \
+                          is up to date.",
+            _ => COULD_NOT_CHECK,
+        })
 }
 
 /// Honest manual-update path. RustyWP has no in-place self-update:
@@ -271,16 +298,19 @@ fn is_public_ip(ip: IpAddr) -> bool {
 fn resolve_checked() -> Result<SocketAddr, String> {
     let addrs: Vec<SocketAddr> = (GITHUB_HOST, 443)
         .to_socket_addrs()
-        .map_err(|_| format!("DNS lookup failed for {GITHUB_HOST}"))?
+        .map_err(|e| plain(format!("DNS lookup failed for {GITHUB_HOST}: {e}"),
+                           COULD_NOT_CHECK))?
         .collect();
     if addrs.is_empty() {
-        return Err(format!("DNS lookup failed for {GITHUB_HOST}"));
+        return Err(plain(
+            format!("DNS lookup returned nothing for {GITHUB_HOST}"),
+            COULD_NOT_CHECK));
     }
     // Every answer must be public: a mixed answer is a rebinding trick.
     if addrs.iter().any(|a| !is_public_ip(a.ip())) {
-        return Err(format!(
-            "{GITHUB_HOST} resolves to a private/loopback address; refused"
-        ));
+        return Err(plain(
+            format!("{GITHUB_HOST} resolves to a private/loopback address; refused"),
+            COULD_NOT_CHECK));
     }
     Ok(addrs[0])
 }
@@ -289,7 +319,8 @@ fn resolve_checked() -> Result<SocketAddr, String> {
 fn fetch_latest_release() -> Result<(u16, Vec<u8>), String> {
     let addr = resolve_checked()?;
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
-        .map_err(|_| format!("could not connect to {GITHUB_HOST}"))?;
+        .map_err(|e| plain(format!("could not connect to {GITHUB_HOST}: {e}"),
+                           COULD_NOT_CHECK))?;
     tcp.set_read_timeout(Some(Duration::from_secs(15))).ok();
     tcp.set_write_timeout(Some(Duration::from_secs(10))).ok();
     // GitHub's API requires a User-Agent; no token is sent (public data).
@@ -305,17 +336,19 @@ fn fetch_latest_release() -> Result<(u16, Vec<u8>), String> {
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .map_err(|_| "TLS setup failed".to_string())?
+    .map_err(|e| plain(format!("TLS setup failed: {e}"), COULD_NOT_CHECK))?
     .with_root_certificates(roots)
     .with_no_client_auth();
     let server_name = rustls::pki_types::ServerName::try_from(GITHUB_HOST.to_string())
-        .map_err(|_| "invalid TLS server name".to_string())?;
+        .map_err(|e| plain(format!("invalid TLS server name: {e}"),
+                           COULD_NOT_CHECK))?;
     let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
-        .map_err(|_| "TLS setup failed".to_string())?;
+        .map_err(|e| plain(format!("TLS setup failed: {e}"), COULD_NOT_CHECK))?;
     let mut stream = rustls::StreamOwned::new(conn, tcp);
     stream
         .write_all(request.as_bytes())
-        .map_err(|e| format!("update check request failed: {e}"))?;
+        .map_err(|e| plain(format!("update check request failed: {e}"),
+                           COULD_NOT_CHECK))?;
     let raw = read_capped(&mut stream)?;
     parse_response(&raw)
 }
@@ -328,9 +361,10 @@ fn read_capped(stream: &mut impl Read) -> Result<Vec<u8>, String> {
         .by_ref()
         .take(limit as u64 + 1)
         .read_to_end(&mut raw)
-        .map_err(|_| "update check download failed".to_string())?;
+        .map_err(|e| plain(format!("update check download failed: {e}"),
+                           COULD_NOT_CHECK))?;
     if raw.len() > limit {
-        return Err("GitHub release response is unexpectedly large".into());
+        return Err(plain("GitHub release response is unexpectedly large", COULD_NOT_CHECK));
     }
     Ok(raw)
 }
@@ -339,14 +373,16 @@ fn parse_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or("GitHub sent an invalid response")?;
+        .ok_or_else(|| plain("GitHub sent an invalid response",
+                                  COULD_NOT_CHECK))?;
     let head = String::from_utf8_lossy(&raw[..split]).to_string();
     let mut lines = head.lines();
     let status: u16 = lines
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
-        .ok_or("GitHub sent an invalid response")?;
+        .ok_or_else(|| plain("GitHub sent an invalid response",
+                                  COULD_NOT_CHECK))?;
     let headers: Vec<(String, String)> = lines
         .filter_map(|l| {
             l.split_once(':')
@@ -364,12 +400,12 @@ fn parse_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
         .and_then(|(_, v)| v.parse::<usize>().ok())
     {
         if len > MAX_RELEASE_BYTES {
-            return Err("GitHub release response is unexpectedly large".into());
+            return Err(plain("GitHub release response is unexpectedly large", COULD_NOT_CHECK));
         }
         body.truncate(len);
     }
     if body.len() > MAX_RELEASE_BYTES {
-        return Err("GitHub release response is unexpectedly large".into());
+        return Err(plain("GitHub release response is unexpectedly large", COULD_NOT_CHECK));
     }
     Ok((status, body))
 }
@@ -381,20 +417,21 @@ fn decode_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
         let line_end = rest
             .windows(2)
             .position(|w| w == b"\r\n")
-            .ok_or("invalid chunked response")?;
+            .ok_or_else(|| plain("invalid chunked response",
+                                  COULD_NOT_CHECK))?;
         let size_text = String::from_utf8_lossy(&rest[..line_end]).to_string();
         let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| "invalid chunked response")?;
+            .map_err(|_| plain("invalid chunk size", COULD_NOT_CHECK))?;
         rest = &rest[line_end + 2..];
         if size == 0 {
             break;
         }
         if rest.len() < size + 2 {
-            return Err("truncated chunked response".into());
+            return Err(plain("truncated chunked response", COULD_NOT_CHECK));
         }
         out.extend_from_slice(&rest[..size]);
         if out.len() > MAX_RELEASE_BYTES {
-            return Err("GitHub release response is unexpectedly large".into());
+            return Err(plain("GitHub release response is unexpectedly large", COULD_NOT_CHECK));
         }
         rest = &rest[size + 2..]; // chunk + CRLF
     }
@@ -544,4 +581,34 @@ mod tests {
         assert!(text.contains("backup"));
         assert!(text.contains(RELEASES_URL));
     }
+    #[test]
+    fn update_errors_are_plain_and_never_read_as_up_to_date() {
+        // Developer jargon / status codes belong in the log, not admin.
+        const JARGON: &[&str] = &[
+            "ssrf", "private", "loopback", "dns", "tls", "http", "chunked",
+            "utf-8", "404", "403", "429", "500", "refused", "rate-limit",
+        ];
+        for status in [301, 400, 401, 403, 404, 429, 500, 503] {
+            let msg = core_status_error(status);
+            let lower = msg.to_ascii_lowercase();
+            for word in JARGON {
+                assert!(!lower.contains(word),
+                        "jargon {word:?} for status {status}: {msg}");
+            }
+            // A failed check must never sound like "you are current".
+            assert!(msg.contains("does not mean your site is up to date")
+                    || msg.contains("could not check"),
+                    "status {status} must not read as up to date: {msg}");
+        }
+        assert!(core_status_error(429).contains("slow down"));
+        assert!(core_status_error(404).contains("release list"));
+        // Malformed answers get the same plain treatment.
+        for msg in [
+            parse_response(b"garbage").unwrap_err(),
+            decode_chunked(b"zz").unwrap_err(),
+        ] {
+            assert_eq!(msg, COULD_NOT_CHECK);
+        }
+    }
+
 }

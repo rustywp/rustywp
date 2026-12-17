@@ -10,6 +10,10 @@
 //! ever see the bytes. `signature` is reserved for a future signing
 //! scheme and is NOT verified yet — sha256 + HTTPS is the current gate.
 //!
+//! User-facing errors are plain language (no SSRF/private-IP/DNS/TLS
+//! jargon in messages returned to admin/CLI); the technical detail is
+//! written to the server log instead, via [`plain`].
+//!
 //! SSRF guards: download/index URLs must be https (port 443), no
 //! userinfo, no localhost/.local/.internal hosts, DNS is resolved first
 //! and every answer must be a public IP; we connect to a checked IP
@@ -44,6 +48,13 @@ impl Policy {
                 .is_ok_and(|v| v == "1"),
         }
     }
+}
+
+/// Plain-language error for the admin/CLI, with the technical detail
+/// kept in the server log where an operator can find it.
+fn plain(detail: impl std::fmt::Display, user: impl Into<String>) -> String {
+    eprintln!("[rustywp] registry: {detail}");
+    user.into()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -90,66 +101,92 @@ fn clean_text(s: &str, max: usize) -> bool {
 }
 
 pub fn validate_entry(e: &Entry, policy: Policy) -> Result<(), String> {
+    // A listing the registry owner got wrong: say so in plain words and
+    // point at the owner, since the admin here cannot fix the listing.
+    let bad = |detail: String, what: &str| plain(detail, format!(
+        "One registry listing ({}) {what}. Nothing was installed; \
+         please tell the registry owner so they can fix the listing.",
+        if e.name.trim().is_empty() { &e.slug } else { &e.name }));
     if !valid_slug(&e.slug) {
-        return Err(format!("registry entry '{}': invalid slug", e.slug));
+        return Err(bad(format!("entry '{}': invalid slug", e.slug),
+                       "has an invalid package name"));
     }
     if e.kind != "plugin" && e.kind != "theme" {
-        return Err(format!("registry entry '{}': type must be plugin or theme", e.slug));
+        return Err(bad(format!("entry '{}': type '{}'", e.slug, e.kind),
+                       "is neither a plugin nor a theme"));
     }
     if e.name.trim().is_empty() || !clean_text(&e.name, 120)
         || !clean_text(&e.description, 500) || !clean_text(&e.author, 120) {
-        return Err(format!("registry entry '{}': name/description/author invalid", e.slug));
+        return Err(bad(format!("entry '{}': name/description/author invalid", e.slug),
+                       "has a missing or over-long name, description or author"));
     }
     if e.version.trim().is_empty() || !clean_text(&e.version, 32)
         || e.version.chars().any(char::is_whitespace) {
-        return Err(format!("registry entry '{}': invalid version", e.slug));
+        return Err(bad(format!("entry '{}': invalid version '{}'", e.slug, e.version),
+                       "has an invalid version number"));
     }
     if e.sha256.len() != 64
         || !e.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-        return Err(format!(
-            "registry entry '{}': sha256 must be 64 lowercase hex characters", e.slug));
+        return Err(bad(format!("entry '{}': sha256 must be 64 lowercase hex", e.slug),
+                       "is missing its safety fingerprint, so its download cannot be checked"));
     }
     if let Some(sig) = &e.signature {
         if sig.len() > 4096 || sig.chars().any(char::is_control) {
-            return Err(format!("registry entry '{}': invalid signature field", e.slug));
+            return Err(bad(format!("entry '{}': invalid signature field", e.slug),
+                           "has an invalid signature"));
         }
     }
     if e.kind == "theme" && !e.permissions.is_empty() {
-        return Err(format!("registry entry '{}': themes take no permissions", e.slug));
+        return Err(bad(format!("entry '{}': theme with permissions", e.slug),
+                       "is a theme but asks for plugin permissions"));
     }
     let mut seen = std::collections::HashSet::new();
     for p in &e.permissions {
         if !crate::plugin::PERMISSIONS.contains(&p.as_str()) {
-            return Err(format!(
-                "registry entry '{}': unknown permission '{p}'", e.slug));
+            return Err(bad(format!("entry '{}': unknown permission '{p}'", e.slug),
+                &format!("asks for a permission RustyWP does not recognise ('{p}')")));
         }
         if !seen.insert(p) {
-            return Err(format!(
-                "registry entry '{}': duplicate permission '{p}'", e.slug));
+            return Err(bad(format!("entry '{}': duplicate permission '{p}'", e.slug),
+                &format!("asks for the '{p}' permission twice")));
         }
     }
-    parse_url(&e.download_url, policy)
-        .map_err(|m| format!("registry entry '{}': download_url {m}", e.slug))?;
+    parse_url(&e.download_url, policy).map_err(|m| plain(
+        format!("entry '{}': download_url rejected", e.slug),
+        format!("The download address for '{}' cannot be used. {m}", e.name)))?;
     Ok(())
 }
 
 pub fn parse_index(bytes: &[u8], policy: Policy) -> Result<Index, String> {
     if bytes.len() > MAX_INDEX_BYTES {
-        return Err("registry index is over 1 MB".into());
+        return Err(plain("registry index over 1 MB",
+            "That registry list is too large for RustyWP to read, so nothing was loaded from it."));
     }
-    let index: Index = serde_json::from_slice(bytes)
-        .map_err(|e| format!("registry index is not valid JSON: {e}"))?;
+    let index: Index = serde_json::from_slice(bytes).map_err(|e| plain(
+        format!("registry index is not valid JSON: {e}"),
+        "That registry list could not be read. It may be damaged, or \
+         the address may not point at a registry list at all."))?;
     if index.version != 1 {
-        return Err(format!("unsupported registry index version {}", index.version));
+        return Err(plain(
+            format!("unsupported registry index version {}", index.version),
+            "That registry uses a newer list format than this RustyWP \
+         understands. Updating RustyWP may help."));
     }
     if index.entries.len() > MAX_ENTRIES {
-        return Err(format!("registry index has over {MAX_ENTRIES} entries"));
+        return Err(plain(
+            format!("registry index has over {MAX_ENTRIES} entries"),
+            "That registry lists more packages than RustyWP will load \
+         at once, so nothing was loaded from it."));
     }
     let mut seen = std::collections::HashSet::new();
     for e in &index.entries {
         validate_entry(e, policy)?;
         if !seen.insert((e.kind.clone(), e.slug.clone())) {
-            return Err(format!("duplicate registry entry {} '{}'", e.kind, e.slug));
+            return Err(plain(
+                format!("duplicate registry entry {} '{}'", e.kind, e.slug),
+                format!("That registry lists the {} '{}' twice, so \
+                         RustyWP will not use the list until the \
+                         registry owner fixes it.", e.kind, e.name)));
         }
     }
     Ok(index)
@@ -171,10 +208,13 @@ pub fn registry_source(state: &AppState) -> String {
 
 pub fn valid_registry_source(source: &str, policy: Policy) -> Result<(), String> {
     let s = source.trim();
-    if s.is_empty() { return Err("registry URL is empty".into()); }
+    if s.is_empty() {
+        return Err("Enter a registry address, or leave it blank to use the default registry.".into());
+    }
     if let Some(path) = s.strip_prefix("file://") {
         if path.is_empty() || path.contains("..") && !path.starts_with('/') {
-            return Err("file:// registry path looks wrong".into());
+            return Err(plain(format!("file:// registry path looks wrong: {s}"),
+                "That registry file path does not look right. Check it and try again."));
         }
         return Ok(());
     }
@@ -196,13 +236,17 @@ pub fn fetch_index(source: &str, policy: Policy) -> Result<Index, String> {
 }
 
 fn read_capped_file(path: &str) -> Result<Vec<u8>, String> {
-    let mut f = std::fs::File::open(path)
-        .map_err(|_| format!("could not open registry file '{path}'"))?;
+    let mut f = std::fs::File::open(path).map_err(|e| plain(
+        format!("could not open registry file '{path}': {e}"),
+        format!("RustyWP could not open the registry file '{path}'. \
+                 Check that the file exists and can be read.")))?;
     let mut data = Vec::new();
     Read::by_ref(&mut f).take(MAX_INDEX_BYTES as u64 + 1).read_to_end(&mut data)
-        .map_err(|_| "could not read registry file".to_string())?;
+        .map_err(|e| plain(format!("could not read registry file '{path}': {e}"),
+            "RustyWP could not read that registry file."))?;
     if data.len() > MAX_INDEX_BYTES {
-        return Err("registry index is over 1 MB".into());
+        return Err(plain("registry index file over 1 MB",
+            "That registry list is too large for RustyWP to read, so nothing was loaded from it."));
     }
     Ok(data)
 }
@@ -221,30 +265,48 @@ pub fn install_entry(state: &AppState, entry: &Entry, policy: Policy)
     install_bytes(state, entry, &bytes)
 }
 
+/// The download must match the registry's safety fingerprint exactly,
+/// or nothing is installed. Hashes go to the log, not the admin.
+fn verify_fingerprint(entry: &Entry, bytes: &[u8]) -> Result<(), String> {
+    let actual = sha256_hex(bytes);
+    if actual != entry.sha256 {
+        return Err(plain(
+            format!("checksum mismatch for '{}': registry says {}, download is {}",
+                    entry.slug, entry.sha256, actual),
+            format!("The downloaded {} did not match the registry's \
+                     safety fingerprint, so nothing was installed. Try \
+                     again; if it keeps happening, tell the registry \
+                     owner.", entry.kind)));
+    }
+    Ok(())
+}
+
 pub fn install_bytes(state: &AppState, entry: &Entry, bytes: &[u8])
     -> Result<String, String> {
     if bytes.len() > MAX_ZIP_BYTES {
-        return Err(format!("{} zip is over 10 MB", entry.kind));
+        return Err(plain(
+            format!("{} zip is over 10 MB ({} bytes)", entry.kind, bytes.len()),
+            format!("That {} file is larger than 10 MB, so it was not installed.", entry.kind)));
     }
-    let actual = sha256_hex(bytes);
-    if actual != entry.sha256 {
-        return Err(format!(
-            "checksum mismatch for '{}': registry says {}, download is {} — refusing to install",
-            entry.slug, entry.sha256, actual));
-    }
+    verify_fingerprint(entry, bytes)?;
     let slug = match entry.kind.as_str() {
         "plugin" => crate::plugin::install_zip(&state.plugins, bytes)?,
         "theme" => crate::theme::install_zip(&state.themes, bytes)?,
-        _ => return Err("unknown registry entry type".into()),
+        _ => return Err(plain(
+            format!("unknown registry entry type '{}'", entry.kind),
+            "That registry listing is neither a plugin nor a theme, so nothing was installed.")),
     };
     if slug != entry.slug {
         // The zip installed under a different slug than the index promised:
         // roll it back rather than leave a surprise package behind.
         let dir = if entry.kind == "plugin" { &state.plugins } else { &state.themes };
         std::fs::remove_dir_all(dir.join(&slug)).ok();
-        return Err(format!(
-            "zip installed as '{slug}' but registry entry is '{}' — rolled back",
-            entry.slug));
+        return Err(plain(
+            format!("zip installed as '{slug}' but registry entry is '{}' — rolled back",
+                    entry.slug),
+            "The downloaded package was not the one the registry \
+             promised, so RustyWP removed it again and installed \
+             nothing."));
     }
     Ok(slug)
 }
@@ -289,86 +351,112 @@ fn is_loopback_host(host: &str) -> bool {
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Rejected addresses explain themselves in plain words; the exact
+/// reason (and the address) goes to the server log. Every message is a
+/// complete sentence so callers can show it as-is.
 fn parse_url(url: &str, policy: Policy) -> Result<ParsedUrl, String> {
+    let reject = |detail: &str, user: &str| -> String {
+        plain(format!("registry URL rejected ({detail}): {url}"), user.to_string())
+    };
+    const SECURE: &str = "Registry and download addresses must start \
+        with https:// so the connection is secure.";
+    const LOCAL: &str = "That address points at a network that is \
+        not on the public internet, so RustyWP will not connect to \
+        it. Use the public https address instead.";
+    const INVALID: &str = "That does not look like a valid web address. \
+        Check it for typos and try again.";
     if url.len() > 2048 || url.chars().any(|c| c.is_control() || c == ' ' || c == '\\') {
-        return Err("is not a valid URL".into());
+        return Err(reject("invalid characters or too long", INVALID));
     }
     let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = url.strip_prefix("http://") {
         if !policy.allow_insecure_local {
-            return Err("must be https://".into());
+            return Err(reject("not https", SECURE));
         }
         (false, r)
     } else {
-        return Err("must be https://".into());
+        return Err(reject("not https", SECURE));
     };
     if rest.contains('#') {
-        return Err("must not contain a fragment".into());
+        return Err(reject("contains a fragment",
+            "That address contains a '#' part, which registry and \
+             download addresses must not have. Remove it and try again."));
     }
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
     if authority.contains('@') {
-        return Err("must not contain userinfo".into());
+        return Err(reject("contains userinfo",
+            "That address contains a username or password part, which \
+             registry and download addresses must not have."));
     }
     let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
         let (h, tail) = stripped.split_once(']')
-            .ok_or("has an invalid IPv6 host")?;
+            .ok_or_else(|| reject("invalid IPv6 host", INVALID))?;
         let port = match tail.strip_prefix(':') {
-            Some(p) => p.parse::<u16>().map_err(|_| "has an invalid port")?,
+            Some(p) => p.parse::<u16>().map_err(|_| reject("invalid port", INVALID))?,
             None if tail.is_empty() => if https { 443 } else { 80 },
-            None => return Err("has an invalid authority".into()),
+            None => return Err(reject("invalid authority", INVALID)),
         };
         (h.to_ascii_lowercase(), port)
     } else {
         match authority.rsplit_once(':') {
             Some((h, p)) => (h.to_ascii_lowercase(),
-                p.parse::<u16>().map_err(|_| "has an invalid port")?),
+                p.parse::<u16>().map_err(|_| reject("invalid port", INVALID))?),
             None => (authority.to_ascii_lowercase(), if https { 443 } else { 80 }),
         }
     };
     if host.is_empty() {
-        return Err("has no host".into());
+        return Err(reject("no host", INVALID));
     }
     if https && port != 443 {
-        return Err("must use port 443".into());
+        return Err(reject("non-443 port",
+            "That address uses an unusual connection setting (a custom \
+             port). Registry and download addresses must use the \
+             standard secure setting, with no port number."));
     }
     if !https && !is_loopback_host(&host) {
-        return Err("http is only allowed to loopback in insecure-local mode".into());
+        return Err(reject("http to non-loopback in insecure-local mode", SECURE));
     }
     if https {
         if host == "localhost" || host.ends_with(".localhost")
             || host.ends_with(".local") || host.ends_with(".internal") {
-            return Err("points at a local/internal host; refused".into());
+            return Err(reject("local/internal host", LOCAL));
         }
         if let Ok(ip) = host.parse::<IpAddr>() {
             if !is_public_ip(ip) {
-                return Err("points at a private/loopback address; refused".into());
+                return Err(reject("private/loopback IP", LOCAL));
             }
         } else if !host.contains('.')
             || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
             || host.starts_with(['-', '.']) || host.ends_with(['-', '.'])
             || host.contains("..") {
-            return Err("has an invalid hostname".into());
+            return Err(reject("invalid hostname", INVALID));
         }
     }
     Ok(ParsedUrl { https, host, port, path: path.to_string() })
 }
 
 fn resolve_checked(u: &ParsedUrl, policy: Policy) -> Result<SocketAddr, String> {
+    let not_found = |detail: String| plain(detail,
+        "RustyWP could not find that server. Check the address and \
+         this site's internet connection, then try again.");
     let addrs: Vec<SocketAddr> = (u.host.as_str(), u.port).to_socket_addrs()
-        .map_err(|_| format!("DNS lookup failed for {}", u.host))?
+        .map_err(|e| not_found(format!("DNS lookup failed for {}: {e}", u.host)))?
         .collect();
     if addrs.is_empty() {
-        return Err(format!("DNS lookup failed for {}", u.host));
+        return Err(not_found(format!("DNS lookup returned nothing for {}", u.host)));
     }
     if u.https || !policy.allow_insecure_local {
         // Every answer must be public: a mixed answer is a rebinding trick.
         if addrs.iter().any(|a| !is_public_ip(a.ip())) {
-            return Err(format!(
-                "{} resolves to a private/loopback address; refused", u.host));
+            return Err(plain(
+                format!("{} resolves to a private/loopback address; refused", u.host),
+                "That address leads to a network that is not on the \
+                 public internet, so RustyWP will not connect to it. \
+                 Use the public https address instead."));
         }
     }
     Ok(addrs[0])
@@ -377,23 +465,43 @@ fn resolve_checked(u: &ParsedUrl, policy: Policy) -> Result<SocketAddr, String> 
 fn fetch_bytes(url: &str, max: usize, policy: Policy) -> Result<Vec<u8>, String> {
     let mut current = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
-        let u = parse_url(&current, policy)
-            .map_err(|m| format!("registry URL {m}"))?;
+        let u = parse_url(&current, policy)?;
         let (status, headers, body) = fetch_once(&u, max, policy)?;
         if [301, 302, 303, 307, 308].contains(&status) {
             let location = headers.iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("location"))
                 .map(|(_, v)| v.trim().to_string())
-                .ok_or("registry server sent a redirect without Location")?;
+                .ok_or_else(|| plain(
+                    format!("registry redirect without Location from {current}"),
+                    "That server sent RustyWP somewhere it could not \
+                     follow, so the download was stopped. Try again \
+                     later."))?;
             current = resolve_redirect(&u, &location);
             continue;
         }
         if status != 200 {
-            return Err(format!("registry server answered HTTP {status} for {current}"));
+            return Err(plain(
+                format!("registry server answered HTTP {status} for {current}"),
+                match status {
+                    404 => "That server says the file is not there. The \
+                            registry address may be wrong, or the \
+                            package may have been removed.",
+                    401 | 403 => "That server refused to hand over the \
+                                  file. It may need a login RustyWP \
+                                  does not have.",
+                    429 => "That server is asking RustyWP to slow down. \
+                            Wait a little and try again.",
+                    500..=599 => "That server ran into a problem of its \
+                                  own. Try again later.",
+                    _ => "That server refused the request, so nothing \
+                          was downloaded. Try again later.",
+                }));
         }
         return Ok(body);
     }
-    Err("registry server redirected too many times".into())
+    Err(plain(format!("registry redirected over {MAX_REDIRECTS} times from {url}"),
+        "That server kept sending RustyWP to a new address, so the \
+         download was stopped. Try again later."))
 }
 
 fn resolve_redirect(u: &ParsedUrl, location: &str) -> String {
@@ -418,12 +526,20 @@ fn resolve_redirect(u: &ParsedUrl, location: &str) -> String {
     }
 }
 
+fn secure_failed(host: &str, detail: &str) -> String {
+    plain(format!("TLS setup for {host} failed: {detail}"),
+        "RustyWP could not make a secure connection to that server, \
+         so nothing was downloaded. Try again later.")
+}
+
 #[allow(deprecated)] // ring provider: no PQ algorithms, fine for registry GETs
 fn fetch_once(u: &ParsedUrl, max: usize, policy: Policy)
     -> Result<HttpResponse, String> {
     let addr = resolve_checked(u, policy)?;
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
-        .map_err(|_| format!("could not connect to {}", u.host))?;
+        .map_err(|e| plain(format!("could not connect to {}: {e}", u.host),
+            "RustyWP could not reach that server. Check this site's \
+             internet connection, then try again."))?;
     tcp.set_read_timeout(Some(Duration::from_secs(15))).ok();
     tcp.set_write_timeout(Some(Duration::from_secs(10))).ok();
     let host_header = if u.host.contains(':') {
@@ -443,22 +559,26 @@ fn fetch_once(u: &ParsedUrl, max: usize, policy: Policy)
         let config = rustls::ClientConfig::builder_with_provider(
                 std::sync::Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
-            .map_err(|_| "TLS setup failed".to_string())?
+            .map_err(|e| secure_failed(&u.host, &e.to_string()))?
             .with_root_certificates(roots)
             .with_no_client_auth();
         let server_name = rustls::pki_types::ServerName::try_from(u.host.clone())
-            .map_err(|_| "invalid TLS server name".to_string())?;
+            .map_err(|e| secure_failed(&u.host, &e.to_string()))?;
         let conn = rustls::ClientConnection::new(
             std::sync::Arc::new(config), server_name)
-            .map_err(|_| "TLS setup failed".to_string())?;
+            .map_err(|e| secure_failed(&u.host, &e.to_string()))?;
         let mut stream = rustls::StreamOwned::new(conn, tcp);
         stream.write_all(request.as_bytes())
-            .map_err(|e| format!("registry request failed: {e}"))?;
+            .map_err(|e| plain(format!("registry request to {} failed: {e}", u.host),
+                "The connection to that server broke while RustyWP was \
+                 asking for the file. Try again."))?;
         read_capped(&mut stream, max)?
     } else {
         let mut stream = tcp;
         stream.write_all(request.as_bytes())
-            .map_err(|e| format!("registry request failed: {e}"))?;
+            .map_err(|e| plain(format!("registry request to {} failed: {e}", u.host),
+                "The connection to that server broke while RustyWP was \
+                 asking for the file. Try again."))?;
         read_capped(&mut stream, max)?
     };
     parse_response(&raw, max)
@@ -470,24 +590,38 @@ fn read_capped(stream: &mut impl Read, max: usize) -> Result<Vec<u8>, String> {
     let limit = max + 64 * 1024 + max / 8; // chunked overhead slack
     let mut raw = Vec::new();
     stream.by_ref().take(limit as u64 + 1).read_to_end(&mut raw)
-        .map_err(|_| "registry download failed".to_string())?;
+        .map_err(|e| plain(format!("registry download failed: {e}"),
+            "The download was interrupted before it finished. Try \
+             again."))?;
     if raw.len() > limit {
-        return Err(format!("registry download is over {} MB",
-            max / (1024 * 1024)));
+        return Err(too_large(max));
     }
     Ok(raw)
+}
+
+fn too_large(max: usize) -> String {
+    plain(format!("registry download over {} MB", max / (1024 * 1024)),
+        format!("That download is larger than {} MB, so RustyWP \
+                 stopped it and installed nothing.",
+                max / (1024 * 1024)))
+}
+
+fn unreadable(detail: &str) -> String {
+    plain(format!("registry response unreadable: {detail}"),
+        "That server sent something RustyWP could not read, so the \
+         download was stopped. Try again later.")
 }
 
 fn parse_response(raw: &[u8], max: usize)
     -> Result<HttpResponse, String> {
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n")
-        .ok_or("registry server sent an invalid response")?;
+        .ok_or_else(|| unreadable("malformed response"))?;
     let head = String::from_utf8_lossy(&raw[..split]).to_string();
     let mut lines = head.lines();
     let status: u16 = lines.next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
-        .ok_or("registry server sent an invalid response")?;
+        .ok_or_else(|| unreadable("malformed response"))?;
     let headers: Vec<(String, String)> = lines.filter_map(|l| {
         l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
     }).collect();
@@ -499,14 +633,12 @@ fn parse_response(raw: &[u8], max: usize)
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.parse::<usize>().ok()) {
         if len > max {
-            return Err(format!("registry download is over {} MB",
-                max / (1024 * 1024)));
+            return Err(too_large(max));
         }
         body.truncate(len);
     }
     if body.len() > max {
-        return Err(format!("registry download is over {} MB",
-            max / (1024 * 1024)));
+        return Err(too_large(max));
     }
     Ok((status, headers, body))
 }
@@ -516,18 +648,146 @@ fn decode_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut rest = data;
     loop {
         let line_end = rest.windows(2).position(|w| w == b"\r\n")
-            .ok_or("invalid chunked response")?;
+            .ok_or_else(|| unreadable("invalid chunked response"))?;
         let size_text = String::from_utf8_lossy(&rest[..line_end]).to_string();
         let size = usize::from_str_radix(
             size_text.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| "invalid chunked response")?;
+            .map_err(|_| unreadable("invalid chunk size"))?;
         rest = &rest[line_end + 2..];
         if size == 0 { break; }
         if rest.len() < size + 2 {
-            return Err("truncated chunked response".into());
+            return Err(unreadable("truncated chunked response"));
         }
         out.extend_from_slice(&rest[..size]);
         rest = &rest[size + 2..]; // chunk + CRLF
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Developer jargon that must never reach the admin/CLI. (It belongs
+    /// in the server log, via `plain`.)
+    const JARGON: &[&str] = &[
+        "ssrf", "private", "loopback", "dns", "tls", "sha256", "checksum",
+        "http ", "chunked", "userinfo", "fragment", "hostname", "json",
+        "slug", "rolled back", "refused", "443",
+    ];
+
+    fn assert_plain(msg: &str) {
+        let lower = msg.to_ascii_lowercase();
+        for word in JARGON {
+            assert!(!lower.contains(word), "jargon {word:?} in user message: {msg}");
+        }
+        // A sentence a person can act on, not a fragment.
+        assert!(msg.ends_with('.'), "not a sentence: {msg}");
+        assert!(msg.len() > 30, "too terse to be helpful: {msg}");
+    }
+
+    fn entry() -> Entry {
+        Entry {
+            name: "Hello Rusty".into(),
+            slug: "hello-rusty".into(),
+            kind: "plugin".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            author: String::new(),
+            download_url: "https://example.com/hello.zip".into(),
+            sha256: "a".repeat(64),
+            permissions: Vec::new(),
+            signature: None,
+            example: false,
+        }
+    }
+
+    #[test]
+    fn address_rejections_are_plain() {
+        let strict = Policy::default();
+        for url in [
+            "http://example.com/x.zip",            // not https
+            "ftp://example.com/x.zip",
+            "https://127.0.0.1/x.zip",             // loopback IP
+            "https://10.0.0.5/x.zip",              // private IP
+            "https://[::1]/x.zip",
+            "https://localhost/x.zip",
+            "https://foo.local/x.zip",
+            "https://user@example.com/x.zip",      // userinfo
+            "https://example.com:8443/x.zip",      // non-443 port
+            "https://example.com/x.zip#frag",      // fragment
+            "https://exa mple.com/x.zip",
+            "https:///x.zip",
+            "not a url",
+        ] {
+            let msg = parse_url(url, strict).unwrap_err();
+            assert_plain(&msg);
+            assert!(!msg.contains("127.0.0.1") && !msg.contains("10.0.0.5"),
+                    "address leaked into user message: {msg}");
+        }
+        // The secure-address guidance names https, which users do know.
+        assert!(parse_url("http://example.com/x.zip", strict)
+            .unwrap_err().contains("https://"));
+        assert!(parse_url("https://example.com/x.zip", strict).is_ok());
+        // Source validation surfaces the same plain sentences.
+        assert_plain(&valid_registry_source("http://example.com/r.json", strict)
+            .unwrap_err());
+        assert_plain(&valid_registry_source("", strict).unwrap_err());
+        assert_plain(&valid_registry_source("file://", strict).unwrap_err());
+    }
+
+    #[test]
+    fn listing_and_index_errors_are_plain() {
+        let strict = Policy::default();
+        let mut e = entry();
+        e.slug = "Bad Slug".into();
+        assert_plain(&validate_entry(&e, strict).unwrap_err());
+        let mut e = entry();
+        e.kind = "widget".into();
+        assert_plain(&validate_entry(&e, strict).unwrap_err());
+        let mut e = entry();
+        e.sha256 = "abc".into();
+        let msg = validate_entry(&e, strict).unwrap_err();
+        assert_plain(&msg);
+        assert!(msg.contains("safety fingerprint"), "{msg}");
+        let mut e = entry();
+        e.permissions = vec!["root".into()];
+        assert_plain(&validate_entry(&e, strict).unwrap_err());
+        let mut e = entry();
+        e.download_url = "https://192.168.1.10/x.zip".into();
+        let msg = validate_entry(&e, strict).unwrap_err();
+        assert_plain(&msg);
+        assert!(msg.contains("Hello Rusty"), "names the listing: {msg}");
+
+        assert_plain(&parse_index(b"not json", strict).unwrap_err());
+        assert_plain(&parse_index(br#"{"version":2,"entries":[]}"#, strict)
+            .unwrap_err());
+        assert_plain(&parse_index(&vec![b'x'; MAX_INDEX_BYTES + 1], strict)
+            .unwrap_err());
+        let dup = serde_json::json!({"version": 1, "entries": [entry(), entry()]});
+        assert_plain(&parse_index(dup.to_string().as_bytes(), strict).unwrap_err());
+    }
+
+    #[test]
+    fn fingerprint_and_download_errors_are_plain() {
+        let e = entry();
+        let msg = verify_fingerprint(&e, b"zip bytes").unwrap_err();
+        assert_plain(&msg);
+        assert!(msg.contains("nothing was installed"), "{msg}");
+        assert!(!msg.contains(&e.sha256), "hash leaked: {msg}");
+        let mut ok = entry();
+        ok.sha256 = sha256_hex(b"zip bytes");
+        assert!(verify_fingerprint(&ok, b"zip bytes").is_ok());
+
+        assert_plain(&too_large(MAX_ZIP_BYTES));
+        assert_plain(&unreadable("invalid chunked response"));
+        assert_plain(&secure_failed("example.com", "tls detail"));
+        assert_plain(&decode_chunked(b"zz\r\nabc").unwrap_err());
+        assert_plain(&parse_response(b"garbage", 1024).unwrap_err());
+        // Missing registry file: plain, and says which file.
+        let msg = fetch_index("/nonexistent/registry-list",
+                              Policy::default()).unwrap_err();
+        assert_plain(&msg);
+        assert!(msg.contains("/nonexistent/registry-list"), "{msg}");
+    }
 }

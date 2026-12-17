@@ -6,6 +6,11 @@
 //!   my-theme/templates/*.html    minijinja templates (autoescaping ON)
 //!   my-theme/style.css           served at /theme-assets/style.css
 //!   my-theme/assets/*            served at /theme-assets/assets/*
+//!   my-theme/screenshot.png|jpg  preview image, served at
+//!                                /theme-assets/<slug>/screenshot.png|jpg
+//!                                (any installed theme, for the admin
+//!                                theme list) and, for the active theme,
+//!                                /theme-assets/screenshot.png|jpg
 //! The built-in "Rusty" theme is embedded in the binary (files in
 //! core/themes/rusty/) and is the final fallback for every template, so
 //! the site renders even if the active theme is deleted or broken.
@@ -100,6 +105,12 @@ pub struct ThemeInfo {
     pub error: Option<String>,
     pub builtin: bool,
     pub dir: Option<PathBuf>,
+    /// Preview image filename in the theme folder: exactly
+    /// `screenshot.png` or `screenshot.jpg` (png wins if both exist),
+    /// validated as a real, non-symlink image file within the size cap.
+    /// `None` when the theme ships no usable screenshot. The built-in
+    /// theme currently ships none (no file in core/themes/rusty/).
+    pub screenshot: Option<String>,
 }
 
 impl ThemeInfo {
@@ -107,6 +118,15 @@ impl ThemeInfo {
         self.manifest.as_ref().map(|m| m.name.as_str()).unwrap_or(&self.slug)
     }
     pub fn is_valid(&self) -> bool { self.error.is_none() && self.manifest.is_some() }
+    /// Public URL of the preview image, for admin theme cards. Served
+    /// by the existing `/theme-assets/{*rel}` route via [`theme_asset`]
+    /// (valid themes only). Like WordPress theme screenshots, this is
+    /// publicly fetchable if the slug is known — it is a preview image,
+    /// never private data.
+    pub fn screenshot_url(&self) -> Option<String> {
+        self.screenshot.as_ref()
+            .map(|file| format!("/theme-assets/{}/{file}", self.slug))
+    }
 }
 
 fn builtin_info() -> ThemeInfo {
@@ -116,7 +136,57 @@ fn builtin_info() -> ThemeInfo {
         error: None,
         builtin: true,
         dir: None,
+        // No screenshot.png/jpg exists in core/themes/rusty/ yet. When
+        // one is added it must be embedded with include_bytes! here and
+        // served from theme_asset's Builtin arm; until then: none.
+        screenshot: None,
     }
+}
+
+/// The only screenshot filenames a theme may ship (WordPress-familiar).
+pub const SCREENSHOT_FILES: [&str; 2] = ["screenshot.png", "screenshot.jpg"];
+const MAX_SCREENSHOT_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Is `name` exactly an allowed screenshot filename? No paths, no other
+/// extensions, no case variants — the name is later joined onto the
+/// theme folder and echoed into a URL, so it stays a fixed allowlist.
+pub fn valid_screenshot_name(name: &str) -> bool {
+    SCREENSHOT_FILES.contains(&name)
+}
+
+/// Image magic bytes must match the extension, so a renamed text/script
+/// file is never served as a preview image.
+fn screenshot_bytes_ok(name: &str, bytes: &[u8]) -> bool {
+    match name {
+        "screenshot.png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "screenshot.jpg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        _ => false,
+    }
+}
+
+/// Read one regular, non-symlink file directly inside `dir` (canonical
+/// parent must be `dir` itself), capped at `max` bytes.
+fn read_theme_file(dir: &Path, file: &str, max: u64) -> Option<Vec<u8>> {
+    let path = dir.join(file);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max {
+        return None;
+    }
+    let real_dir = std::fs::canonicalize(dir).ok()?;
+    let real = std::fs::canonicalize(&path).ok()?;
+    if real.parent() != Some(real_dir.as_path()) { return None; }
+    std::fs::read(&real).ok()
+}
+
+/// Detect a theme folder's screenshot: allowlisted filename, regular
+/// non-symlink file, size-capped, magic bytes matching the extension.
+/// Anything unusable is simply `None` (a missing preview is cosmetic,
+/// never a reason to mark the theme invalid).
+fn detect_screenshot(dir: &Path) -> Option<String> {
+    SCREENSHOT_FILES.iter()
+        .find(|name| read_theme_file(dir, name, MAX_SCREENSHOT_BYTES)
+            .is_some_and(|bytes| screenshot_bytes_ok(name, &bytes)))
+        .map(|name| name.to_string())
 }
 
 /// Read a small regular file, refusing symlinks and oversize files.
@@ -136,7 +206,7 @@ fn read_small_file(path: &Path, max: u64) -> Result<String, String> {
 fn discover_one(dir: &Path, slug: &str) -> ThemeInfo {
     let err = |msg: String| ThemeInfo {
         slug: slug.into(), manifest: None, error: Some(msg),
-        builtin: false, dir: Some(dir.to_path_buf()),
+        builtin: false, dir: Some(dir.to_path_buf()), screenshot: None,
     };
     if slug == BUILTIN_SLUG {
         return err("slug 'rusty' is reserved by the built-in theme; use a child theme instead.".into());
@@ -149,6 +219,7 @@ fn discover_one(dir: &Path, slug: &str) -> ThemeInfo {
         Ok(manifest) => ThemeInfo {
             slug: slug.into(), manifest: Some(manifest), error: None,
             builtin: false, dir: Some(dir.to_path_buf()),
+            screenshot: detect_screenshot(dir),
         },
         Err(msg) => err(msg),
     }
@@ -167,7 +238,7 @@ pub fn discover(themes_dir: &Path) -> Vec<ThemeInfo> {
                 return Some(ThemeInfo {
                     slug: name, manifest: None,
                     error: Some("symlinked theme folders are not allowed.".into()),
-                    builtin: false, dir: Some(e.path()),
+                    builtin: false, dir: Some(e.path()), screenshot: None,
                 });
             }
             if !ft.is_dir() { return None; }
@@ -534,8 +605,30 @@ fn asset_mime(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Serve style.css or assets/{file} from the active chain (child wins).
-/// Single-segment names only; symlinks and traversal refused.
+/// Serve one installed theme's screenshot by slug, for admin theme
+/// cards (`/theme-assets/<slug>/screenshot.png|jpg`). Only valid
+/// themes, only the allowlisted filenames, and the file is re-checked
+/// (symlink/size/magic) at serve time, not just at discovery.
+pub fn theme_screenshot(themes_dir: &Path, slug: &str, file: &str)
+    -> Option<(&'static str, Vec<u8>)> {
+    if !valid_theme_slug(slug) || !valid_screenshot_name(file) { return None; }
+    let info = discover(themes_dir).into_iter()
+        .find(|t| t.slug == slug && t.is_valid())?;
+    // The requested file must be the detected screenshot (png preferred),
+    // so a stray second image is not reachable by guessing.
+    if info.screenshot.as_deref() != Some(file) { return None; }
+    let dir = info.dir.as_ref()?;
+    let bytes = read_theme_file(dir, file, MAX_SCREENSHOT_BYTES)?;
+    if !screenshot_bytes_ok(file, &bytes) { return None; }
+    Some((asset_mime(file)?, bytes))
+}
+
+/// Serve style.css, assets/{file} or screenshot.png|jpg from the active
+/// chain (child wins), plus <slug>/screenshot.png|jpg for any installed
+/// theme (admin previews). Single-segment names only; symlinks and
+/// traversal refused. Note: a theme slugged `assets` keeps the
+/// assets/{file} meaning, so its card preview falls back to the
+/// active-chain URL only while it is active.
 pub fn theme_asset(state: &AppState, rel: &str) -> Option<(&'static str, Vec<u8>)> {
     let mime = asset_mime(rel)?;
     let parts: Vec<&str> = rel.split('/').collect();
@@ -543,25 +636,28 @@ pub fn theme_asset(state: &AppState, rel: &str) -> Option<(&'static str, Vec<u8>
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
     let (subdir, file) = match parts.as_slice() {
         ["style.css"] => ("", "style.css"),
+        [shot] if valid_screenshot_name(shot) => ("", *shot),
         ["assets", file] if valid_segment(file) => ("assets", *file),
+        [slug, shot] if valid_screenshot_name(shot) => {
+            return theme_screenshot(&state.themes, slug, shot);
+        }
         _ => return None,
     };
     for source in chain(state) {
         match source {
             Source::Builtin => {
                 if rel == "style.css" { return Some((mime, BUILTIN_CSS.as_bytes().to_vec())); }
+                // Built-in ships no screenshot yet (see builtin_info).
             }
             Source::Disk(dir) => {
-                let base = if subdir.is_empty() { dir.clone() } else { dir.join(subdir) };
-                let path = base.join(file);
-                let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-                if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 5 * 1024 * 1024 {
+                let base = if subdir.is_empty() { dir } else { dir.join(subdir) };
+                let Some(bytes) = read_theme_file(&base, file, 5 * 1024 * 1024)
+                    else { continue };
+                // Screenshots must really be the image they claim to be.
+                if valid_screenshot_name(file) && !screenshot_bytes_ok(file, &bytes) {
                     continue;
                 }
-                let (Ok(real_base), Ok(real)) =
-                    (std::fs::canonicalize(&base), std::fs::canonicalize(&path)) else { continue };
-                if real.parent() != Some(real_base.as_path()) { continue; }
-                if let Ok(bytes) = std::fs::read(&real) { return Some((mime, bytes)); }
+                return Some((mime, bytes));
             }
         }
     }
@@ -758,4 +854,117 @@ pub fn install_zip(themes_dir: &Path, bytes: &[u8]) -> Result<String, String> {
     }
     let _ = manifest; // validated above; discovery re-reads it from disk
     Ok(slug)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nrest-of-image";
+    const JPG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+
+    fn temp_themes(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rustywp-theme-test-{tag}-{}", &crate::auth::random_token()[..12]));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_theme(themes: &Path, slug: &str, files: &[(&str, &[u8])]) -> PathBuf {
+        let dir = themes.join(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("theme.toml"),
+            format!("name = \"{slug}\"\nversion = \"1.0.0\"\n")).unwrap();
+        for (name, bytes) in files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn screenshot_name_allowlist() {
+        assert!(valid_screenshot_name("screenshot.png"));
+        assert!(valid_screenshot_name("screenshot.jpg"));
+        for bad in ["screenshot.jpeg", "screenshot.PNG", "Screenshot.png",
+                    "../screenshot.png", "assets/screenshot.png",
+                    "screenshot.png ", "screenshot.gif", "style.css", ""] {
+            assert!(!valid_screenshot_name(bad), "rejected: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn screenshot_detected_png_preferred_and_url() {
+        let themes = temp_themes("detect");
+        write_theme(&themes, "both", &[("screenshot.png", PNG), ("screenshot.jpg", JPG)]);
+        write_theme(&themes, "jpg-only", &[("screenshot.jpg", JPG)]);
+        write_theme(&themes, "none", &[]);
+        let found = discover(&themes);
+        let get = |slug: &str| found.iter().find(|t| t.slug == slug).unwrap();
+        assert_eq!(get("both").screenshot.as_deref(), Some("screenshot.png"));
+        assert_eq!(get("both").screenshot_url().as_deref(),
+                   Some("/theme-assets/both/screenshot.png"));
+        assert_eq!(get("jpg-only").screenshot.as_deref(), Some("screenshot.jpg"));
+        assert_eq!(get("none").screenshot, None);
+        assert_eq!(get("none").screenshot_url(), None);
+        // Built-in rusty ships no screenshot file yet.
+        assert_eq!(get(BUILTIN_SLUG).screenshot, None);
+        assert_eq!(get(BUILTIN_SLUG).screenshot_url(), None);
+        std::fs::remove_dir_all(&themes).ok();
+    }
+
+    #[test]
+    fn screenshot_rejects_fake_symlink_and_oversize() {
+        let themes = temp_themes("reject");
+        // Text renamed to .png: magic bytes do not match.
+        write_theme(&themes, "fake", &[("screenshot.png", b"not an image")]);
+        // Real PNG bytes under the .jpg name: also a mismatch.
+        write_theme(&themes, "swapped", &[("screenshot.jpg", PNG)]);
+        // Oversize (over the 5 MB cap), even with correct magic.
+        let mut big = PNG.to_vec();
+        big.resize(MAX_SCREENSHOT_BYTES as usize + 1, 0);
+        write_theme(&themes, "huge", &[("screenshot.png", &big)]);
+        #[cfg(unix)]
+        {
+            let dir = write_theme(&themes, "linked", &[]);
+            let outside = themes.join("outside.png");
+            std::fs::write(&outside, PNG).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("screenshot.png")).unwrap();
+        }
+        let found = discover(&themes);
+        for slug in ["fake", "swapped", "huge", "linked"] {
+            if let Some(t) = found.iter().find(|t| t.slug == slug) {
+                assert_eq!(t.screenshot, None, "{slug} screenshot must be refused");
+                assert!(t.is_valid(), "{slug} theme itself stays valid");
+            }
+        }
+        std::fs::remove_dir_all(&themes).ok();
+    }
+
+    #[test]
+    fn theme_screenshot_serves_only_detected_file_of_valid_theme() {
+        let themes = temp_themes("serve");
+        write_theme(&themes, "ocean", &[("screenshot.png", PNG), ("screenshot.jpg", JPG)]);
+        // Broken manifest: screenshot is not served.
+        let broken = themes.join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("theme.toml"), "not = [valid").unwrap();
+        std::fs::write(broken.join("screenshot.png"), PNG).unwrap();
+
+        let (mime, bytes) = theme_screenshot(&themes, "ocean", "screenshot.png").unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, PNG);
+        // The non-preferred jpg exists on disk but is not the detected one.
+        assert!(theme_screenshot(&themes, "ocean", "screenshot.jpg").is_none());
+        assert!(theme_screenshot(&themes, "broken", "screenshot.png").is_none());
+        assert!(theme_screenshot(&themes, "missing", "screenshot.png").is_none());
+        assert!(theme_screenshot(&themes, BUILTIN_SLUG, "screenshot.png").is_none());
+        // Traversal / odd names never reach the filesystem join.
+        for (slug, file) in [("../ocean", "screenshot.png"), ("ocean", "../theme.toml"),
+                             ("ocean", "style.css"), ("Ocean", "screenshot.png"),
+                             ("ocean", "screenshot.PNG")] {
+            assert!(theme_screenshot(&themes, slug, file).is_none(),
+                    "refused: {slug}/{file}");
+        }
+        std::fs::remove_dir_all(&themes).ok();
+    }
 }

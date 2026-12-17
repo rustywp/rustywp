@@ -3,6 +3,12 @@
   <p class="not-found-code" aria-hidden="true">404</p>
   <h1>That page fell off my shell. 🦀</h1>
   <p>Rusty sniffed twice. Nothing here — but the homepage is safe and warm.</p>
+  <form method="get" action="/search" role="search">
+    <label>Search the site <input type="search" name="q" placeholder="Try a topic…"></label>
+    <button class="btn" type="submit">Search</button></form>
   <p><a class="btn" href="/">Carry me home</a></p>
+  {% if posts %}<h2>Recent posts</h2><ul>
+    {% for post in posts %}<li><a href="/{{ post.slug }}">{{ post.title }}</a></li>{% endfor %}
+  </ul>{% endif %}
 </section>
 {% include "footer.html" %}

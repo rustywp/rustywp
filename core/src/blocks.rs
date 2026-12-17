@@ -3,6 +3,9 @@
 //! WordPress-familiar block types, no external JS. Rendering is the
 //! security boundary: every field is escaped or scheme-validated here,
 //! then the whole output passes ammonia sanitize_html again.
+//! Chunk 13: paragraph/heading/quote/list text is rich text —
+//! sanitize_inline keeps strong/em/a[href safe]/br (plus legacy b/i
+//! aliases from imported content) and escapes everything else.
 use crate::db::{esc, sanitize_html};
 use serde_json::{json, Value};
 
@@ -18,17 +21,238 @@ fn text_of(b: &Value, key: &str) -> String {
 
 /// URLs a block may point at: site-relative, fragment, http(s), mailto, tel.
 /// javascript:/data:/protocol-relative are refused (rendered as no link).
+/// Scheme matching is case-insensitive (HTTPS:// is fine, JaVaScRiPt: is not
+/// a scheme we allow at all); http(s) needs a non-empty host.
 pub fn valid_block_url(url: &str) -> bool {
     let u = url.trim();
     if u.is_empty() || u.len() > 2000
         || u.chars().any(|c| c.is_whitespace() || c.is_control()
-                           || matches!(c, '"' | '\'' | '<' | '>' | '\\')) {
+                           || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '`')) {
         return false;
     }
     if u.starts_with("//") { return false; }
-    u.starts_with('/') || u.starts_with('#')
-        || u.starts_with("https://") || u.starts_with("http://")
-        || u.starts_with("mailto:") || u.starts_with("tel:")
+    if u.starts_with('/') || u.starts_with('#') { return true; }
+    let lower = u.to_ascii_lowercase();
+    for scheme in ["https://", "http://"] {
+        if lower.starts_with(scheme) {
+            let host = u[scheme.len()..].split(['/', '?', '#']).next().unwrap_or("");
+            return !host.is_empty();
+        }
+    }
+    if lower.starts_with("mailto:") { return u.len() > "mailto:".len(); }
+    if lower.starts_with("tel:") {
+        let rest = &u["tel:".len()..];
+        return !rest.is_empty()
+            && rest.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | '.'));
+    }
+    false
+}
+
+/// Decode the small entity set rich text actually carries, so stored
+/// `&amp;` does not render as `&amp;amp;` and `&#106;avascript:` cannot
+/// smuggle a scheme past valid_block_url. Unknown entities stay literal
+/// (and are escaped by the caller). Numeric refs to controls are refused.
+fn decode_entities(s: &str) -> String {
+    if !s.contains('&') { return s.to_string(); }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find('&') {
+        out.push_str(&rest[..idx]);
+        let tail = &rest[idx..];
+        let decoded = tail[1..].find(';').filter(|end| (1..=10).contains(end)).and_then(|end| {
+            let body = &tail[1..=end]; // between & and ;
+            let ch = match body {
+                "amp" => Some('&'), "lt" => Some('<'), "gt" => Some('>'),
+                "quot" => Some('"'), "apos" => Some('\''), "nbsp" => Some('\u{a0}'),
+                "hellip" => Some('…'), "mdash" => Some('—'), "ndash" => Some('–'),
+                "lsquo" => Some('‘'), "rsquo" => Some('’'),
+                "ldquo" => Some('“'), "rdquo" => Some('”'),
+                _ => {
+                    let num = body.strip_prefix('#')?;
+                    let n = match num.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                        None => num.parse::<u32>().ok()?,
+                    };
+                    char::from_u32(n).filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                }
+            }?;
+            Some((ch, end + 2)) // & + body + ;
+        });
+        match decoded {
+            Some((ch, len)) => { out.push(ch); rest = &tail[len..]; }
+            None => { out.push('&'); rest = &tail[1..]; }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// First href attribute value in a tag's attribute text, entity-decoded.
+/// Browsers honour the first duplicate attribute, so we do too — a safe
+/// second href must not launder an unsafe first one.
+fn href_of(attrs: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') { i += 1; }
+        if i >= bytes.len() { break; }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'/' | b'>') { i += 1; }
+        let name = &attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+        let mut value = "";
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != quote { i += 1; }
+                value = &attrs[start..i];
+                i = (i + 1).min(bytes.len());
+            } else {
+                let start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                value = &attrs[start..i];
+            }
+        }
+        if name.eq_ignore_ascii_case("href") {
+            return Some(decode_entities(value).trim().to_string());
+        }
+        if name.is_empty() { i += 1; } // stray '=' etc: never spin
+    }
+    None
+}
+
+/// Rich-text sanitizer for paragraph/heading/quote/list text (chunk 13).
+///
+/// Keeps only `<strong>`, `<em>`, `<a href="…">` (href must pass
+/// valid_block_url: site-relative, fragment, http(s), mailto, tel) and
+/// `<br>`, plus legacy `<b>`/`<i>` aliases already present in imported
+/// content. All attributes are dropped except that validated href.
+/// Everything else — script/img/svg/iframe/form, event handlers, unsafe
+/// link schemes — is escaped as visible text rather than executed or
+/// silently deleted, so the author's words survive (matching how heading
+/// text was escaped before). Comments/declarations are dropped. Output is
+/// always well-formed: mis-nested tags are repaired, unclosed tags are
+/// closed, stray closers dropped, nested links unwrapped. Plain newlines
+/// become `<br>`. render_blocks still runs ammonia over the whole result.
+pub fn sanitize_inline(input: &str) -> String {
+    // Open allowed tags; None = an <a> we unwrapped (unsafe/missing href or
+    // nested link) whose </a> must be swallowed, not matched to an outer <a>.
+    let mut stack: Vec<Option<&'static str>> = Vec::new();
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    let push_text = |out: &mut String, text: &str| {
+        let decoded = decode_entities(text);
+        out.push_str(&esc(&decoded).replace("\r\n", "<br>")
+            .replace(['\r', '\n'], "<br>"));
+    };
+    while let Some(idx) = rest.find('<') {
+        push_text(&mut out, &rest[..idx]);
+        let tail = &rest[idx..];
+        // Comments and declarations carry no author words: drop them.
+        if tail.starts_with("<!--") {
+            match tail.find("-->") {
+                Some(end) => { rest = &tail[end + 3..]; continue; }
+                None => { push_text(&mut out, tail); rest = ""; break; }
+            }
+        }
+        if tail.starts_with("<!") || tail.starts_with("<?") {
+            match tail.find('>') {
+                Some(end) => { rest = &tail[end + 1..]; continue; }
+                None => { push_text(&mut out, tail); rest = ""; break; }
+            }
+        }
+        // Tag name: optional '/', then an ASCII letter.
+        let after_slash = tail[1..].strip_prefix('/').unwrap_or(&tail[1..]);
+        let closing = after_slash.len() != tail.len() - 1;
+        let name_len = after_slash.bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-').count();
+        if name_len == 0 || !after_slash.as_bytes().first()
+            .is_some_and(|b| b.is_ascii_alphabetic()) {
+            push_text(&mut out, "<"); // "a < b", "<3": literal text
+            rest = &tail[1..];
+            continue;
+        }
+        let name = after_slash[..name_len].to_ascii_lowercase();
+        let name_at = tail.len() - after_slash.len();
+        // End of tag, respecting quoted attribute values containing '>'.
+        let mut quote: Option<u8> = None;
+        let mut tag_end = None;
+        for (i, b) in tail.bytes().enumerate().skip(name_at + name_len) {
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if matches!(b, b'"' | b'\'') => quote = Some(b),
+                None if b == b'>' => { tag_end = Some(i); break; }
+                None => {}
+            }
+        }
+        let Some(tag_end) = tag_end else {
+            push_text(&mut out, tail); // unterminated tag: literal text
+            rest = "";
+            break;
+        };
+        let raw_tag = &tail[..=tag_end];
+        let mut attrs = &tail[name_at + name_len..tag_end];
+        // Self-closing only when '/' follows the name, whitespace or a quote
+        // (<br/>, <a href="x"/>); href=/path/ keeps its trailing slash.
+        let self_closing = !closing && attrs.ends_with('/')
+            && (attrs.len() == 1
+                || attrs[..attrs.len() - 1].ends_with([' ', '\t', '\n', '\r', '"', '\'']));
+        if self_closing { attrs = &attrs[..attrs.len() - 1]; }
+        rest = &tail[tag_end + 1..];
+        let allowed: Option<&'static str> = match name.as_str() {
+            "strong" => Some("strong"), "em" => Some("em"),
+            "b" => Some("b"), "i" => Some("i"), "a" => Some("a"),
+            _ => None,
+        };
+        if name == "br" {
+            out.push_str("<br>"); // <br>, <br/> and stray </br> alike
+            continue;
+        }
+        let Some(tag) = allowed else {
+            push_text(&mut out, raw_tag); // disallowed markup stays visible, inert
+            continue;
+        };
+        if closing {
+            // Close through the matching open tag, repairing mis-nesting.
+            if let Some(pos) = stack.iter().rposition(|open| match open {
+                Some(open) => *open == tag,
+                None => tag == "a",
+            }) {
+                for open in stack.drain(pos..).rev().flatten() {
+                    out.push_str(&format!("</{open}>"));
+                }
+            } // else stray closer: drop
+            continue;
+        }
+        if tag == "a" {
+            let nested = stack.contains(&Some("a"));
+            match href_of(attrs).filter(|href| valid_block_url(href)) {
+                Some(href) if !nested => {
+                    out.push_str(&format!("<a href=\"{}\">", esc(&href)));
+                    if self_closing { out.push_str("</a>"); }
+                    else { stack.push(Some("a")); }
+                }
+                _ => { if !self_closing { stack.push(None); } } // unwrap, keep text
+            }
+        } else {
+            out.push_str(&format!("<{tag}>"));
+            if self_closing { out.push_str(&format!("</{tag}>")); }
+            else { stack.push(Some(tag)); }
+        }
+    }
+    push_text(&mut out, rest);
+    for open in stack.iter().rev().flatten() {
+        out.push_str(&format!("</{open}>"));
+    }
+    out
 }
 
 /// Gallery images are stricter than links: an <img> src must be
@@ -164,17 +388,11 @@ fn render_block(b: &Value, depth: usize) -> String {
         "paragraph" => {
             let text = text_of(b, "text");
             if text.trim().is_empty() { return String::new(); }
-            // Inline HTML allowed (links/emphasis from imported content),
-            // sanitized; plain text gets line breaks.
-            if text.contains('<') {
-                format!("<p>{}</p>", sanitize_html(text.trim()))
-            } else {
-                format!("<p>{}</p>", esc(text.trim()).replace('\n', "<br>"))
-            }
+            format!("<p>{}</p>", sanitize_inline(text.trim()))
         }
         "heading" => {
             let level = b.get("level").and_then(|v| v.as_u64()).unwrap_or(2).clamp(2, 4);
-            format!("<h{level}>{}</h{level}>", esc(text_of(b, "text").trim()))
+            format!("<h{level}>{}</h{level}>", sanitize_inline(text_of(b, "text").trim()))
         }
         "image" => {
             let url = text_of(b, "url");
@@ -190,7 +408,7 @@ fn render_block(b: &Value, depth: usize) -> String {
                 "ol" } else { "ul" };
             let items: String = b.get("items").and_then(|v| v.as_array())
                 .map(|a| a.iter().filter_map(|i| i.as_str())
-                    .map(|i| format!("<li>{}</li>", esc(i.trim()))).collect())
+                    .map(|i| format!("<li>{}</li>", sanitize_inline(i.trim()))).collect())
                 .unwrap_or_default();
             if items.is_empty() { String::new() } else { format!("<{tag}>{items}</{tag}>") }
         }
@@ -199,7 +417,7 @@ fn render_block(b: &Value, depth: usize) -> String {
             let cite = if cite.trim().is_empty() { String::new() }
                        else { format!("<cite>{}</cite>", esc(cite.trim())) };
             format!("<blockquote><p>{}</p>{cite}</blockquote>",
-                    esc(text_of(b, "text").trim()).replace('\n', "<br>"))
+                    sanitize_inline(text_of(b, "text").trim()))
         }
         "code" => format!("<pre><code>{}</code></pre>", esc(&text_of(b, "text"))),
         "button" => {
@@ -272,6 +490,115 @@ pub fn editor_blocks(blocks_json: &str, content: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_inline_keeps_rich_text() {
+        assert_eq!(sanitize_inline("a <strong>bold</strong> <em>em</em> <b>b</b> <i>i</i>"),
+                   "a <strong>bold</strong> <em>em</em> <b>b</b> <i>i</i>");
+        assert_eq!(sanitize_inline("one<br>two<br/>three<BR />four"),
+                   "one<br>two<br>three<br>four");
+        assert_eq!(sanitize_inline("one\ntwo\r\nthree"), "one<br>two<br>three");
+        assert_eq!(sanitize_inline("<STRONG CLASS=\"x\">up</STRONG>"), "<strong>up</strong>");
+        for href in ["https://example.com/x", "http://example.com", "/about",
+                     "#section", "mailto:hi@example.com", "tel:+358401234567",
+                     "HTTPS://example.com"] {
+            assert_eq!(sanitize_inline(&format!("<a href=\"{href}\">go</a>")),
+                       format!("<a href=\"{href}\">go</a>"), "{href}");
+        }
+        // Query entities round-trip once, attributes other than href drop.
+        assert_eq!(sanitize_inline(
+            "<a target=\"_blank\" href='https://example.com/?a=1&amp;b=2' onclick=\"x()\">go</a>"),
+            "<a href=\"https://example.com/?a=1&amp;b=2\">go</a>");
+        assert_eq!(sanitize_inline("<a href=/about>go</a>"), "<a href=\"/about\">go</a>");
+        // Entities in text are not double-escaped; bare < > & stay text.
+        assert_eq!(sanitize_inline("fish &amp; chips &lt;3 a < b & c"),
+                   "fish &amp; chips &lt;3 a &lt; b &amp; c");
+        // Well-formed output: unclosed closed, mis-nesting repaired,
+        // stray closers dropped, comments dropped.
+        assert_eq!(sanitize_inline("<strong>bold"), "<strong>bold</strong>");
+        assert_eq!(sanitize_inline("<strong><em>x</strong>y</em>"),
+                   "<strong><em>x</em></strong>y");
+        assert_eq!(sanitize_inline("x</strong>y<!-- note -->z"), "xyz");
+        assert_eq!(sanitize_inline(""), "");
+        assert_eq!(sanitize_inline("<"), "&lt;");
+        assert_eq!(sanitize_inline("</"), "&lt;/");
+        assert_eq!(sanitize_inline("a &; b"), "a &amp;; b");
+    }
+
+    #[test]
+    fn sanitize_inline_neutralizes_xss() {
+        for raw in [
+            "<script>alert(1)</script>hi",
+            "<img src=x onerror=alert(1)>hi",
+            "<svg onload=alert(1)>hi</svg>",
+            "<iframe src=\"https://evil.example\"></iframe>hi",
+            "<math><mtext><script>alert(1)</script></mtext></math>",
+            "<form action=\"https://evil.example\"><input type=submit></form>hi",
+            "<strong onclick=\"alert(1)\">hi</strong>",
+            "<em style=\"xss:expr/*XSS*/ession(alert(1))\">hi</em>",
+        ] {
+            let out = sanitize_inline(raw);
+            // Disallowed markup is escaped, so handler names may remain as
+            // inert visible text; what must never survive is a live tag.
+            for bad in ["<script", "<img", "<svg", "<iframe", "<math", "<form", "<input"] {
+                assert!(!out.contains(bad), "{bad} survived {raw:?} -> {out}");
+            }
+            assert!(out.contains("hi") || raw.contains("<math"), "words kept: {out}");
+        }
+        // Attributes on allowed tags are dropped outright.
+        assert_eq!(sanitize_inline("<strong onclick=\"alert(1)\">hi</strong>"),
+                   "<strong>hi</strong>");
+        assert_eq!(sanitize_inline("<em style=\"color:red\">hi</em>"), "<em>hi</em>");
+        // Unsafe schemes unwrap the link but keep its text.
+        for href in ["javascript:alert(1)", "JaVaScRiPt:alert(1)",
+                     "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
+                     "vbscript:msgbox(1)", "//evil.example/phish",
+                     "&#106;avascript:alert(1)", "&#x6a;avascript:alert(1)",
+                     "java\tscript:alert(1)", " javascript:alert(1)",
+                     "https://", "mailto:", "tel:alert(1)", "relative/path",
+                     "https://example.com\\\" onclick=\\\"alert(1)"] {
+            let out = sanitize_inline(&format!("<a href=\"{href}\">click</a>"));
+            assert_eq!(out, "click", "href {href:?}");
+        }
+        // First href wins (browser rule); nested links unwrap the inner one.
+        assert_eq!(sanitize_inline(
+            "<a href=\"javascript:alert(1)\" href=\"https://example.com\">x</a>"), "x");
+        assert_eq!(sanitize_inline(
+            "<a href=\"https://example.com\">a <a href=\"https://evil.example\">b</a> c</a>"),
+            "<a href=\"https://example.com\">a b c</a>");
+        assert_eq!(sanitize_inline("<a>no href</a>"), "no href");
+        assert_eq!(sanitize_inline("<a href=\"\">empty</a>"), "empty");
+        // Unterminated / malformed markup is inert text.
+        assert_eq!(sanitize_inline("<strong"), "&lt;strong");
+        assert_eq!(sanitize_inline("<a href=\"https://example.com>x</a>"),
+                   "&lt;a href=&quot;https://example.com&gt;x&lt;/a&gt;");
+    }
+
+    #[test]
+    fn rich_text_renders_in_text_blocks() {
+        let blocks = parse_blocks(r#"[
+          {"type":"paragraph","text":"Hello <strong>bold</strong> and <a href=\"/about\">link</a><script>alert(1)</script>"},
+          {"type":"heading","level":3,"text":"A <em>fine</em> <img src=x onerror=alert(1)>title"},
+          {"type":"list","items":["<strong>one</strong>","<a href=\"javascript:alert(1)\">two</a>"]},
+          {"type":"quote","text":"wise <em>words</em>\nnext","cite":"Rusty <i>crab</i>"},
+          {"type":"code","text":"<strong>not bold</strong>"},
+          {"type":"columns","columns":[[{"type":"paragraph","text":"<em>left</em>"}]]}
+        ]"#).unwrap();
+        let html = render_blocks(&blocks);
+        // Ammonia's final pass adds rel="noopener noreferrer" to links.
+        assert!(html.contains("<p>Hello <strong>bold</strong> and <a href=\"/about\""),
+                "{html}");
+        assert!(html.contains(">link</a>"), "{html}");
+        assert!(html.contains("<h3>A <em>fine</em> &lt;img"), "{html}");
+        assert!(html.contains("<li><strong>one</strong></li><li>two</li>"), "{html}");
+        assert!(html.contains("<blockquote><p>wise <em>words</em><br>next</p>"), "{html}");
+        // Cite and code stay fully escaped; no script/handler survives anywhere.
+        assert!(html.contains("<cite>Rusty &lt;i&gt;crab&lt;/i&gt;</cite>"), "{html}");
+        assert!(html.contains("&lt;strong&gt;not bold&lt;/strong&gt;"), "{html}");
+        assert!(html.contains("<em>left</em>"), "{html}");
+        assert!(!html.contains("<script") && !html.contains("<img")
+                && !html.contains("javascript:"), "{html}");
+    }
 
     #[test]
     fn gallery_validates_and_renders_grid() {

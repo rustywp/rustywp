@@ -84,3 +84,19 @@ only with write scope + explicit `confirm=true` from you. See
 
 
 Chunk 12 (QA P0): category/tag archives (`/category/{slug}`, `/tag/{slug}`), RSS `/feed`, featured images (cards, single, `og:image`), date/author/category links on cards, comments on/off per entry (pages off by default), homepage/feed filtered to the default language, grouped left-sidebar admin with Plugins link, dashboard widgets (recent, pending, quick draft, site health) and a dismissible onboarding checklist.
+
+## Admin polish (0.14.0)
+
+Rich-text toolbar in the block editor (bold/italic/link, sanitized
+inline HTML), block inserter between blocks, sticky save bar, category
+checkboxes + tag suggestions, featured image picked by thumbnail.
+Media grid with search, alt-text editing and copy-URL. Posts list with
+search, status tabs and bulk publish/draft/delete. SMTP can be set in
+Admin → Settings (env `RUSTYWP_SMTP_*` still overrides; password never
+shown back) with a test-send button. Menus: drag to reorder, one level
+of nesting, edit items, duplicate/broken-link warnings. Customizer has
+a live preview, color picker and logo preview. Users can be edited,
+deleted and password-reset by admins (last admin protected). Fresh
+installs seed demo categories, a primary menu and a featured sample
+post. Theme folders may ship `screenshot.png|jpg` shown in Admin →
+Themes.

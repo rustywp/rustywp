@@ -348,6 +348,237 @@ fn fields_to_lines(fields: &[FormField]) -> String {
     }).collect::<Vec<_>>().join("\n")
 }
 
+// ----- form field builder (admin edit page) -----
+// Rows submit as indexed inputs (fb_label_0, fb_name_0, fb_type_0,
+// fb_required_0, fb_options_0, ... plus fb_count), so the builder
+// works with no JavaScript at all: Add / Remove / Move buttons POST
+// an `action` and the page re-renders with the rows rearranged,
+// nothing saved until "Save form". FIELD_BUILDER_JS is the optional
+// enhancement (admin CSP is script-src 'self', so it must be served
+// from /admin.js, never inlined); without it every button still works
+// via the server round-trip. Storage is unchanged: the same
+// Vec<FormField> JSON in forms.fields_json.
+pub const FIELD_TYPES: [&str; 5] = ["text", "email", "textarea", "select", "checkbox"];
+
+fn blank_field() -> FormField {
+    FormField { name: String::new(), label: String::new(), kind: "text".into(),
+                required: false, options: Vec::new() }
+}
+
+fn is_blank_row(f: &FormField) -> bool {
+    f.name.trim().is_empty() && f.label.trim().is_empty() && f.options.is_empty()
+}
+
+/// Field name from its label ("Your email!" -> "your_email"), used when
+/// the admin leaves the name box empty.
+fn derive_field_name(label: &str) -> String {
+    if !label.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return "field".to_string(); // slugify would say "untitled"
+    }
+    let derived: String = db::slugify(label).replace('-', "_")
+        .chars().take(64).collect();
+    let derived = derived.trim_matches('_').to_string();
+    if derived.is_empty() { "field".to_string() }
+    else if matches!(derived.as_str(), "csrf" | "website") {
+        format!("{derived}_field") // reserved names (CSRF + honeypot)
+    } else { derived }
+}
+
+/// Parse the indexed builder rows out of a submitted form body.
+/// Raw rows only (blank placeholder rows kept); `prepare_builder_fields`
+/// is the save-time cleanup + validation.
+fn parse_builder_rows(data: &BTreeMap<String, String>) -> Result<Vec<FormField>, String> {
+    let count: usize = data.get("fb_count")
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or("The field builder did not send its rows. Reload the page and try again.")?;
+    if count > 60 {
+        return Err("A form can have at most 30 fields.".into());
+    }
+    let get = |key: String| data.get(&key).cloned().unwrap_or_default();
+    Ok((0..count).map(|i| {
+        let kind = get(format!("fb_type_{i}")).trim().to_ascii_lowercase();
+        let kind = if kind.is_empty() { "text".to_string() } else { kind };
+        FormField {
+            name: get(format!("fb_name_{i}")).trim().to_ascii_lowercase(),
+            label: get(format!("fb_label_{i}")).trim().to_string(),
+            options: if kind == "select" {
+                get(format!("fb_options_{i}")).split(',')
+                    .map(|o| o.trim().to_string())
+                    .filter(|o| !o.is_empty()).collect()
+            } else { Vec::new() },
+            required: data.contains_key(&format!("fb_required_{i}")),
+            kind,
+        }
+    }).collect())
+}
+
+/// Save-time cleanup: drop blank placeholder rows, derive missing field
+/// names from labels, then the same validation as the text syntax.
+fn prepare_builder_fields(rows: Vec<FormField>) -> Result<Vec<FormField>, String> {
+    let mut fields: Vec<FormField> = rows.into_iter()
+        .filter(|f| !is_blank_row(f)).collect();
+    for f in &mut fields {
+        if f.name.is_empty() { f.name = derive_field_name(&f.label); }
+    }
+    validate_fields(&fields)?;
+    Ok(fields)
+}
+
+/// Add / remove / reorder, shared by the no-JS round-trip (and mirrored
+/// by FIELD_BUILDER_JS in the browser). Never touches the database.
+fn apply_builder_action(mut rows: Vec<FormField>, action: &str)
+    -> Result<Vec<FormField>, String> {
+    if action == "add" {
+        if rows.len() >= 30 {
+            return Err("A form can have at most 30 fields.".into());
+        }
+        rows.push(blank_field());
+        return Ok(rows);
+    }
+    let (verb, index) = action.split_once(':')
+        .and_then(|(v, i)| i.parse::<usize>().ok().map(|i| (v, i)))
+        .ok_or("That field action was not recognised. Reload the page and try again.")?;
+    if index >= rows.len() {
+        return Err("That field is no longer there. Reload the page and try again.".into());
+    }
+    match verb {
+        "remove" => {
+            rows.remove(index);
+            if rows.is_empty() { rows.push(blank_field()); }
+        }
+        "up" if index > 0 => rows.swap(index, index - 1),
+        "down" if index + 1 < rows.len() => rows.swap(index, index + 1),
+        "up" | "down" => {} // already at the edge: no-op
+        _ => return Err("That field action was not recognised. \
+                         Reload the page and try again.".into()),
+    }
+    Ok(rows)
+}
+
+fn field_row_html(index: &str, f: &FormField, is_first: bool, is_last: bool) -> String {
+    let type_options: String = FIELD_TYPES.iter().map(|t| format!(
+        r#"<option value="{t}"{}>{t}</option>"#,
+        if f.kind == *t { " selected" } else { "" })).collect();
+    format!(r#"<div class="fb-row" data-fb-row style="display:flex;flex-wrap:wrap;gap:.5rem;align-items:end;border:1px solid #8884;border-radius:.5rem;padding:.5rem;margin:.5rem 0">
+      <label>Label<br><input name="fb_label_{index}" value="{}" placeholder="Your name"></label>
+      <label>Field name <span class="muted">(blank = from label)</span><br>
+        <input name="fb_name_{index}" value="{}" placeholder="your_name"></label>
+      <label>Type<br><select name="fb_type_{index}">{type_options}</select></label>
+      <label><input type="checkbox" name="fb_required_{index}" value="1"{}> Required</label>
+      <label>Options <span class="muted">(select only, comma-separated)</span><br>
+        <input name="fb_options_{index}" value="{}" placeholder="Sales, Support"></label>
+      <span>
+        <button class="btn ghost" type="submit" name="action" value="up:{index}"
+          data-fb-action="up" formnovalidate aria-label="Move field up"{}>↑</button>
+        <button class="btn ghost" type="submit" name="action" value="down:{index}"
+          data-fb-action="down" formnovalidate aria-label="Move field down"{}>↓</button>
+        <button class="btn ghost" type="submit" name="action" value="remove:{index}"
+          data-fb-action="remove" formnovalidate aria-label="Remove field">✕</button>
+      </span></div>"#,
+        esc(&f.label), esc(&f.name),
+        if f.required { " checked" } else { "" },
+        esc(&f.options.join(", ")),
+        if is_first { " disabled" } else { "" },
+        if is_last { " disabled" } else { "" })
+}
+
+/// The rows + Add button + a <template> row for the JS enhancement.
+/// The template is outside #fb-rows and its inputs have placeholder
+/// names, so it never submits.
+fn field_builder_html(fields: &[FormField]) -> String {
+    let rows: String = fields.iter().enumerate().map(|(i, f)| field_row_html(
+        &i.to_string(), f, i == 0, i + 1 == fields.len())).collect();
+    format!(r#"<div id="fb-rows">{rows}</div>
+      <input type="hidden" name="fb_count" id="fb-count" value="{}">
+      <p><button class="btn ghost" type="submit" name="action" value="add"
+        data-fb-action="add" formnovalidate>+ Add field</button>
+      <span class="muted">Blank rows are ignored when you save. Options
+      only apply to select fields.</span></p>
+      <template id="fb-template">{}</template>"#,
+        fields.len(),
+        field_row_html("__FB_INDEX__", &blank_field(), false, false))
+}
+
+/// Optional in-browser enhancement for the field builder: add/remove/
+/// reorder without a round-trip, options box enabled only for select,
+/// field name auto-filled from the label until edited by hand.
+/// Serve from /admin.js (CSP script-src 'self' blocks inline script);
+/// the builder is fully usable without it.
+pub const FIELD_BUILDER_JS: &str = r#"
+(function(){
+  var box=document.getElementById('fb-rows');
+  if(!box){return;}
+  var form=box.closest('form');
+  function rows(){return Array.prototype.slice.call(box.querySelectorAll('[data-fb-row]'));}
+  function derive(label){
+    return label.toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'').slice(0,64);
+  }
+  function syncRow(row){
+    var type=row.querySelector('select[name^="fb_type_"]');
+    var opts=row.querySelector('input[name^="fb_options_"]');
+    if(type&&opts){opts.disabled=(type.value!=='select');}
+  }
+  function renumber(){
+    var list=rows();
+    list.forEach(function(row,i){
+      row.querySelectorAll('input,select').forEach(function(el){
+        el.name=el.name.replace(/_\d+$/,'_'+i);
+      });
+      row.querySelectorAll('[data-fb-action]').forEach(function(btn){
+        btn.value=btn.dataset.fbAction+':'+i;
+        if(btn.dataset.fbAction==='up'){btn.disabled=(i===0);}
+        if(btn.dataset.fbAction==='down'){btn.disabled=(i===list.length-1);}
+      });
+      syncRow(row);
+    });
+    var count=document.getElementById('fb-count');
+    if(count){count.value=list.length;}
+  }
+  form.addEventListener('click',function(e){
+    var btn=e.target.closest('[data-fb-action]');
+    if(!btn){return;}
+    e.preventDefault();
+    var action=btn.dataset.fbAction;
+    var row=btn.closest('[data-fb-row]');
+    if(action==='add'){
+      var tpl=document.getElementById('fb-template');
+      if(!tpl||rows().length>=30){return;}
+      box.appendChild(tpl.content.cloneNode(true));
+      renumber();
+      var label=rows()[rows().length-1].querySelector('input[name^="fb_label_"]');
+      if(label){label.focus();}
+    }else if(action==='remove'&&row){
+      if(rows().length>1){row.remove();}
+      else{row.querySelectorAll('input').forEach(function(el){
+        if(el.type==='checkbox'){el.checked=false;}else{el.value='';}});}
+      renumber();
+    }else if(action==='up'&&row&&row.previousElementSibling){
+      box.insertBefore(row,row.previousElementSibling);renumber();
+    }else if(action==='down'&&row&&row.nextElementSibling){
+      box.insertBefore(row.nextElementSibling,row);renumber();
+    }
+  });
+  form.addEventListener('change',function(e){
+    var row=e.target.closest('[data-fb-row]');
+    if(row){syncRow(row);}
+  });
+  form.addEventListener('input',function(e){
+    var row=e.target.closest('[data-fb-row]');
+    if(!row){return;}
+    var label=row.querySelector('input[name^="fb_label_"]');
+    var name=row.querySelector('input[name^="fb_name_"]');
+    if(!label||!name){return;}
+    if(e.target===label&&(name.value===''||name.value===name.dataset.derived)){
+      name.dataset.derived=derive(label.value);
+      name.value=name.dataset.derived;
+    }else if(e.target===name){
+      name.dataset.derived='';
+    }
+  });
+  renumber();
+})();
+"#;
+
 pub fn get_form(c: &rusqlite::Connection, slug: &str) -> Option<FormDef> {
     let (id, name, json): (i64, String, String) = c.query_row(
         "SELECT id,name,fields_json FROM forms WHERE slug=?1", [slug],
@@ -592,7 +823,9 @@ pub async fn forms_page(State(state): State<AppState>, headers: HeaderMap) -> Re
             <label>Fields <span class="muted">(one per line:
               name | Label | type | required | options — types: text, email, textarea, select, checkbox)</span></label>
             <textarea name="fields" rows="6" placeholder="name | Your name | text | required&#10;email | Email | email | required&#10;topic | Topic | select | required | Sales, Support&#10;message | Message | textarea | required"></textarea>
-            <button class="btn" type="submit">Create form</button></form></div>
+            <button class="btn" type="submit">Create form</button>
+            <p class="muted">After creating, Edit opens a visual field
+            builder (add / remove / reorder rows).</p></form></div>
         <div class="card"><table><tr><th>Form</th><th>Submissions</th><th></th><th></th></tr>{rows}</table>
         {}</div>"#, s.csrf,
         if rows.is_empty() { "<p class=\"muted\">No forms yet.</p>" } else { "" })).into_response()
@@ -602,19 +835,26 @@ pub async fn forms_page(State(state): State<AppState>, headers: HeaderMap) -> Re
 pub struct FormForm { #[serde(default)] csrf: String, name: String,
                       slug: String, fields: String }
 
+fn validate_form_name_slug(name: &str, slug: &str) -> Result<(), String> {
+    if name.is_empty() || name.chars().count() > 200 {
+        return Err("Form name is required (max 200 characters).".into());
+    }
+    if slug.len() < 2 || slug.len() > 64
+        || !slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || slug.starts_with('-') || slug.ends_with('-') {
+        return Err("Slug must be 2-64 chars: lowercase letters, numbers, hyphens.".into());
+    }
+    Ok(())
+}
+
 fn save_form(state: &AppState, headers: &HeaderMap, f: &FormForm,
              edit_id: Option<i64>) -> Response {
     let s = match require_admin(state, headers) { Ok(s) => s, Err(r) => return r };
     if let Err(r) = check_csrf(&s, &f.csrf) { return r; }
     let name = f.name.trim();
     let slug = f.slug.trim().to_ascii_lowercase();
-    if name.is_empty() || name.chars().count() > 200 {
-        return forbidden("Form name is required (max 200 characters).");
-    }
-    if slug.len() < 2 || slug.len() > 64
-        || !slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        || slug.starts_with('-') || slug.ends_with('-') {
-        return forbidden("Slug must be 2-64 chars: lowercase letters, numbers, hyphens.");
+    if let Err(msg) = validate_form_name_slug(name, &slug) {
+        return forbidden(&msg);
     }
     let fields = match parse_field_lines(&f.fields) {
         Ok(v) => v, Err(msg) => return forbidden(&msg),
@@ -638,6 +878,27 @@ pub async fn create_form(State(st): State<AppState>, h: HeaderMap, Form(f): Form
     save_form(&st, &h, &f, None)
 }
 
+fn render_edit_form(s: &auth::Session, id: i64, name: &str, slug: &str,
+                    fields: &[FormField], error: Option<&str>) -> Response {
+    let banner = error.map(|e| format!(r#"<p class="err">⚠ {}</p>"#, esc(e)))
+        .unwrap_or_default();
+    layout("Edit form", Some(&s.user), &s.csrf, &format!(r#"<h1>Edit form</h1>
+        <div class="card">{banner}<form method="post" action="/admin/forms/{id}/edit">
+          <input type="hidden" name="csrf" value="{}">
+          <label>Name</label><input name="name" required value="{}">
+          <label>Slug</label><input name="slug" required value="{}">
+          <h2>Fields</h2>
+          {}
+          <details><summary>Field definition as text</summary>
+            <p class="muted">Read-only preview of the rows above, in the
+            text syntax used when creating a form. Saving uses the rows.</p>
+            <textarea rows="6" readonly>{}</textarea></details>
+          <button class="btn" type="submit" name="action" value="save">Save form</button>
+          <a class="btn ghost" href="/admin/forms">Cancel</a></form></div>"#,
+        s.csrf, esc(name), esc(slug), field_builder_html(fields),
+        esc(&fields_to_lines(fields)))).into_response()
+}
+
 pub async fn edit_form_page(State(state): State<AppState>, headers: HeaderMap,
                             Path(id): Path<i64>) -> Response {
     let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
@@ -649,21 +910,69 @@ pub async fn edit_form_page(State(state): State<AppState>, headers: HeaderMap,
     let Some((slug, name, json)) = row else {
         return (StatusCode::NOT_FOUND, Html("<h1>404</h1>".to_string())).into_response();
     };
-    let lines = parse_form_fields(&json).map(|f| fields_to_lines(&f)).unwrap_or_default();
-    layout("Edit form", Some(&s.user), &s.csrf, &format!(r#"<h1>Edit form</h1>
-        <div class="card"><form method="post" action="/admin/forms/{id}/edit">
-          <input type="hidden" name="csrf" value="{}">
-          <label>Name</label><input name="name" required value="{}">
-          <label>Slug</label><input name="slug" required value="{}">
-          <label>Fields</label><textarea name="fields" rows="8">{}</textarea>
-          <button class="btn" type="submit">Save form</button>
-          <a class="btn ghost" href="/admin/forms">Cancel</a></form></div>"#,
-        s.csrf, esc(&name), esc(&slug), esc(&lines))).into_response()
+    match parse_form_fields(&json) {
+        Ok(fields) => render_edit_form(&s, id, &name, &slug, &fields, None),
+        Err(_) => render_edit_form(&s, id, &name, &slug, &[blank_field()], Some(
+            "The stored field definition could not be read, so the builder \
+             starts empty. Saving will replace it.")),
+    }
 }
 
-pub async fn update_form(State(st): State<AppState>, h: HeaderMap,
-                         Path(id): Path<i64>, Form(f): Form<FormForm>) -> Response {
-    save_form(&st, &h, &f, Some(id))
+/// Builder submit. `action=add|remove:N|up:N|down:N` re-renders the
+/// builder with rearranged rows and saves nothing (the no-JS path);
+/// `action=save` (or a legacy text-syntax `fields` post) validates and
+/// stores the same fields_json as before. CSRF is checked before any
+/// action, including the re-render ones.
+pub async fn update_form(State(state): State<AppState>, headers: HeaderMap,
+                         Path(id): Path<i64>, body: axum::body::Bytes) -> Response {
+    let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    if body.len() > 128 * 1024 {
+        return forbidden("That form definition is too large.");
+    }
+    let data = parse_urlencoded(&body);
+    if let Err(r) = check_csrf(&s, data.get("csrf").map(|v| v.as_str()).unwrap_or("")) {
+        return r;
+    }
+    let name = data.get("name").map(|v| v.trim().to_string()).unwrap_or_default();
+    let slug = data.get("slug").map(|v| v.trim().to_ascii_lowercase()).unwrap_or_default();
+    let action = data.get("action").map(|v| v.trim().to_string())
+        .unwrap_or_else(|| "save".to_string());
+    // Legacy clients (and the create-page syntax) post `fields` lines.
+    if !data.contains_key("fb_count") {
+        if let Some(lines) = data.get("fields") {
+            let f = FormForm { csrf: data.get("csrf").cloned().unwrap_or_default(),
+                               name, slug, fields: lines.clone() };
+            return save_form(&state, &headers, &f, Some(id));
+        }
+        return forbidden("The field builder did not send its rows. \
+                          Reload the page and try again.");
+    }
+    let rows = match parse_builder_rows(&data) {
+        Ok(rows) => rows,
+        Err(msg) => return render_edit_form(&s, id, &name, &slug,
+                                            &[blank_field()], Some(&msg)),
+    };
+    if action != "save" {
+        return match apply_builder_action(rows.clone(), &action) {
+            Ok(rows) => render_edit_form(&s, id, &name, &slug, &rows, None),
+            Err(msg) => render_edit_form(&s, id, &name, &slug, &rows, Some(&msg)),
+        };
+    }
+    let fields = match validate_form_name_slug(&name, &slug)
+        .and_then(|()| prepare_builder_fields(rows.clone())) {
+        Ok(fields) => fields,
+        Err(msg) => return render_edit_form(&s, id, &name, &slug, &rows, Some(&msg)),
+    };
+    let json = serde_json::to_string(&fields).unwrap_or_default();
+    let result = { let c = state.db();
+        c.execute("UPDATE forms SET slug=?1,name=?2,fields_json=?3 WHERE id=?4",
+                  rusqlite::params![slug, name, json, id]) };
+    match result {
+        Ok(0) => (StatusCode::NOT_FOUND, Html("<h1>404</h1>".to_string())).into_response(),
+        Ok(_) => redirect("/admin/forms"),
+        Err(_) => render_edit_form(&s, id, &name, &slug, &fields,
+            Some("A form with that slug already exists.")),
+    }
 }
 
 pub async fn delete_form(State(state): State<AppState>, headers: HeaderMap,
@@ -823,5 +1132,129 @@ pub async fn backup_restore(State(state): State<AppState>, headers: HeaderMap,
                   <a class="btn ghost" href="/" target="_blank">View site ↗</a></p></div>"#))
             .into_response(),
         Err(msg) => forbidden(&format!("Restore rejected, nothing changed: {msg}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn builder_rows_parse_indexed_inputs() {
+        let rows = parse_builder_rows(&data(&[
+            ("fb_count", "3"),
+            ("fb_label_0", "Your name"), ("fb_name_0", "Name"),
+            ("fb_type_0", "text"), ("fb_required_0", "1"),
+            ("fb_label_1", "Topic"), ("fb_name_1", "topic"),
+            ("fb_type_1", "select"), ("fb_options_1", "Sales, Support ,"),
+            // Row 2: options on a non-select are dropped; no required box.
+            ("fb_label_2", "Message"), ("fb_name_2", "message"),
+            ("fb_type_2", "textarea"), ("fb_options_2", "ignored"),
+        ])).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].name, "name"); // lowercased like the text syntax
+        assert!(rows[0].required);
+        assert_eq!(rows[1].options, ["Sales", "Support"]);
+        assert!(!rows[1].required);
+        assert!(rows[2].options.is_empty());
+        // Missing/oversized row counts are refused, not guessed.
+        assert!(parse_builder_rows(&data(&[])).is_err());
+        assert!(parse_builder_rows(&data(&[("fb_count", "61")])).is_err());
+        assert!(parse_builder_rows(&data(&[("fb_count", "x")])).is_err());
+    }
+
+    #[test]
+    fn builder_prepare_drops_blanks_derives_names_validates() {
+        let rows = parse_builder_rows(&data(&[
+            ("fb_count", "3"),
+            ("fb_label_0", "Your Email!"), ("fb_type_0", "email"),
+            ("fb_required_0", "1"),
+            ("fb_label_1", ""), ("fb_type_1", "text"), // blank placeholder
+            ("fb_label_2", "Topic"), ("fb_name_2", "topic"),
+            ("fb_type_2", "select"), ("fb_options_2", "Sales"),
+        ])).unwrap();
+        let fields = prepare_builder_fields(rows).unwrap();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].name, "your_email");
+        assert_eq!(fields[0].kind, "email");
+        // Same storage shape as the text syntax: identical JSON fields.
+        let via_lines = parse_field_lines(
+            "your_email | Your Email! | email | required\n\
+             topic | Topic | select |  | Sales").unwrap();
+        assert_eq!(serde_json::to_string(&fields).unwrap(),
+                   serde_json::to_string(&via_lines).unwrap());
+        // All-blank and select-without-options fail validation.
+        assert!(prepare_builder_fields(vec![blank_field()]).is_err());
+        let mut no_opts = blank_field();
+        no_opts.label = "Pick".into();
+        no_opts.kind = "select".into();
+        assert!(prepare_builder_fields(vec![no_opts]).is_err());
+        assert_eq!(derive_field_name("!!!"), "field");
+        assert_eq!(derive_field_name("  Phone (mobile) "), "phone_mobile");
+    }
+
+    #[test]
+    fn builder_actions_add_remove_reorder() {
+        let mk = |label: &str| FormField {
+            name: label.to_lowercase(), label: label.into(), kind: "text".into(),
+            required: false, options: Vec::new(),
+        };
+        let rows = vec![mk("A"), mk("B"), mk("C")];
+        let labels = |rows: &[FormField]| rows.iter()
+            .map(|f| f.label.clone()).collect::<Vec<_>>();
+        assert_eq!(labels(&apply_builder_action(rows.clone(), "up:1").unwrap()),
+                   ["B", "A", "C"]);
+        assert_eq!(labels(&apply_builder_action(rows.clone(), "down:1").unwrap()),
+                   ["A", "C", "B"]);
+        // Edges are no-ops, not errors.
+        assert_eq!(labels(&apply_builder_action(rows.clone(), "up:0").unwrap()),
+                   ["A", "B", "C"]);
+        assert_eq!(labels(&apply_builder_action(rows.clone(), "down:2").unwrap()),
+                   ["A", "B", "C"]);
+        assert_eq!(labels(&apply_builder_action(rows.clone(), "remove:1").unwrap()),
+                   ["A", "C"]);
+        let added = apply_builder_action(rows.clone(), "add").unwrap();
+        assert_eq!(added.len(), 4);
+        assert!(is_blank_row(&added[3]));
+        // Removing the last row leaves one blank row to type into.
+        let last = apply_builder_action(vec![mk("A")], "remove:0").unwrap();
+        assert_eq!(last.len(), 1);
+        assert!(is_blank_row(&last[0]));
+        // Bad actions / indexes error instead of panicking.
+        for action in ["remove:9", "up:x", "explode:1", "remove", ""] {
+            assert!(apply_builder_action(rows.clone(), action).is_err(), "{action}");
+        }
+        let full: Vec<FormField> = (0..30).map(|i| mk(&format!("F{i}"))).collect();
+        assert!(apply_builder_action(full, "add").is_err());
+    }
+
+    #[test]
+    fn builder_html_escapes_and_marks_state() {
+        let f = FormField {
+            name: "topic".into(),
+            label: "<script>alert(1)</script>".into(),
+            kind: "select".into(), required: true,
+            options: vec!["A \"quoted\"".into(), "<b>B</b>".into()],
+        };
+        let html = field_builder_html(&[f, blank_field()]);
+        assert!(!html.contains("<script>alert"), "label escaped: {html}");
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(html.contains("&quot;quoted&quot;"));
+        assert!(html.contains(r#"<option value="select" selected>select</option>"#));
+        assert!(html.contains(r#"name="fb_required_0" value="1" checked"#));
+        assert!(html.contains(r#"name="fb_count" id="fb-count" value="2""#));
+        assert!(html.contains(r#"data-fb-action="add""#));
+        assert!(html.contains(r#"value="remove:1""#));
+        assert!(html.contains("<template"));
+        // First row cannot move up, last cannot move down (no-JS too).
+        assert!(html.contains(r#"value="up:0""#) && html.contains("disabled"));
+        // JS enhancement: hooks the same buttons, no inline-script tricks.
+        assert!(FIELD_BUILDER_JS.contains("data-fb-action"));
+        assert!(FIELD_BUILDER_JS.contains("fb-template"));
+        assert!(!FIELD_BUILDER_JS.contains("</script"));
     }
 }
