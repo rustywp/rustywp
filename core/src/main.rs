@@ -76,7 +76,8 @@ fn not_found(state: &AppState) -> Response {
         context! { page_title => "Not found", posts => recent }))).into_response()
 }
 
-/// Theme assets: /theme-assets/style.css and /theme-assets/assets/{file}.
+/// Theme assets: /theme-assets/style.css and /theme-assets/assets/{file}
+/// (built-in theme.js + self-hosted fonts are embedded fallbacks).
 async fn theme_assets(State(state): State<AppState>, Path(rel): Path<String>) -> Response {
     match theme::theme_asset(&state, &rel) {
         Some((mime, bytes)) => ([(header::CONTENT_TYPE, mime),
@@ -538,7 +539,7 @@ async fn security_headers(req: axum::extract::Request, next: axum::middleware::N
     h.insert(header::REFERRER_POLICY, "same-origin".parse().unwrap());
     // Only set CSP if the handler did not (uploads use the stricter sandbox).
     h.entry(header::CONTENT_SECURITY_POLICY).or_insert_with(|| {
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;          font-src https://fonts.gstatic.com; img-src 'self' https: data:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;          font-src 'self' https://fonts.gstatic.com; img-src 'self' https: data:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
             .parse().unwrap()
     });
     r

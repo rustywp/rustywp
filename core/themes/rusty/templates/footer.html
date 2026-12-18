@@ -1,9 +1,19 @@
 </main>
 <footer class="site-footer">
-  <div class="wrap footer-inner">
-    <p>{{ site.footer }}</p>
-    <p class="muted">Powered by <strong>RustyWP</strong> 🦀</p>
+  <div class="wrap">
+    <div class="footer-inner">
+      <div>
+        <p class="footer-brand">{{ site.title }}</p>
+        {% if site.footer %}<p>{{ site.footer }}</p>{% endif %}
+      </div>
+      <p><a href="#main">Back to top ↑</a></p>
+    </div>
+    <div class="footer-meta">
+      <p>Powered by <strong>RustyWP</strong> 🦀</p>
+      <p><a href="/feed">RSS</a></p>
+    </div>
   </div>
 </footer>
+<script src="/theme-assets/assets/theme.js" defer></script>
 </body>
 </html>

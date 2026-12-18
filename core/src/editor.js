@@ -98,8 +98,6 @@ function applyList(input,idx){
 function toolbarButton(label,aria,title,fn){
   var btn=el('button',label);btn.type='button';btn.className='block-toolbar-btn';
   btn.setAttribute('aria-label',aria);btn.title=title;
-  btn.style.cssText='border:1px solid #e8d5cb;background:#fff;border-radius:8px;'+
-    'padding:3px 10px;cursor:pointer;font-family:inherit;font-weight:800';
   // Keep the textarea selection alive for the click handler.
   btn.addEventListener('mousedown',function(e){e.preventDefault();});
   btn.addEventListener('click',fn);
@@ -109,7 +107,6 @@ function richField(label,input,on,idx){
   var w=el('div');
   var bar=el('div');bar.className='block-toolbar';
   bar.setAttribute('role','toolbar');bar.setAttribute('aria-label',label+' formatting');
-  bar.style.cssText='display:flex;gap:6px;flex-wrap:wrap;margin:4px 0';
   var bold=toolbarButton('Bold','Bold','Bold (Ctrl+B)',function(){
     wrapSelection(input,on,'<strong>','</strong>','bold text');});
   bold.style.fontWeight='900';
@@ -137,15 +134,11 @@ function richField(label,input,on,idx){
 // type menu and inserts at that position instead of appending.
 function inserter(at){
   var w=el('div');w.className='block-inserter';
-  w.style.cssText='margin:2px 0;text-align:center';
   var btn=el('button','+ Add block here');btn.type='button';
   btn.className='block-inserter-btn';
   btn.setAttribute('aria-label','Add block here, position '+(at+1));
   btn.setAttribute('aria-expanded','false');
-  btn.style.cssText='border:1px dashed #e8d5cb;background:transparent;border-radius:999px;'+
-    'padding:2px 14px;cursor:pointer;font-family:inherit;font-weight:800;color:inherit';
   var menu=el('div');menu.className='block-inserter-menu';menu.hidden=true;
-  menu.style.cssText='display:flex;gap:6px;flex-wrap:wrap;justify-content:center;margin:6px 0';
   BLOCK_TYPES.forEach(function(spec){
     var item=toolbarButton(spec[1],'Add '+spec[1]+' block here','Add '+spec[1]+' block',
       function(){blocks.splice(at,0,newBlock(spec[0]));sync();render(at);});

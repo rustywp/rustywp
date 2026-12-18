@@ -1,7 +1,8 @@
 {% include "header.html" %}
 {% include "breadcrumbs.html" %}
 <article class="prose page">
-  <h1>{{ post.title }}</h1>
+  <p class="kicker" style="margin-top:clamp(32px,6vw,58px)">{{ site.title }}</p>
+  <h1 data-reveal>{{ post.title }}</h1>
   <div class="content">{{ post.content }}</div>
   {% if post.fields %}
   <dl class="fields">

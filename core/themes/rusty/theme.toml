@@ -1,4 +1,4 @@
 name = "Rusty"
-version = "1.0.0"
+version = "2.0.0"
 author = "RustyWP"
-description = "The built-in RustyWP theme. Fresh white, crab coral, mint teal — your WordPress site, rebuilt in Rust."
+description = "The built-in RustyWP theme. Flat cream, ink edges, crab coral, mint teal — sticky header, marquee, masked reveals and parallax, self-hosted fonts, dark mode, no CDN. Your WordPress site, rebuilt in Rust."

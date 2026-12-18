@@ -72,7 +72,12 @@ email never reaches templates.
 - Templates are logic-only (minijinja): no filesystem, no code execution,
   fuel + recursion limits — a hostile template cannot hang the server.
 - Zip install rejects zip-slip/symlink/script entries and oversize files;
-  no JavaScript files in theme zips yet.
+  no JavaScript files in theme zips yet. (A theme folder an admin placed
+  on disk may serve `assets/*.js` — server access is already trust, as
+  with WordPress themes. The built-in Rusty theme ships its own
+  `assets/theme.js` motion script plus self-hosted Baloo 2 / Nunito
+  woff2 subsets, embedded in the binary and inherited by child themes
+  that ship no `assets/` of their own — no CDN, fonts included.)
 - Customizer (title/tagline/accent hex/logo/footer) is admin-controlled and
   re-validated at render; expose it via CSS variables like the built-in
   theme does.

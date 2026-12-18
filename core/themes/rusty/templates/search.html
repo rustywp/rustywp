@@ -1,15 +1,18 @@
 {% include "header.html" %}
-<h1>Search</h1>
+<div class="page-head">
+  <p class="kicker">Search</p>
+  <h1 data-reveal>{% if query %}“{{ query }}”{% else %}Search{% endif %}</h1>
+  {% if query and posts %}<p class="meta">{{ posts | length }} result{% if posts | length != 1 %}s{% endif %} — Rusty sniffed these out.</p>{% endif %}
+</div>
 {% if query %}
   {% if posts %}
-  <p class="meta">{{ posts | length }} result(s) for “{{ query }}”</p>
   <section class="post-grid" aria-label="Search results">
     {% for post in posts %}{% include "post-card.html" %}{% endfor %}
   </section>
   {% else %}
-  <p class="empty">No results for “{{ query }}”. Rusty sniffed twice. 🦀</p>
+  <p class="empty" data-reveal>No results for “{{ query }}”. Rusty sniffed twice. 🦀</p>
   {% endif %}
 {% else %}
-<p class="empty">Type something in the search box above. Rusty will sniff it out.</p>
+<p class="empty" data-reveal>Type something in the search box above. Rusty will sniff it out.</p>
 {% endif %}
 {% include "footer.html" %}

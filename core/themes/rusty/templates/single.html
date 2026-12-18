@@ -2,9 +2,9 @@
 {% include "breadcrumbs.html" %}
 <article class="prose">
   <p class="back"><a href="/">← {{ site.title }}</a></p>
-  <h1>{{ post.title }}</h1>
-  <p class="meta">{% if post.date %}<time datetime="{{ post.date }}">{{ post.date }}</time>{% endif %}{% if post.author %} by {{ post.author }}{% endif %}{% if post.category_links %} in {% for c in post.category_links %}<a href="{{ c.url }}">{{ c.name }}</a>{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}{% if post.tag_links %} · tagged {% for c in post.tag_links %}<a href="{{ c.url }}">{{ c.name }}</a>{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}</p>
-  {% if post.featured_image %}<img class="featured-img" src="{{ post.featured_image }}" alt="">{% endif %}
+  <h1 data-reveal>{{ post.title }}</h1>
+  <p class="meta">{% if post.date %}<time datetime="{{ post.date }}">{{ post.date }}</time>{% endif %}{% if post.author %} · by {{ post.author }}{% endif %}{% if post.category_links %} · in {% for c in post.category_links %}<a href="{{ c.url }}">{{ c.name }}</a>{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}{% if post.tag_links %} · tagged {% for c in post.tag_links %}<a href="{{ c.url }}">{{ c.name }}</a>{% if not loop.last %} {% endif %}{% endfor %}{% endif %}</p>
+  {% if post.featured_image %}<div class="featured-wrap" data-reveal><img class="featured-img" src="{{ post.featured_image }}" alt="" data-parallax="0.045" data-scale="1.07"></div>{% endif %}
   <div class="content">{{ post.content }}</div>
   {% if post.fields %}
   <dl class="fields">

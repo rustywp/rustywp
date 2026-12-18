@@ -12,8 +12,11 @@
 //!                                theme list) and, for the active theme,
 //!                                /theme-assets/screenshot.png|jpg
 //! The built-in "Rusty" theme is embedded in the binary (files in
-//! core/themes/rusty/) and is the final fallback for every template, so
-//! the site renders even if the active theme is deleted or broken.
+//! core/themes/rusty/, including its assets/: theme.js motion and the
+//! self-hosted Baloo 2 / Nunito woff2 subsets — no CDN) and is the
+//! final fallback for every template and asset, so the site renders
+//! even if the active theme is deleted or broken. Child themes that
+//! ship no assets/ inherit the built-in JS and fonts through the chain.
 //! Templates are logic-only: no code execution, no filesystem access
 //! beyond the theme chain, every variable autoescaped unless core
 //! explicitly marks sanitized HTML safe (post content, comment bodies).
@@ -32,6 +35,16 @@ const MAX_CHAIN_DEPTH: usize = 4;
 
 const BUILTIN_MANIFEST: &str = include_str!("../themes/rusty/theme.toml");
 const BUILTIN_CSS: &str = include_str!("../themes/rusty/style.css");
+/// Built-in theme assets, served at /theme-assets/assets/<name> when no
+/// theme in the chain ships its own file of that name. Fixed allowlist:
+/// the motion script and the self-hosted font subsets (SIL OFL 1.1).
+const BUILTIN_ASSETS: &[(&str, &[u8])] = &[
+    ("theme.js", include_bytes!("../themes/rusty/assets/theme.js")),
+    ("baloo2-latin.woff2", include_bytes!("../themes/rusty/assets/baloo2-latin.woff2")),
+    ("baloo2-latin-ext.woff2", include_bytes!("../themes/rusty/assets/baloo2-latin-ext.woff2")),
+    ("nunito-latin.woff2", include_bytes!("../themes/rusty/assets/nunito-latin.woff2")),
+    ("nunito-latin-ext.woff2", include_bytes!("../themes/rusty/assets/nunito-latin-ext.woff2")),
+];
 const BUILTIN_TEMPLATES: &[(&str, &str)] = &[
     ("header.html", include_str!("../themes/rusty/templates/header.html")),
     ("footer.html", include_str!("../themes/rusty/templates/footer.html")),
@@ -594,6 +607,10 @@ pub fn candidates_404() -> Vec<String> { vec!["404.html".into(), "index.html".in
 fn asset_mime(name: &str) -> Option<&'static str> {
     match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
         "css" => Some("text/css; charset=utf-8"),
+        // Theme JS: only the built-in allowlist above, or a file an
+        // admin placed in a disk theme's assets/ (server access = trust,
+        // like WordPress themes). Theme zips still reject .js entries.
+        "js" => Some("text/javascript; charset=utf-8"),
         "png" => Some("image/png"),
         "jpg" | "jpeg" => Some("image/jpeg"),
         "gif" => Some("image/gif"),
@@ -647,6 +664,11 @@ pub fn theme_asset(state: &AppState, rel: &str) -> Option<(&'static str, Vec<u8>
         match source {
             Source::Builtin => {
                 if rel == "style.css" { return Some((mime, BUILTIN_CSS.as_bytes().to_vec())); }
+                if subdir == "assets" {
+                    if let Some((_, bytes)) = BUILTIN_ASSETS.iter().find(|(n, _)| *n == file) {
+                        return Some((mime, bytes.to_vec()));
+                    }
+                }
                 // Built-in ships no screenshot yet (see builtin_info).
             }
             Source::Disk(dir) => {

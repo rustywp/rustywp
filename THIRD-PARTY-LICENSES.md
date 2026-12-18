@@ -247,3 +247,15 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+## Fonts in the built-in theme
+
+Baloo 2 (Copyright 2019 The Baloo 2 Project Authors,
+https://github.com/EkType/Baloo2) and Nunito (Copyright 2014 The Nunito
+Project Authors, https://github.com/googlefonts/nunito), latin and
+latin-ext variable woff2 subsets in `core/themes/rusty/assets/`, are
+licensed under the SIL Open Font License, Version 1.1
+(https://openfontlicense.org). The fonts are embedded unmodified; the
+reserved font names are not used for any modified version.

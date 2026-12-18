@@ -1,8 +1,9 @@
 <section id="comments" class="comments" aria-label="Comments">
+  <p class="kicker">Join in</p>
   <h2>Comments ({{ comments | length }})</h2>
   {% for comment in comments %}
-  <div class="comment">
-    <p><strong>{{ comment.author_name }}</strong> <span class="meta">{{ comment.created_at }}</span></p>
+  <div class="comment" data-reveal>
+    <p><span class="who">{{ comment.author_name }}</span> <span class="meta">{{ comment.created_at }}</span></p>
     <p>{{ comment.body_html }}</p>
   </div>
   {% endfor %}

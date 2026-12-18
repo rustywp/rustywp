@@ -1,11 +1,15 @@
 {% include "header.html" %}
 {% include "breadcrumbs.html" %}
-<h1>{{ archive_label }}</h1>
+<div class="page-head">
+  <p class="kicker">Archive</p>
+  <h1 data-reveal>{{ archive_label }}</h1>
+  {% if posts %}<p class="meta">{{ posts | length }} post{% if posts | length != 1 %}s{% endif %}, newest first</p>{% endif %}
+</div>
 {% if posts %}
 <section class="post-grid" aria-label="{{ archive_label }}">
   {% for post in posts %}{% include "post-card.html" %}{% endfor %}
 </section>
 {% else %}
-<p class="empty">Nothing here yet. Rusty is still carrying things home. 🦀</p>
+<p class="empty" data-reveal>Nothing here yet. Rusty is still carrying things home. 🦀</p>
 {% endif %}
 {% include "footer.html" %}
