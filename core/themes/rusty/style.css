@@ -53,7 +53,7 @@
 }
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
-body{margin:0;font-family:Nunito,system-ui,-apple-system,sans-serif;
+body{margin:0;display:flex;flex-direction:column;min-height:100dvh;font-family:Nunito,system-ui,-apple-system,sans-serif;
   background:var(--bg);color:var(--ink);line-height:1.65;font-size:17px;
   overflow-x:hidden;-webkit-font-smoothing:antialiased}
 ::selection{background:var(--accent);color:#fff}
@@ -64,7 +64,8 @@ h2{font-size:clamp(1.5rem,3vw,1.9rem);font-weight:800}
 h3{font-size:1.25rem;font-weight:800}
 a{color:var(--ink)}
 :focus-visible{outline:3px solid var(--teal-deep);outline-offset:3px;border-radius:6px}
-.wrap{max-width:1120px;margin:0 auto;padding:0 22px}
+.wrap{max-width:1120px;margin:0 auto;padding:0 22px;width:100%}
+main.wrap{padding-bottom:70px}
 .visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;
   clip:rect(0 0 0 0);white-space:nowrap}
 .skip-link{position:absolute;left:-9999px;top:0;background:var(--ink);color:var(--bg);
@@ -334,7 +335,7 @@ dl.fields dd{margin:0;overflow-wrap:anywhere}
 
 /* ---------- footer: ink band, cream type, coral rule ---------- */
 .site-footer{background:#2B211F;color:#FFFBF7;border-top:4px solid var(--accent);
-  margin-top:70px;padding:clamp(36px,6vw,56px) 0 34px}
+  margin-top:auto;padding:clamp(36px,6vw,56px) 0 34px}
 .footer-brand{font-family:'Baloo 2',sans-serif;font-size:clamp(1.9rem,4.5vw,2.7rem);
   font-weight:800;line-height:1.1;margin:0 0 10px}
 .footer-inner{display:flex;gap:16px 34px;flex-wrap:wrap;justify-content:space-between;
