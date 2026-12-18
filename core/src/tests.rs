@@ -865,9 +865,53 @@ fn seed_is_idempotent_and_migrate_reruns() {
     db::migrate(&c); db::migrate(&c);
     db::seed(&c); db::seed(&c);
     assert_eq!(c.query_row::<i64,_,_>("SELECT COUNT(*) FROM users", [], |r| r.get(0)).unwrap(), 1);
-    assert_eq!(c.query_row::<i64,_,_>("SELECT COUNT(*) FROM posts", [], |r| r.get(0)).unwrap(), 2);
+    assert_eq!(c.query_row::<i64,_,_>("SELECT COUNT(*) FROM posts", [], |r| r.get(0)).unwrap(), 7); // 6 samples + About
     assert!(auth::login(&c, "admin", "rusty-admin").is_some());
 }
+#[tokio::test]
+async fn fresh_install_homepage_samples_survive_restart_not_deletion() {
+    // Real restart path: file DB via DbPool::open (migrate+seed),
+    // homepage through the router, drop, reopen, delete, reopen.
+    let dir = std::env::temp_dir().join(format!("rustywp-fresh-{}", &auth::random_token()[..12]));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("site.db");
+    let titles = ["Your agent drafts. You publish.",
+                  "Themes without tears: child themes 101",
+                  "No more white-screen Fridays",
+                  "Your migration score, explained honestly",
+                  "Designing in the open, one shell at a time", "Hello Rusty"];
+    let home = {
+        let pool = db::DbPool::open(&db_path);
+        let mut state = db::AppState::new(pool, dir.join("uploads"),
+                                          dir.join("themes"), dir.join("plugins"));
+        state.page_cache_enabled = false;
+        let req = Request::builder().uri("/").body(Body::empty()).unwrap();
+        let res = router(state).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 4 * 1024 * 1024).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    };
+    for title in titles { assert!(home.contains(title), "home missing {title}"); }
+    for cover in ["cover-agent.svg", "cover-hello.svg"] {
+        assert!(home.contains(&format!("/theme-assets/assets/{cover}")), "home missing {cover}");
+    }
+    assert!(home.contains("6 posts"), "post count line: {:.300}", home);
+    // Restart: no duplicates. Delete one sample, restart: stays gone.
+    {
+        let pool = db::DbPool::open(&db_path);
+        let c = pool.get();
+        assert_eq!(c.query_row::<i64, _, _>("SELECT COUNT(*) FROM posts", [], |r| r.get(0)).unwrap(), 7);
+        c.execute("DELETE FROM posts WHERE slug='hello-rusty'", []).unwrap();
+    }
+    {
+        let pool = db::DbPool::open(&db_path);
+        let c = pool.get();
+        assert_eq!(c.query_row::<i64, _, _>("SELECT COUNT(*) FROM posts", [], |r| r.get(0)).unwrap(), 6);
+        assert!(db::visible_post_by_slug(&c, "hello-rusty").is_none());
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn foreign_key_cascade_on_user_delete() {
     let c = Connection::open_in_memory().unwrap();
@@ -1902,6 +1946,14 @@ async fn builtin_theme_renders_every_surface() {
         let (st, h, _) = get(&a, &format!("/theme-assets/assets/{font}"), None).await;
         assert_eq!(st, StatusCode::OK, "{font}");
         assert!(h[header::CONTENT_TYPE].to_str().unwrap().contains("font/woff2"));
+    }
+    // Embedded sample-post covers serve as SVG (fresh-install seeds).
+    for cover in ["cover-agent.svg", "cover-themes.svg", "cover-white-screen.svg",
+                  "cover-migration.svg", "cover-designing.svg", "cover-hello.svg"] {
+        let (st, h, body) = get(&a, &format!("/theme-assets/assets/{cover}"), None).await;
+        assert_eq!(st, StatusCode::OK, "{cover}");
+        assert!(h[header::CONTENT_TYPE].to_str().unwrap().contains("image/svg+xml"));
+        assert!(body.contains("<svg"), "{cover} body");
     }
     // The built-in allowlist is exact: no other embedded asset leaks.
     assert_eq!(get(&a, "/theme-assets/assets/secret.js", None).await.0,

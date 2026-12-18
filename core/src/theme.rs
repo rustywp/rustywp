@@ -37,13 +37,20 @@ const BUILTIN_MANIFEST: &str = include_str!("../themes/rusty/theme.toml");
 const BUILTIN_CSS: &str = include_str!("../themes/rusty/style.css");
 /// Built-in theme assets, served at /theme-assets/assets/<name> when no
 /// theme in the chain ships its own file of that name. Fixed allowlist:
-/// the motion script and the self-hosted font subsets (SIL OFL 1.1).
+/// the motion script, the self-hosted font subsets (SIL OFL 1.1), and
+/// the geometric sample-post covers seeded on fresh installs.
 const BUILTIN_ASSETS: &[(&str, &[u8])] = &[
     ("theme.js", include_bytes!("../themes/rusty/assets/theme.js")),
     ("baloo2-latin.woff2", include_bytes!("../themes/rusty/assets/baloo2-latin.woff2")),
     ("baloo2-latin-ext.woff2", include_bytes!("../themes/rusty/assets/baloo2-latin-ext.woff2")),
     ("nunito-latin.woff2", include_bytes!("../themes/rusty/assets/nunito-latin.woff2")),
     ("nunito-latin-ext.woff2", include_bytes!("../themes/rusty/assets/nunito-latin-ext.woff2")),
+    ("cover-agent.svg", include_bytes!("../themes/rusty/assets/cover-agent.svg")),
+    ("cover-themes.svg", include_bytes!("../themes/rusty/assets/cover-themes.svg")),
+    ("cover-white-screen.svg", include_bytes!("../themes/rusty/assets/cover-white-screen.svg")),
+    ("cover-migration.svg", include_bytes!("../themes/rusty/assets/cover-migration.svg")),
+    ("cover-designing.svg", include_bytes!("../themes/rusty/assets/cover-designing.svg")),
+    ("cover-hello.svg", include_bytes!("../themes/rusty/assets/cover-hello.svg")),
 ];
 const BUILTIN_TEMPLATES: &[(&str, &str)] = &[
     ("header.html", include_str!("../themes/rusty/templates/header.html")),
