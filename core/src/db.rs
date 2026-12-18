@@ -465,15 +465,19 @@ pub fn seed(c: &Connection) {
            ('footer_text','Carried home by Rusty. 🦀'),
            ('active_theme','rusty'),
            ('site_url',''),('admin_email',''),('site_languages','en'),('default_language','en');").ok();
-    // Sample content (chunk 13): fresh installs only — i.e. no posts at
-    // all yet. Existing sites never get sample rows backfilled or
-    // resurrected after deletion, and a second seed() is a no-op here
-    // because the sample posts now exist. Fail closed if the count
-    // query itself fails.
-    let fresh = c.query_row("SELECT COUNT(*) FROM posts", [], |r| r.get::<_, i64>(0))
+    // Sample content: fresh installs only — no posts at all yet AND
+    // the seeded marker absent. The marker is what stops resurrection:
+    // deleting every sample post (even all posts) must never bring
+    // them back on restart. Existing sites get the marker stamped
+    // here too, so emptying an old site later cannot seed either.
+    // Fail closed if the count query itself fails.
+    let empty = c.query_row("SELECT COUNT(*) FROM posts", [], |r| r.get::<_, i64>(0))
         .unwrap_or(1) == 0;
+    let fresh = empty && get_setting(c, "sample_content_seeded").is_none();
     if fresh {
         seed_sample_content(c);
+    } else if get_setting(c, "sample_content_seeded").is_none() {
+        set_setting(c, "sample_content_seeded", "1");
     }
     // First admin: env override, else documented dev default. Only when no users exist.
     let count: i64 = c.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0)).unwrap_or(0);
@@ -486,55 +490,87 @@ pub fn seed(c: &Connection) {
         eprintln!("[rustywp] seeded admin user '{user}' (set RUSTYWP_ADMIN_USER/PASS before first run to change)");
     }
     if fresh {
-        // Byline for the sample post: the first admin, once one exists.
+        // Byline for the sample posts: the first admin, once one exists.
         c.execute(
             "UPDATE posts SET author_id=(SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1)
-             WHERE slug='hello-rusty' AND author_id IS NULL", []).ok();
+             WHERE author_id IS NULL AND slug IN
+               ('hello-rusty','designing-in-the-open-one-shell-at-a-time',
+                'your-migration-score-explained-honestly','no-more-white-screen-fridays',
+                'themes-without-tears-child-themes-101','your-agent-drafts-you-publish')",
+            []).ok();
     }
 }
 
-/// Fresh-install sample content: News/Guides (+ Uncategorized) categories,
-/// a featured sample post in News with an excerpt, an About page, and a
-/// primary menu (Home / News category / About page). There is no excerpt
-/// column — excerpts derive from content — so the sample post carries a
-/// full first paragraph plus `seo_description` as its explicit excerpt.
-/// `featured_image` stays empty: no media ships with core, and a guessed
-/// path would render as a broken image. Every insert is OR IGNORE /
-/// existence-checked, so re-running on a partially seeded DB is safe.
+/// Fresh-install sample content: six published sample posts (the set
+/// Shayan approved on the theme homepage), an About page, and a primary
+/// menu (Home / News category / About page). Categories News/Guides/
+/// Design (+ Uncategorized), tags Rust/Themes. There is no excerpt
+/// column — excerpts derive from content — so each post opens with its
+/// excerpt paragraph and repeats it as `seo_description`.
+/// Featured covers are geometric SVGs in the theme palette, embedded
+/// in the built-in theme (`themes/rusty/assets/cover-*.svg`, served at
+/// /theme-assets/assets/… with the built-in as fallback in the theme
+/// chain, so they survive a theme switch and need no uploads seeding).
+/// Posts are inserted oldest-first (Hello Rusty first) because lists
+/// order by id DESC — that puts "Your agent drafts" on top, matching
+/// the approved homepage. Every insert is OR IGNORE / existence-
+/// checked, so re-running on a partially seeded DB is safe; the
+/// caller stamps `sample_content_seeded` so deleted samples (even
+/// deleting every post) never come back.
 fn seed_sample_content(c: &Connection) {
     c.execute_batch(
         "INSERT OR IGNORE INTO categories(slug,name) VALUES
-           ('uncategorized','Uncategorized'),('news','News'),('guides','Guides');",
-    ).ok();
-    c.execute(
-        "INSERT OR IGNORE INTO posts(slug,title,content,kind,seo_description,comments_open)
-         VALUES('hello-rusty','Hello Rusty 🦀',?1,'post',?2,1)",
-        rusqlite::params![
-            "<p>Welcome to your new site — your WordPress site, rebuilt in Rust. \
-             This sample post shows how a published post looks on the home page, \
-             in the News category, and in search and RSS. Edit it, replace it, \
-             or delete it whenever you are ready; Rusty will not bring it back.</p>\
-             <p>Categories like News and Guides keep posts organised, the primary \
-             menu links Home, News and your About page, and every post gets an \
-             excerpt like the one on this card. Carried home by Rusty. 🦀</p>",
-            "Welcome to your new RustyWP site. This sample post shows how a \
-             published post, its excerpt and the News category look — edit or \
-             delete it whenever you are ready.",
-        ],
+           ('uncategorized','Uncategorized'),('news','News'),
+           ('guides','Guides'),('design','Design');",
     ).ok();
     c.execute(
         "INSERT OR IGNORE INTO posts(slug,title,content,kind,comments_open)
          VALUES('about','About','<p>Tell your visitors who you are. Carried home by Rusty.</p>','page',0)",
         [],
     ).ok();
-    // Featured sample post lives in News so the menu's News archive
-    // is never an empty first click.
-    c.execute(
-        "INSERT OR IGNORE INTO post_categories(post_id,category_id)
-         SELECT p.id, cat.id FROM posts p, categories cat
-         WHERE p.slug='hello-rusty' AND cat.slug='news'",
-        [],
-    ).ok();
+    // (slug, title, category, tag, cover, excerpt, body-after-excerpt)
+    let samples: [(&str, &str, &str, &str, &str, &str, &str); 6] = [
+        ("hello-rusty", "Hello Rusty 🦀", "News", "Themes", "cover-hello.svg",
+         "Welcome to your new site — your WordPress site, rebuilt in Rust.           This sample post shows how a published post looks on the home page,           in the News category, and in search and RSS. Edit it, replace it,           or delete it whenever you are ready; Rusty will not bring it back.",
+         "<p>Categories like News, Guides and Design keep posts organised,           the primary menu links Home, News and your About page, and every           post gets a cover, an excerpt and a byline like the ones on these           cards. The other five sample posts are a quick tour — keep the           ones you like, delete the rest. Carried home by Rusty. 🦀</p>"),
+        ("designing-in-the-open-one-shell-at-a-time",
+         "Designing in the open, one shell at a time", "Design", "Rust",
+         "cover-designing.svg",
+         "Flat ground, one accent, real type hierarchy. How the new Rusty           theme got its ink edges and hard shadows — and why there are no           gradient blobs anywhere near it.",
+         "<p>The built-in theme is deliberately plain-spoken: warm cream,           one coral accent you can change in the Customizer, and cards with           honest borders instead of soft blur. Dark mode follows your           visitor, motion respects reduced-motion settings, and the page           reads fine with JavaScript off.</p>          <p>Want your own look? Make a child theme and override only the           templates you touch — the next sample post shows how.</p>"),
+        ("your-migration-score-explained-honestly",
+         "Your migration score, explained honestly", "Guides", "Rust",
+         "cover-migration.svg",
+         "92/100 means almost home, not home. Plugin by plugin: built-in,           auto-converted, needs review, or manual. Partial means partial.",
+         "<p>WP2Rust reads a WordPress backup and scores every plugin and           the theme before anything moves. Built-in equivalents and clean           conversions score high; page builders, shops and membership           plugins are labelled manual, in the open, not hidden in fine           print.</p>          <p>The score is a planning tool, not a promise: a heavy homepage           builder hurts more than a quiet spam filter, and the report says           which is which so you can decide with eyes open.</p>"),
+        ("no-more-white-screen-fridays", "No more white-screen Fridays",
+         "News", "Rust", "cover-white-screen.svg",
+         "PHP called. It wants its updates back. We said no — politely,           with a rollback ready.",
+         "<p>One binary, one database file, no plugin update roulette on a           Friday afternoon. Plugins run in a sandboxed box with declared           permissions, so a bad plugin gets logged and isolated instead of           taking the whole site down with it.</p>          <p>Before any big change, export a backup from Admin → Backup.           If the change goes sideways, restore it and you are back where           you started — that is the rollback, no drama.</p>"),
+        ("themes-without-tears-child-themes-101",
+         "Themes without tears: child themes 101", "Design", "Rust",
+         "cover-themes.svg",
+         "Override only what you change. The built-in theme is the final           fallback, so a broken template never takes the site down.",
+         "<p>A child theme is a folder with a theme.toml that names its           parent, plus the templates you actually want to change.           Everything else — header, footer, archives, search — keeps           coming from the parent, so updates stay painless.</p>          <p>Templates are minijinja with autoescaping on: familiar loops           and conditionals for WordPress developers, without PHP in the           theme. Scaffold one with <code>rustywp new theme my-theme</code>           and edit away.</p>"),
+        ("your-agent-drafts-you-publish", "Your agent drafts. You publish.",
+         "Guides", "Rust", "cover-agent.svg",
+         "MCP read tools return published content only, and publish needs           your explicit confirm. That is the whole deal.",
+         "<p>RustyWP speaks MCP, so an AI agent can search your published           posts, draft new ones and tidy up — with a scoped API key you           create in Admin → API Keys. Read keys never see drafts; write           keys touch only their own drafts.</p>          <p>Publishing is the one step an agent cannot take alone: it           needs your explicit confirm, every time. Your agent drafts.           You publish. That is the whole deal.</p>"),
+    ];
+    for (slug, title, category, tag, cover, excerpt, body) in samples {
+        let content = format!("<p>{excerpt}</p>{body}");
+        c.execute(
+            "INSERT OR IGNORE INTO posts
+               (slug,title,content,kind,seo_description,featured_image,comments_open)
+             VALUES(?1,?2,?3,'post',?4,?5,1)",
+            rusqlite::params![slug, title, content, excerpt,
+                              format!("/theme-assets/assets/{cover}")],
+        ).ok();
+        if let Ok(id) = c.query_row::<i64, _, _>(
+            "SELECT id FROM posts WHERE slug=?1", [slug], |r| r.get(0)) {
+            assign_terms(c, id, category, tag);
+        }
+    }
     // Primary menu, only when the site has no menu at all — never steal
     // or duplicate a menu someone already made.
     let menus: i64 = c.query_row("SELECT COUNT(*) FROM menus", [], |r| r.get(0)).unwrap_or(1);
@@ -556,6 +592,7 @@ fn seed_sample_content(c: &Connection) {
                 ).ok();
             }
     }
+    set_setting(c, "sample_content_seeded", "1");
 }
 
 pub fn get_setting(c: &Connection, key: &str) -> Option<String> {
@@ -926,7 +963,7 @@ mod tests {
         seed(&c);
         assert_eq!(site_title(&c), "RustyWP 🦀");
         let posts = list_posts(&c, true);
-        assert_eq!(posts.len(), 2);
+        assert_eq!(posts.len(), 7); // 6 sample posts + About page
         let id = posts[0].id;
         assign_terms(&c, id, "News, Rust", "cms, wasm");
         let (cats, tags) = post_terms(&c, id);
@@ -942,18 +979,45 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         migrate(&c);
         seed(&c);
-        // Categories: News + Guides (+ legacy Uncategorized).
+        // Categories: News + Guides + Design (+ legacy Uncategorized).
         let cats: Vec<String> = {
             let mut st = c.prepare("SELECT slug FROM categories ORDER BY slug").unwrap();
             st.query_map([], |r| r.get(0)).unwrap().filter_map(|x| x.ok()).collect()
         };
-        assert_eq!(cats, vec!["guides", "news", "uncategorized"]);
-        // Featured sample post: in News, excerpt text present, authored.
+        assert_eq!(cats, vec!["design", "guides", "news", "uncategorized"]);
+        // Six sample posts, newest first = approved homepage order,
+        // each with category, tag, embedded cover, excerpt, byline.
+        let posts: Vec<Post> = list_posts(&c, true).into_iter()
+            .filter(|p| p.kind == "post").collect();
+        assert_eq!(posts.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(), vec![
+            "Your agent drafts. You publish.",
+            "Themes without tears: child themes 101",
+            "No more white-screen Fridays",
+            "Your migration score, explained honestly",
+            "Designing in the open, one shell at a time",
+            "Hello Rusty 🦀",
+        ]);
+        let expect_terms = [
+            (vec!["Guides"], vec!["Rust"], "cover-agent.svg"),
+            (vec!["Design"], vec!["Rust"], "cover-themes.svg"),
+            (vec!["News"], vec!["Rust"], "cover-white-screen.svg"),
+            (vec!["Guides"], vec!["Rust"], "cover-migration.svg"),
+            (vec!["Design"], vec!["Rust"], "cover-designing.svg"),
+            (vec!["News"], vec!["Themes"], "cover-hello.svg"),
+        ];
+        for (post, (cats, tags, cover)) in posts.iter().zip(expect_terms) {
+            assert_eq!(post.categories, cats, "{}", post.slug);
+            assert_eq!(post.tags, tags, "{}", post.slug);
+            assert_eq!(post.featured_image,
+                       format!("/theme-assets/assets/{cover}"), "{}", post.slug);
+            assert!(!post.seo_description.is_empty(), "excerpt: {}", post.slug);
+            assert!(post.content.contains(&post.seo_description[..40]),
+                    "excerpt opens content: {}", post.slug);
+            assert!(post.author_id.is_some(), "admin byline: {}", post.slug);
+            assert_eq!(post.status, "publish");
+        }
         let hello = visible_post_by_slug(&c, "hello-rusty").unwrap();
-        assert_eq!(hello.categories, vec!["News"]);
-        assert!(!hello.seo_description.is_empty(), "explicit excerpt");
         assert!(hello.content.contains("sample post"), "derived excerpt source");
-        assert!(hello.author_id.is_some(), "admin byline");
         let about = visible_post_by_slug(&c, "about").unwrap();
         assert!(!about.comments_open, "pages ship comments-off");
         // Primary menu: Home / News category / About page, in order.
@@ -971,14 +1035,36 @@ mod tests {
         assert_eq!(items.iter().map(|i| i.position).collect::<Vec<_>>(), vec![0, 1, 2],
                    "position mirrors sort_order");
         assert_eq!(items[2].post_id, Some(about.id));
-        // Idempotent: seeding again duplicates nothing.
+        // Idempotent: seeding again (restart) duplicates nothing.
         seed(&c);
         seed(&c);
-        for (table, want) in [("posts", 2), ("categories", 3), ("menus", 1),
-                              ("menu_items", 3), ("users", 1)] {
+        for (table, want) in [("posts", 7), ("categories", 4), ("tags", 2),
+                              ("menus", 1), ("menu_items", 3), ("users", 1)] {
             let n: i64 = c.query_row(
                 &format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, want, "{table} after re-seed");
+        }
+    }
+    #[test]
+    fn deleted_sample_content_never_reseeds() {
+        let c = Connection::open_in_memory().unwrap();
+        migrate(&c);
+        seed(&c);
+        // Delete one sample, restart: it stays deleted, others untouched.
+        c.execute("DELETE FROM posts WHERE slug='hello-rusty'", []).unwrap();
+        seed(&c);
+        assert!(visible_post_by_slug(&c, "hello-rusty").is_none());
+        assert_eq!(c.query_row::<i64, _, _>(
+            "SELECT COUNT(*) FROM posts WHERE kind='post'", [], |r| r.get(0)).unwrap(), 5);
+        // Delete EVERYTHING (posts + page + menu), restart: still no
+        // resurrection — the seeded marker, not emptiness, decides.
+        c.execute_batch("DELETE FROM menu_items; DELETE FROM menus; DELETE FROM posts;").unwrap();
+        seed(&c);
+        seed(&c);
+        for table in ["posts", "menus", "menu_items"] {
+            let n: i64 = c.query_row(
+                &format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "{table} must stay empty after delete-all + restart");
         }
     }
     #[test]
@@ -998,6 +1084,11 @@ mod tests {
             assert_eq!(n, want, "{sql}");
         }
         assert!(visible_post_by_slug(&c, "mine").is_some());
+        // Emptying an established site later must not trigger seeding.
+        c.execute("DELETE FROM posts", []).unwrap();
+        seed(&c);
+        assert_eq!(c.query_row::<i64, _, _>(
+            "SELECT COUNT(*) FROM posts", [], |r| r.get(0)).unwrap(), 0);
     }
     #[test]
     fn chunk13_columns_migrate_and_backfill_once() {

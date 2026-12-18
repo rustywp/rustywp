@@ -97,6 +97,7 @@ shown back) with a test-send button. Menus: drag to reorder, one level
 of nesting, edit items, duplicate/broken-link warnings. Customizer has
 a live preview, color picker and logo preview. Users can be edited,
 deleted and password-reset by admins (last admin protected). Fresh
-installs seed demo categories, a primary menu and a featured sample
-post. Theme folders may ship `screenshot.png|jpg` shown in Admin →
+installs seed six sample posts with embedded SVG covers, demo
+categories/tags, an About page and a primary menu (deleted samples
+never re-seed). Theme folders may ship `screenshot.png|jpg` shown in Admin →
 Themes.

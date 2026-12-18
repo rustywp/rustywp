@@ -21,7 +21,7 @@ cd core
 cargo run --release          # http://127.0.0.1:8080 · admin at /admin
 ```
 
-First run seeds a site (Hello Rusty post, About page) and one admin user.
+First run seeds a site — six sample posts with covers (Hello Rusty and friends, all deletable; deleted samples never come back), an About page, categories, tags and a primary menu — and one admin user.
 Set the admin before first run in production:
 
 ```sh

@@ -1008,7 +1008,10 @@ fn clean_featured(f: &PostForm, existing: Option<&Post>) -> Result<String, Respo
         Some(v) => {
             let v = v.trim();
             if v.is_empty() { return Ok(String::new()); }
-            let ok = (v.starts_with("/uploads/") && !v.contains("..")
+            // Media-library uploads, plus the built-in theme's embedded
+            // sample covers (seeded featured images must survive an edit).
+            let ok = ((v.starts_with("/uploads/") || v.starts_with("/theme-assets/assets/"))
+                && !v.contains("..")
                 && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c,'/'|'-'|'_'|'.')))
                 || ((v.starts_with("https://") || v.starts_with("http://"))
                     && v.len() <= 500 && !v.chars().any(|c| c.is_whitespace() || c.is_control()
