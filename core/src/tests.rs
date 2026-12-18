@@ -863,10 +863,12 @@ fn ct_eq_and_password_edges() {
 fn seed_is_idempotent_and_migrate_reruns() {
     let c = Connection::open_in_memory().unwrap();
     db::migrate(&c); db::migrate(&c);
-    db::seed(&c); db::seed(&c);
+    let seeded = db::seed(&c).expect("seeded"); assert!(db::seed(&c).is_none(), "second seed creates no admin");
     assert_eq!(c.query_row::<i64,_,_>("SELECT COUNT(*) FROM users", [], |r| r.get(0)).unwrap(), 1);
     assert_eq!(c.query_row::<i64,_,_>("SELECT COUNT(*) FROM posts", [], |r| r.get(0)).unwrap(), 7); // 6 samples + About
-    assert!(auth::login(&c, "admin", "rusty-admin").is_some());
+    let pass = seeded.generated_password.expect("generated");
+    assert!(auth::login(&c, "admin", "rusty-admin").is_none(), "no known default password");
+    assert!(auth::login(&c, "admin", &pass).is_some());
 }
 #[tokio::test]
 async fn fresh_install_homepage_samples_survive_restart_not_deletion() {

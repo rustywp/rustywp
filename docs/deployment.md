@@ -6,9 +6,9 @@ One binary + SQLite + three folders. No PHP, no Node, no database server.
 
 ```sh
 cd core
-cargo build --release        # target/release/rustywp-core (~26 MB, wasmtime)
+cargo build --release        # target/release/rustywp (~26 MB, wasmtime)
 RUSTYWP_ADMIN_USER=you RUSTYWP_ADMIN_PASS='a-long-password' \
-  PORT=8080 ./target/release/rustywp-core
+  PORT=8080 ./target/release/rustywp
 ```
 
 The binary binds `127.0.0.1:$PORT`. Put a reverse proxy (Caddy/Nginx/
@@ -26,7 +26,7 @@ Cloudflare) in front for TLS and public traffic; set
 | `RUSTYWP_UPLOADS` | `uploads/` | Media files |
 | `RUSTYWP_THEMES` | `themes/` | Installed themes (folder drop-ins) |
 | `RUSTYWP_PLUGINS` | `plugins/` | Installed WASM plugins |
-| `RUSTYWP_ADMIN_USER` / `RUSTYWP_ADMIN_PASS` | `admin` / `rusty-admin` | First-run admin seed only (no users yet) — set before first run |
+| `RUSTYWP_ADMIN_USER` / `RUSTYWP_ADMIN_PASS` | `admin` / *(generated)* | First-run admin seed only (no users yet). Without `RUSTYWP_ADMIN_PASS`, a random one-time password is printed to the console once; there is no default password |
 | `RUSTYWP_SECURE_COOKIE` | unset | `1` adds `Secure` to the session cookie |
 
 ## State to back up
@@ -48,6 +48,12 @@ rollback. There is no built-in auto-updater yet.
 ```sh
 docker compose up -d   # builds the image, data in a named volume
 ```
+
+The included `Dockerfile` sets `RUSTYWP_BIND=0.0.0.0` (required in a
+container; the loopback default is unreachable through a published
+port). The compose file sets no admin password, so first run prints
+a random one-time password to `docker compose logs`; set
+`RUSTYWP_ADMIN_PASS` there before first run to choose your own.
 
 ## Releases
 

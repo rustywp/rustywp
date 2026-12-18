@@ -30,7 +30,7 @@ binaries are not published yet — build from source or use Docker per docs.
 
 ## QA
 
-- HTTPS works, admin login works, default `admin`/`rusty-admin` is gone.
+- HTTPS works, admin login works, the one-time first password has been changed.
 - Draft invisible publicly, sitemap lists only visible entries.
 - Restore-from-backup tested on a throwaway copy, not just exported.
 

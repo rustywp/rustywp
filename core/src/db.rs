@@ -49,7 +49,7 @@ impl DbPool {
         for i in 0..size {
             let c = Connection::open(path).expect("open db");
             tune(&c);
-            if i == 0 { migrate(&c); seed(&c); }
+            if i == 0 { migrate(&c); let _ = seed(&c); }
             conns.push(Mutex::new(c));
         }
         DbPool { conns: Arc::new(conns), next: Arc::new(AtomicUsize::new(0)) }
@@ -393,6 +393,10 @@ pub fn migrate(c: &Connection) {
            token_hash TEXT PRIMARY KEY,
            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
            expires_at TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS totp_attempts(
+           user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+           attempted_at TEXT NOT NULL DEFAULT (datetime('now')));
+         CREATE INDEX IF NOT EXISTS idx_totp_attempts ON totp_attempts(user_id, attempted_at);
          CREATE TABLE IF NOT EXISTS totp_recovery_codes(
            id INTEGER PRIMARY KEY,
            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -450,7 +454,25 @@ pub fn migrate(c: &Connection) {
     }
 }
 
-pub fn seed(c: &Connection) {
+/// Admin created by `seed` on a fresh install. `generated_password`
+/// is `Some` only when no `RUSTYWP_ADMIN_PASS` was set: it is printed
+/// to the console once and never stored in plaintext anywhere.
+#[allow(dead_code)] // read by tests/embedders; operator path is the console print
+pub struct SeededAdmin {
+    pub username: String,
+    pub generated_password: Option<String>,
+}
+
+pub fn seed(c: &Connection) -> Option<SeededAdmin> {
+    seed_with(c,
+        std::env::var("RUSTYWP_ADMIN_USER").ok(),
+        std::env::var("RUSTYWP_ADMIN_PASS").ok())
+}
+
+/// `seed` with explicit first-admin credentials (env in production,
+/// direct values in tests — env vars are process-global and racy).
+pub(crate) fn seed_with(c: &Connection, admin_user: Option<String>,
+                        admin_pass: Option<String>) -> Option<SeededAdmin> {
     // Chunk 12: pages get comments off by default (existing installs once).
     if get_setting(c, "chunk12_pages_comments").is_none() {
         c.execute("UPDATE posts SET comments_open=0 WHERE kind='page'", []).ok();
@@ -479,15 +501,33 @@ pub fn seed(c: &Connection) {
     } else if get_setting(c, "sample_content_seeded").is_none() {
         set_setting(c, "sample_content_seeded", "1");
     }
-    // First admin: env override, else documented dev default. Only when no users exist.
+    // First admin, only when no users exist. Env password if set;
+    // otherwise a random one-time password printed to the console
+    // once — there is no known/default password, ever.
     let count: i64 = c.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0)).unwrap_or(0);
+    let mut seeded_admin = None;
     if count == 0 {
-        let user = std::env::var("RUSTYWP_ADMIN_USER").unwrap_or_else(|_| "admin".into()).trim().to_ascii_lowercase();
-        let pass = std::env::var("RUSTYWP_ADMIN_PASS").unwrap_or_else(|_| "rusty-admin".into());
+        let user = admin_user.unwrap_or_else(|| "admin".into()).trim().to_ascii_lowercase();
+        let user = if user.is_empty() { "admin".to_string() } else { user };
+        let (pass, generated) = match admin_pass.filter(|p| !p.is_empty()) {
+            Some(p) => (p, None),
+            None => { let p = crate::auth::generate_password(); (p.clone(), Some(p)) }
+        };
         let hash = crate::auth::hash_password(&pass).expect("hash admin password");
         c.execute("INSERT INTO users(username,email,password_hash,role) VALUES(?1,'',?2,'admin')",
                   rusqlite::params![user, hash]).expect("seed admin");
-        eprintln!("[rustywp] seeded admin user '{user}' (set RUSTYWP_ADMIN_USER/PASS before first run to change)");
+        #[cfg(not(test))]
+        match &generated {
+            Some(p) => eprintln!(
+                "[rustywp] ============================================================\n\
+                 [rustywp] First admin created — username: {user}\n\
+                 [rustywp] One-time password: {p}\n\
+                 [rustywp] Shown once. Log in at /admin and change it.\n\
+                 [rustywp] (Set RUSTYWP_ADMIN_USER/PASS before first run to choose your own.)\n\
+                 [rustywp] ============================================================"),
+            None => eprintln!("[rustywp] seeded admin user '{user}' from RUSTYWP_ADMIN_USER/PASS"),
+        }
+        seeded_admin = Some(SeededAdmin { username: user, generated_password: generated });
     }
     if fresh {
         // Byline for the sample posts: the first admin, once one exists.
@@ -499,6 +539,7 @@ pub fn seed(c: &Connection) {
                 'themes-without-tears-child-themes-101','your-agent-drafts-you-publish')",
             []).ok();
     }
+    seeded_admin
 }
 
 /// Fresh-install sample content: six published sample posts (the set
@@ -957,10 +998,43 @@ mod tests {
         assert_eq!(slugify("🦀🦀"), "untitled");
     }
     #[test]
+    fn seed_admin_generated_password_no_default() {
+        let c = Connection::open_in_memory().unwrap();
+        migrate(&c);
+        let seeded = seed_with(&c, None, None).expect("first seed creates admin");
+        assert_eq!(seeded.username, "admin");
+        let pass = seeded.generated_password.expect("generated when no env pass");
+        assert_eq!(pass.len(), 23, "20 chars + 3 group dashes: {pass}");
+        assert_ne!(pass, "rusty-admin");
+        assert!(crate::auth::login(&c, "admin", &pass).is_some(), "generated password logs in");
+        assert!(crate::auth::login(&c, "admin", "rusty-admin").is_none(), "old default is dead");
+        assert!(seed_with(&c, None, None).is_none(), "restart creates no second admin");
+        // A different fresh install gets a different password.
+        let c2 = Connection::open_in_memory().unwrap();
+        migrate(&c2);
+        let pass2 = seed_with(&c2, None, None).unwrap().generated_password.unwrap();
+        assert_ne!(pass, pass2);
+    }
+    #[test]
+    fn seed_admin_env_password_kept() {
+        let c = Connection::open_in_memory().unwrap();
+        migrate(&c);
+        let seeded = seed_with(&c, Some("You".into()), Some("a-long-password".into()))
+            .expect("env seed");
+        assert_eq!(seeded.username, "you");
+        assert!(seeded.generated_password.is_none(), "env pass: nothing generated/printed");
+        assert!(crate::auth::login(&c, "you", "a-long-password").is_some());
+        // Empty env pass counts as unset -> generated, never empty/default.
+        let c2 = Connection::open_in_memory().unwrap();
+        migrate(&c2);
+        let seeded2 = seed_with(&c2, None, Some(String::new())).unwrap();
+        assert!(seeded2.generated_password.is_some());
+    }
+    #[test]
     fn schema_seed_and_terms() {
         let c = Connection::open_in_memory().unwrap();
         migrate(&c);
-        seed(&c);
+        let _ = seed(&c);
         assert_eq!(site_title(&c), "RustyWP 🦀");
         let posts = list_posts(&c, true);
         assert_eq!(posts.len(), 7); // 6 sample posts + About page
@@ -970,7 +1044,7 @@ mod tests {
         assert_eq!(cats, vec!["News", "Rust"]);
         assert_eq!(tags, vec!["cms", "wasm"]);
         // admin seeded exactly once
-        seed(&c);
+        let _ = seed(&c);
         let n: i64 = c.query_row("SELECT COUNT(*) FROM users WHERE role='admin'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
     }
@@ -978,7 +1052,7 @@ mod tests {
     fn fresh_seed_sample_content_idempotent() {
         let c = Connection::open_in_memory().unwrap();
         migrate(&c);
-        seed(&c);
+        let _ = seed(&c);
         // Categories: News + Guides + Design (+ legacy Uncategorized).
         let cats: Vec<String> = {
             let mut st = c.prepare("SELECT slug FROM categories ORDER BY slug").unwrap();
@@ -1036,8 +1110,8 @@ mod tests {
                    "position mirrors sort_order");
         assert_eq!(items[2].post_id, Some(about.id));
         // Idempotent: seeding again (restart) duplicates nothing.
-        seed(&c);
-        seed(&c);
+        let _ = seed(&c);
+        let _ = seed(&c);
         for (table, want) in [("posts", 7), ("categories", 4), ("tags", 2),
                               ("menus", 1), ("menu_items", 3), ("users", 1)] {
             let n: i64 = c.query_row(
@@ -1049,18 +1123,18 @@ mod tests {
     fn deleted_sample_content_never_reseeds() {
         let c = Connection::open_in_memory().unwrap();
         migrate(&c);
-        seed(&c);
+        let _ = seed(&c);
         // Delete one sample, restart: it stays deleted, others untouched.
         c.execute("DELETE FROM posts WHERE slug='hello-rusty'", []).unwrap();
-        seed(&c);
+        let _ = seed(&c);
         assert!(visible_post_by_slug(&c, "hello-rusty").is_none());
         assert_eq!(c.query_row::<i64, _, _>(
             "SELECT COUNT(*) FROM posts WHERE kind='post'", [], |r| r.get(0)).unwrap(), 5);
         // Delete EVERYTHING (posts + page + menu), restart: still no
         // resurrection — the seeded marker, not emptiness, decides.
         c.execute_batch("DELETE FROM menu_items; DELETE FROM menus; DELETE FROM posts;").unwrap();
-        seed(&c);
-        seed(&c);
+        let _ = seed(&c);
+        let _ = seed(&c);
         for table in ["posts", "menus", "menu_items"] {
             let n: i64 = c.query_row(
                 &format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap();
@@ -1072,7 +1146,7 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         migrate(&c);
         c.execute("INSERT INTO posts(slug,title,kind) VALUES('mine','Mine','post')", []).unwrap();
-        seed(&c);
+        let _ = seed(&c);
         // No sample post/page/categories/menu on a site that has content.
         for (sql, want) in [
             ("SELECT COUNT(*) FROM posts", 1),
@@ -1086,7 +1160,7 @@ mod tests {
         assert!(visible_post_by_slug(&c, "mine").is_some());
         // Emptying an established site later must not trigger seeding.
         c.execute("DELETE FROM posts", []).unwrap();
-        seed(&c);
+        let _ = seed(&c);
         assert_eq!(c.query_row::<i64, _, _>(
             "SELECT COUNT(*) FROM posts", [], |r| r.get(0)).unwrap(), 0);
     }

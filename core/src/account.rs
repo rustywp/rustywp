@@ -549,11 +549,28 @@ pub fn totp_required(c: &Connection, user_id: i64) -> bool {
     .unwrap_or(false)
 }
 
+/// Failed second-factor attempts allowed per user per window before
+/// lockout. Persisted in `totp_attempts`, so minting a fresh pending
+/// token (by re-entering the password) does not reset the cap.
+pub const TOTP_MAX_FAILURES: i64 = 5;
+pub const TOTP_LOCKOUT_MINUTES: i64 = 15;
+
+pub fn totp_locked(c: &Connection, user_id: i64) -> bool {
+    c.query_row(
+        "SELECT COUNT(*) FROM totp_attempts
+         WHERE user_id=?1 AND attempted_at > datetime('now', ?2)",
+        rusqlite::params![user_id, format!("-{TOTP_LOCKOUT_MINUTES} minutes")],
+        |r| r.get::<_, i64>(0)).unwrap_or(0) >= TOTP_MAX_FAILURES
+}
+
 /// Second-factor check at login: a 6-digit TOTP code, or a recovery
 /// code (consumed on use). False whenever 2FA is not enabled, so stale
-/// recovery codes can never authenticate a non-2FA account. The route
-/// must throttle attempts — see module docs.
+/// recovery codes can never authenticate a non-2FA account. Throttled
+/// here (not just at the route): `TOTP_MAX_FAILURES` failures inside
+/// `TOTP_LOCKOUT_MINUTES` locks the second factor — even the correct
+/// code is refused until the window passes. Success clears failures.
 pub fn verify_login_code(c: &Connection, user_id: i64, code: &str) -> bool {
+    if totp_locked(c, user_id) { return false; }
     let row: Option<(String, i64)> = c
         .query_row(
             "SELECT totp_secret,totp_enabled FROM users WHERE id=?1",
@@ -568,13 +585,20 @@ pub fn verify_login_code(c: &Connection, user_id: i64, code: &str) -> bool {
         return false;
     }
     let digits: String = code.chars().filter(|ch| !matches!(ch, ' ' | '-')).collect();
-    if digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_digit()) {
+    let ok = if digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_digit()) {
         // A corrupt/empty secret fails here but recovery codes below
         // remain the way back in for a non-6-digit entry.
         verify_totp(&secret, code, now_unix())
     } else {
         verify_and_consume(c, user_id, code)
+    };
+    if ok {
+        c.execute("DELETE FROM totp_attempts WHERE user_id=?1", [user_id]).ok();
+    } else {
+        c.execute("INSERT INTO totp_attempts(user_id) VALUES(?1)", [user_id]).ok();
+        c.execute("DELETE FROM totp_attempts WHERE attempted_at <= datetime('now','-1 day')", []).ok();
     }
+    ok
 }
 
 #[cfg(test)]
@@ -591,7 +615,10 @@ mod tests {
     fn setup() -> Connection {
         let c = Connection::open_in_memory().unwrap();
         crate::db::migrate(&c);
-        crate::db::seed(&c); // admin / rusty-admin
+        let _ = crate::db::seed(&c);
+        // Known password for disable() tests (seed generates a random one).
+        c.execute("UPDATE users SET password_hash=?1 WHERE username='admin'",
+                  [crate::auth::hash_password("test-admin-pass").unwrap()]).unwrap();
         for (name, ddl) in [
             (
                 "totp_secret",
@@ -913,7 +940,7 @@ mod tests {
         // Disable needs the password; then nothing verifies any more.
         assert!(!disable(&c, id, "wrong-password"));
         assert!(totp_required(&c, id));
-        assert!(disable(&c, id, "rusty-admin"));
+        assert!(disable(&c, id, "test-admin-pass"));
         assert!(!totp_required(&c, id));
         assert!(!verify_login_code(&c, id, &login_code));
         assert!(!verify_login_code(&c, id, &codes[1]));
@@ -928,5 +955,32 @@ mod tests {
         // After disabling, enrollment can start again with a new secret.
         let secret2 = begin_enroll(&c, id).unwrap();
         assert_ne!(secret2, secret);
+    }
+
+    #[test]
+    fn totp_login_lockout_after_max_failures() {
+        let c = setup();
+        let id = admin_id(&c);
+        let secret = begin_enroll(&c, id).unwrap();
+        let good = code_at(&secret, (now_unix() / 30) as u64);
+        let codes = confirm_enroll(&c, id, &good).unwrap();
+        let wrong = if good == "000000" { "111111" } else { "000000" };
+        // One below the cap: correct code still works and clears failures.
+        for _ in 0..TOTP_MAX_FAILURES - 1 {
+            assert!(!verify_login_code(&c, id, wrong));
+        }
+        assert!(!totp_locked(&c, id));
+        assert!(verify_login_code(&c, id, &good), "under cap, correct code works");
+        // Hit the cap: even correct TOTP and recovery codes are refused.
+        for _ in 0..TOTP_MAX_FAILURES {
+            assert!(!verify_login_code(&c, id, wrong));
+        }
+        assert!(totp_locked(&c, id));
+        assert!(!verify_login_code(&c, id, &good), "locked: correct code refused");
+        assert!(!verify_login_code(&c, id, &codes[0]), "locked: recovery refused, not consumed");
+        // Window passes: login works again, recovery code still usable.
+        c.execute("UPDATE totp_attempts SET attempted_at=datetime('now','-16 minutes')", []).unwrap();
+        assert!(!totp_locked(&c, id));
+        assert!(verify_login_code(&c, id, &codes[0]));
     }
 }

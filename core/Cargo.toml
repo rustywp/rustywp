@@ -1,7 +1,11 @@
 [package]
 name = "rustywp-core"
-version = "0.15.0"
+version = "0.17.0"
 edition = "2021"
+description = "RustyWP core: a single-binary Rust CMS with WordPress-familiar concepts, sandboxed WASM plugins, themes, and an MCP server for AI agents"
+license = "AGPL-3.0-only"
+repository = "https://github.com/rustywp/rustywp"
+homepage = "https://rustywp.com"
 
 # Same binary, friendly name: `rustywp new plugin …` (WP-CLI style).
 [[bin]]

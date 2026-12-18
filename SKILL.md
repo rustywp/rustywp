@@ -66,7 +66,7 @@ migrate-wordpress, deploy-rustywp) — use the matching one for depth.
 
 ## Migrate from WordPress
 
-Scanner first (`scanner/`) for an honest score; WXR export → Admin →
+Scanner first (WP2Rust repo / rustywp.com scan) for an honest score; WXR export → Admin →
 Import dry-run → confirm; then theme/redirects/media checklist in
 `docs/migration-from-wordpress.md`. State plainly what does not migrate
 (plugins, attachments, menus) — partial means partial.

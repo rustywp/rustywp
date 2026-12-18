@@ -2,11 +2,12 @@
 
 Two tools, honest about what they do:
 
-- **Scanner** (`scanner/`, WP2Rust): assesses a WordPress site directory
-  and reports a migration score + per-plugin classification. It does not
-  convert anything yet.
-- **WXR importer** (built into core): moves content. Theme/plugin
-  conversion is the WP2Rust converter's job (not built yet) — partial
+- **WP2Rust** ([separate repo](https://github.com/rustywp/wp2rust)):
+  scanner assesses a WordPress site/backup and reports a migration
+  score + per-plugin classification; the converter turns a backup,
+  WXR, SQL dump or theme/plugin zip into a restorable RustyWP bundle
+  with a score report. Elementor/WooCommerce/membership stay manual.
+- **WXR importer** (built into core): moves content only. Partial
   means partial, Rusty never lies about your score.
 
 ## Import content (WXR)

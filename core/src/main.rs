@@ -822,7 +822,7 @@ async fn main() {
     println!("\n🦀 RustyWP is running!");
     println!("   Site:  http://{bind}:{port}");
     println!("   Admin: http://{bind}:{port}/admin");
-    println!("   First run? Log in with admin / rusty-admin, then change the password.");
+    println!("   First run? The admin one-time password was printed above, once.");
     println!("   Keep this terminal open — closing it stops the site. Ctrl+C to stop.\n");
     let listener = tokio::net::TcpListener::bind(format!("{bind}:{port}")).await.unwrap();
     axum::serve(listener, router(state))
