@@ -17,13 +17,19 @@ something. Partial means partial. Rusty never lies about your score.
 
 Early. Very early. WooCommerce? Not yet — Rusty is brave, not stupid.
 
-Working today:
-- **WP2Rust scanner** (`scanner/`) — checks a WordPress site and reports
-  what migrates easily, what needs review, and what is manual.
-  It assesses only; it does not convert yet.
+Working today: single-binary CMS (posts/pages, visual block editor,
+themes, sandboxed WASM plugins, forms, SEO, MCP server for AI agents),
+the WP2Rust converter (WordPress backup in, converted site + score
+report out), and a free migration scan at https://rustywp.com.
+Elementor/WooCommerce conversion is honestly labelled manual for now.
 
-Planned: importer, core CMS preview, theme conversion, WASM plugin SDK,
-AI converter with parity tests, deploy + rollback. See `docs/mvp-build-spec.md`.
+Install: `curl -fsSL https://rustywp.com/install.sh | sh`, then run
+`rustywp` and open http://127.0.0.1:8080/admin
+Docs: https://docs.rustywp.com
+
+- [ROADMAP.md](ROADMAP.md) — what's next, validation first
+- [CHANGELOG.md](CHANGELOG.md) — what shipped, release by release
+- [LICENSING.md](LICENSING.md) — AGPL-3.0 core, MIT plugin SDK
 
 ## Try the scanner
 
