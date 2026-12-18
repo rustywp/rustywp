@@ -16,9 +16,10 @@
 <meta name="twitter:card" content="summary">
 <meta name="twitter:title" content="{{ seo.title }}">
 <meta name="twitter:description" content="{{ seo.description }}">{% endif %}
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;800&amp;family=Nunito:wght@400;700;800&amp;display=swap" rel="stylesheet">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#FFFBF7">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#211816">
+<link rel="preload" href="/theme-assets/assets/baloo2-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/theme-assets/assets/nunito-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="alternate" type="application/rss+xml" title="{{ site.title }} RSS" href="/feed">
 <link rel="stylesheet" href="/theme-assets/style.css">
 <style>:root{--accent:{{ site.accent }}}</style>
@@ -49,6 +50,6 @@
       <button type="submit">Search</button>
     </form>
   </div>
-  {% if site.tagline %}<p class="wrap tagline">{{ site.tagline }}</p>{% endif %}
+  <div class="read-progress" aria-hidden="true"></div>
 </header>
 <main id="main" class="wrap">

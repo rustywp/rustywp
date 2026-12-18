@@ -1068,7 +1068,7 @@ async fn search_matches_title_content_pages_and_types() {
     let (_, _, page) = get(&a, "/search?q=plush", None).await;
     assert!(page.contains("Crab Plush"), "title match (CPT entry)");
     assert!(page.contains("Unrelated"), "content match");
-    assert!(page.contains("2 result(s)"));
+    assert!(page.contains("2 results"));
     assert!(page.contains("All about plush crabs"), "excerpt is plain text");
     assert!(!page.contains("<strong>plush</strong>"), "excerpt strips tags");
     // Case-insensitive + page kind included.
@@ -1871,7 +1871,10 @@ async fn builtin_theme_renders_every_surface() {
     assert_eq!(st, StatusCode::OK);
     for marker in ["skip-link", "site-header", "post-grid", "Hello World",
                    "/theme-assets/style.css", "--accent:#FF6B4A",
-                   "width=device-width", "site-footer", "Powered by"] {
+                   "width=device-width", "site-footer", "Powered by",
+                   "hero", "marquee", "data-reveal", "data-parallax",
+                   "/theme-assets/assets/theme.js",
+                   "/theme-assets/assets/baloo2-latin.woff2"] {
         assert!(home.contains(marker), "home missing {marker}");
     }
     let (st, h, css) = get(&a, "/theme-assets/style.css", None).await;
@@ -1879,9 +1882,30 @@ async fn builtin_theme_renders_every_surface() {
     assert!(h[header::CONTENT_TYPE].to_str().unwrap().contains("text/css"));
     for marker in ["prefers-color-scheme: dark", "max-width:640px",
                    "prefers-reduced-motion", ":focus-visible", "#FF6B4A",
-                   "#2B211F", "#2DD4BF", "Baloo 2", "Nunito"] {
+                   "#2B211F", "#2DD4BF", "Baloo 2", "Nunito",
+                   "@font-face", "position:sticky", "@keyframes marquee",
+                   ".js-anim [data-reveal]", "color-mix"] {
         assert!(css.contains(marker), "css missing {marker}");
     }
+    // Self-hosted: the public theme must not phone a font CDN.
+    assert!(!home.contains("fonts.googleapis.com")
+            && !home.contains("fonts.gstatic.com"), "theme still uses a CDN");
+    // Built-in motion JS + fonts are embedded and served same-origin
+    // (CSP is script-src 'self', so inline script would be blocked).
+    let (st, h, js) = get(&a, "/theme-assets/assets/theme.js", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(h[header::CONTENT_TYPE].to_str().unwrap().contains("javascript"));
+    assert!(js.contains("IntersectionObserver")
+            && js.contains("prefers-reduced-motion"), "theme.js markers");
+    for font in ["baloo2-latin.woff2", "baloo2-latin-ext.woff2",
+                 "nunito-latin.woff2", "nunito-latin-ext.woff2"] {
+        let (st, h, _) = get(&a, &format!("/theme-assets/assets/{font}"), None).await;
+        assert_eq!(st, StatusCode::OK, "{font}");
+        assert!(h[header::CONTENT_TYPE].to_str().unwrap().contains("font/woff2"));
+    }
+    // The built-in allowlist is exact: no other embedded asset leaks.
+    assert_eq!(get(&a, "/theme-assets/assets/secret.js", None).await.0,
+               StatusCode::NOT_FOUND);
     assert!(get(&a, "/hello", None).await.2.contains("comment-form"));
     assert!(get(&a, "/about", None).await.2.contains(">About<"));
     assert!(get(&a, "/search?q=hello", None).await.2.contains("Hello World"));

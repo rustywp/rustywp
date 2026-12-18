@@ -459,7 +459,7 @@ fn field_row_html(index: &str, f: &FormField, is_first: bool, is_last: bool) -> 
     let type_options: String = FIELD_TYPES.iter().map(|t| format!(
         r#"<option value="{t}"{}>{t}</option>"#,
         if f.kind == *t { " selected" } else { "" })).collect();
-    format!(r#"<div class="fb-row" data-fb-row style="display:flex;flex-wrap:wrap;gap:.5rem;align-items:end;border:1px solid #8884;border-radius:.5rem;padding:.5rem;margin:.5rem 0">
+    format!(r#"<div class="fb-row" data-fb-row>
       <label>Label<br><input name="fb_label_{index}" value="{}" placeholder="Your name"></label>
       <label>Field name <span class="muted">(blank = from label)</span><br>
         <input name="fb_name_{index}" value="{}" placeholder="your_name"></label>

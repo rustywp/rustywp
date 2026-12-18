@@ -1,5 +1,8 @@
 {% include "header.html" %}
-<h1>{{ page_title }}</h1>
+<div class="page-head">
+  <p class="kicker">{{ site.title }}</p>
+  <h1 data-reveal>{{ page_title }}</h1>
+</div>
 {% if posts %}
 <section class="post-grid">
   {% for post in posts %}{% include "post-card.html" %}{% endfor %}
@@ -7,9 +10,9 @@
 {% elif post %}
 <article class="prose">
   <h2>{{ post.title }}</h2>
-  {{ post.content }}
+  <div class="content">{{ post.content }}</div>
 </article>
 {% else %}
-<p class="empty">Nothing here yet. Rusty sniffed twice. 🦀</p>
+<p class="empty" data-reveal>Nothing here yet. Rusty sniffed twice. 🦀</p>
 {% endif %}
 {% include "footer.html" %}
