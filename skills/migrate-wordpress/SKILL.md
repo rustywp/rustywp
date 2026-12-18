@@ -11,8 +11,8 @@ say so plainly, with the scan score as evidence.
 
 ## Steps
 
-1. **Scan.** Use the free scan at rustywp.com (or `scanner/` in the
-   wp2rust repo) for a migration score + per-plugin verdicts:
+1. **Scan.** Use the free scan at rustywp.com (or the
+   [WP2Rust repo](https://github.com/rustywp/wp2rust)) for a migration score + per-plugin verdicts:
    built-in / auto-convert / review / partial / manual.
 2. **Decide scope with the human.** Blog/company/docs/landing sites:
    proceed. Heavy plugin sites: list what must be rebuilt as RustyWP

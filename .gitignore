@@ -1,0 +1,57 @@
+# Rust build output
+/target/
+core/target/
+core/examples/*/target/
+
+# Local site data — never commit a real site
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+core/pid
+core/uploads/*
+!core/uploads/.gitkeep
+core/plugins/*
+!core/plugins/.gitkeep
+uploads/*
+!uploads/.gitkeep
+plugins/*
+!plugins/.gitkeep
+themes/*
+!themes/.gitkeep
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Backups contain password hashes — treat as secrets
+*.zip.bak
+backup*.zip
+rustywp-backup*.zip
+
+# Scanner / converter output
+sample-report/
+rustywp-report/
+*-report/
+
+# Python (scanner)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node (website / docs tooling, if built inside this repo)
+# Note: registry/dist/*.zip is intentionally tracked (registry.json
+# points at it), so do not ignore dist/ globally.
+node_modules/
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~

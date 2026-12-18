@@ -9,7 +9,8 @@ cargo run --release          # http://127.0.0.1:8080  ·  admin at /admin
 Env: `PORT` (8080), `RUSTYWP_DB` (rustywp.db), `RUSTYWP_UPLOADS` (uploads/),
 `RUSTYWP_THEMES` (themes/), `RUSTYWP_PLUGINS` (plugins/),
 `RUSTYWP_ADMIN_USER` / `RUSTYWP_ADMIN_PASS` (first-run admin seed;
-dev default `admin` / `rusty-admin` — set env before first run in production).
+without a pass env var, a random one-time password is printed to the
+console once — there is no default password).
 
 ## Chunk 1 (done)
 - Users with roles (admin/editor/author), argon2id password hashing,
@@ -193,7 +194,7 @@ render. REST write: POST/PUT/PATCH/DELETE `/wp-json/wp/v2/{type}[/{id}]`
 with MCP API keys (write scope), draft by default, WP-shaped
 responses/errors, ownership rules, rate limit + audit. CLI content:
 `post list/create/publish`, `user list`, `plugin/theme list/activate`,
-`cache clear` — all `--json`. Version 0.15.0.
+`cache clear` — all `--json`. Version 0.17.0.
 
 Chunk 10: plugin/theme registry — Admin → Registry + `rustywp registry
 list|install`, HTTPS-only sha256-verified downloads, SSRF guards,
@@ -205,4 +206,4 @@ Visual block editing with vendored Editor.js (Apache-2.0) + official
 tools and custom image/button/gallery/form/columns tools; server-side
 conversion to the stored block model with sanitization. New delimiter
 and table blocks. Admin emoji icons replaced with embedded Lucide SVG
-icons (ISC). See THIRD-PARTY-LICENSES.md. Version 0.15.0.
+icons (ISC). See THIRD-PARTY-LICENSES.md. Version 0.17.0.

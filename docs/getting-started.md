@@ -28,7 +28,7 @@ Set the admin before first run in production:
 RUSTYWP_ADMIN_USER=you RUSTYWP_ADMIN_PASS='a-long-password' cargo run --release
 ```
 
-Dev default is `admin` / `rusty-admin` — never ship that.
+Without env vars the admin is `admin` + a random one-time password printed to the server console on first run (shown once — log in and change it). There is no default password.
 
 ## First five minutes
 
@@ -50,7 +50,7 @@ Dev default is `admin` / `rusty-admin` — never ship that.
 | `core/examples/hello-rusty/` | Example WASM plugin |
 | `core/docs/plugin-sdk.md` | Plugin SDK guide |
 | `docs/` | These developer docs |
-| `scanner/` | WP2Rust migration scanner (assesses, does not convert yet) |
+| *(separate repo)* | [WP2Rust](https://github.com/rustywp/wp2rust) scanner + converter |
 
 Next: [content-model.md](content-model.md) ·
 [themes.md](themes.md) · [plugins.md](plugins.md) ·

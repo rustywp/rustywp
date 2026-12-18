@@ -18,6 +18,17 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Random one-time password for the first admin: 20 chars from an
+/// unambiguous alphabet (~116 bits), grouped for reading off a console.
+pub fn generate_password() -> String {
+    const CHARS: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    let mut buf = [0u8; 20];
+    rand::thread_rng().fill_bytes(&mut buf);
+    let raw: String = buf.iter().map(|b| CHARS[(*b as usize) % CHARS.len()] as char).collect();
+    raw.as_bytes().chunks(5).map(|c| std::str::from_utf8(c).unwrap())
+        .collect::<Vec<_>>().join("-")
+}
+
 pub fn random_token() -> String {
     let mut buf = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut buf);
@@ -145,9 +156,12 @@ mod tests {
     fn login_session_flow() {
         let c = Connection::open_in_memory().unwrap();
         crate::db::migrate(&c);
-        crate::db::seed(&c); // admin / rusty-admin (dev default)
+        let seeded = crate::db::seed(&c).expect("seeded admin");
+        let pass = seeded.generated_password.expect("generated password");
+        assert_ne!(pass, "rusty-admin");
+        assert!(login(&c, "admin", "rusty-admin").is_none(), "no known default");
         assert!(login(&c, "admin", "nope").is_none());
-        let (token, csrf) = login(&c, "admin", "rusty-admin").expect("login");
+        let (token, csrf) = login(&c, "admin", &pass).expect("login");
         let mut headers = HeaderMap::new();
         headers.insert("cookie", format!("rustywp_session={token}").parse().unwrap());
         let s = current_session(&c, &headers).expect("session");

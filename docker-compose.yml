@@ -6,7 +6,8 @@ services:
     environment:
       PORT: "8080"
       RUSTYWP_ADMIN_USER: you
-      RUSTYWP_ADMIN_PASS: change-me-long-password
+      # No RUSTYWP_ADMIN_PASS: first run prints a random one-time
+      # password to `docker compose logs`. Set one here to choose your own.
       RUSTYWP_SECURE_COOKIE: "1"
     volumes:
       - rustywp-data:/data

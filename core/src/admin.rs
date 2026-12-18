@@ -382,18 +382,21 @@ pub(crate) fn check_csrf(s: &auth::Session, given: &str) -> Result<(), Response>
 }
 
 // ---------- login / logout ----------
+/// Legacy installs only: pre-fix seeds used a known password. Used
+/// for the authenticated dashboard health warning — never shown on
+/// the unauthenticated login page.
 pub(crate) fn default_password_in_use(c: &rusqlite::Connection) -> bool {
     let hash: Option<String> = c.query_row(
         "SELECT password_hash FROM users WHERE username='admin' AND role='admin'", [], |r| r.get(0)).ok();
     hash.is_some_and(|h| auth::verify_password("rusty-admin", &h))
 }
 // Login CSRF: double-submit cookie (no session exists yet to bind a token to).
-fn login_page(error: bool) -> Response { login_page_hint(error, false) }
-fn login_page_hint(error: bool, default_hint: bool) -> Response {
+fn login_page(error: bool) -> Response {
+    // Never hint credentials here: this page is unauthenticated. The
+    // first admin's one-time password is printed to the server console.
     let token = auth::random_token();
     let err = if error { r#"<p class="err">Wrong username or password. Rusty counted twice.</p>"# } else { "" };
-    let hint = if default_hint { r#"<p class="muted">First run? Default login is <strong>admin</strong> / <strong>rusty-admin</strong> — change it after logging in.</p>"# } else { "" };
-    let mut r = layout("Log in", None, "", &format!(r#"<div class="card login"><h1>Welcome back 🦀</h1>{err}{hint}
+    let mut r = layout("Log in", None, "", &format!(r#"<div class="card login"><h1>Welcome back 🦀</h1>{err}
         <form method="post" action="/admin/login">
         <input type="hidden" name="csrf" value="{token}">
         <label>Username</label><input name="username" required autocomplete="username">
@@ -406,8 +409,7 @@ fn login_page_hint(error: bool, default_hint: bool) -> Response {
 
 pub async fn login_form(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if require(&state, &headers).is_ok() { return redirect("/admin"); }
-    let hint = { let c = state.db(); default_password_in_use(&c) };
-    login_page_hint(false, hint)
+    login_page(false)
 }
 
 #[derive(Deserialize)]
@@ -503,7 +505,7 @@ pub async fn dashboard(State(state): State<AppState>, headers: HeaderMap) -> Res
                 (n("SELECT COUNT(*) FROM posts WHERE kind='page' AND slug<>'about'") > 0,
                  "Create your first page", "/admin/posts/new?kind=page"),
                 (n("SELECT COUNT(*) FROM menus") > 0, "Create a menu", "/admin/menus"),
-                (!health.0, "Change the default password", "/admin/profile"),
+                (!health.0, "Change the initial password", "/admin/profile"),
             ])
         };
         (title_now, counts, recent, pending, health, checklist)
@@ -2895,6 +2897,11 @@ pub async fn login_totp(State(state): State<AppState>, headers: HeaderMap,
     };
     let Some(user_id) = user_id else { return redirect("/admin/login") };
     if !account::verify_login_code(&c, user_id, f.code.trim()) {
+        if account::totp_locked(&c, user_id) {
+            // Cap hit: burn the pending token, force a fresh login.
+            c.execute("DELETE FROM totp_pending WHERE user_id=?1", [user_id]).ok();
+            return redirect("/admin/login");
+        }
         // Count as a login failure for throttling.
         if let Ok(name) = c.query_row("SELECT username FROM users WHERE id=?1",
                                       [user_id], |r| r.get::<_, String>(0)) {

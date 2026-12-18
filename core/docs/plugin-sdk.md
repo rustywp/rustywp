@@ -1,5 +1,7 @@
 # RustyWP Plugin SDK 🦀
 
+Licence: MIT — see `LICENSE-MIT` in the repo root. Copyright (c) 2026 RustyWP contributors.
+
 Plugins are WebAssembly modules that run in a sandbox: **no filesystem, no
 network, no WASI**. The only door to the site is one host function,
 `rustywp.host_call`, and every method behind it is gated by the permissions

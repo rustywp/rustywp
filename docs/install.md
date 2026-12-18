@@ -19,7 +19,8 @@ Installing does not start the site. Run it, then open the admin:
 
 ```sh
 rustywp            # serves http://127.0.0.1:8080
-# browser: http://127.0.0.1:8080/admin  (first login: admin / rusty-admin — change it)
+# browser: http://127.0.0.1:8080/admin  (first login: admin + the one-time
+# password printed in this terminal on first run — change it after logging in)
 ```
 
 The server runs in that terminal window; closing it (or Ctrl+C) stops
@@ -35,9 +36,9 @@ cd rustywp/core
 cargo run --release        # http://127.0.0.1:8080 · admin at /admin
 ```
 
-First run seeds a site and one admin. In production set the admin
-before first run — the dev default `admin` / `rusty-admin` must never
-ship:
+First run seeds a site and one admin (`admin` + a random one-time password printed to the server console on first run (shown once — log in and change it)).
+There is no default password. To choose your own, set the admin
+before first run:
 
 ```sh
 RUSTYWP_ADMIN_USER=you RUSTYWP_ADMIN_PASS='a-long-password' cargo run --release
@@ -55,14 +56,19 @@ RUN cargo build --release
 
 FROM debian:bookworm-slim
 COPY --from=build /src/target/release/rustywp /usr/local/bin/rustywp
-ENV PORT=8080 RUSTYWP_DB=/data/rustywp.db
+ENV PORT=8080 RUSTYWP_BIND=0.0.0.0 RUSTYWP_DB=/data/rustywp.db \
+    RUSTYWP_UPLOADS=/data/uploads RUSTYWP_THEMES=/data/themes \
+    RUSTYWP_PLUGINS=/data/plugins
 VOLUME /data
 EXPOSE 8080
 CMD ["rustywp"]
 ```
 
-The binary is `rustywp` (`[[bin]]` in `core/Cargo.toml`; the package
-name is `rustywp-core`).
+The binary is `rustywp` (`[[bin]]` in `core/Cargo.toml`).
+`RUSTYWP_BIND=0.0.0.0` is required in a container — the default
+loopback bind is unreachable through a published port. First run
+prints the admin one-time password to the container logs
+(`docker logs`), unless you set `RUSTYWP_ADMIN_USER/PASS`.
 
 ## After install
 

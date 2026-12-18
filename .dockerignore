@@ -1,0 +1,20 @@
+# Keep the Docker build context small and secret-free.
+# Without this, `COPY core/ core/` ships the local target/ directory.
+.git
+.github
+core/target
+core/examples/*/target
+**/__pycache__
+*.db
+*.db-wal
+*.db-shm
+core/pid
+core/uploads
+.env
+.env.*
+docs
+scanner
+registry
+skills
+*.md
+!core/README.md
