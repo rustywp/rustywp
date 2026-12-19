@@ -165,9 +165,9 @@ main.wrap{padding-bottom:70px}
 .chip.c3{bottom:9%;left:6%}
 
 /* ---------- marquee (home, decorative) ---------- */
-.marquee{position:relative;width:100vw;margin-left:calc(50% - 50vw);background:var(--accent);color:#fff;
+.marquee{position:relative;width:100vw;margin:10px 0 8px;margin-left:calc(50% - 50vw);background:var(--accent);color:#fff;
   border-top:2px solid var(--edge);border-bottom:2px solid var(--edge);
-  transform:rotate(-1.1deg) scale(1.02);overflow:hidden;padding:12px 0;margin:10px 0 8px}
+  transform:rotate(-1.1deg) scale(1.02);overflow:hidden;padding:12px 0}
 .marquee-track{display:flex;width:max-content;animation:marquee 28s linear infinite}
 .marquee:hover .marquee-track{animation-play-state:paused}
 .marquee-group{display:flex}

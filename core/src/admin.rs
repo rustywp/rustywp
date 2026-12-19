@@ -62,7 +62,7 @@ aside.sidebar a.active{background:var(--coral);color:#fff;font-weight:800;
 box-shadow:3px 3px 0 rgba(0,0,0,.35)}
 aside.sidebar a.active .icon{opacity:1}
 aside.sidebar a.brand{font-size:27px;font-weight:800;line-height:1;color:var(--ground);
-padding:2px 11px 14px;letter-spacing:-.01em}
+padding:2px 11px 14px;letter-spacing:-.01em;gap:0}
 aside.sidebar a.brand:hover{background:none;transform:none;color:var(--ground)}
 .brand span{color:var(--coral)}
 .nav-group{margin:20px 11px 6px;font-family:var(--mono);font-size:10.5px;font-weight:700;
@@ -255,7 +255,7 @@ box-shadow:8px 8px 0 var(--ink)}
 .shell{flex-direction:column;align-items:stretch}
 .topbar{display:flex;align-items:center;gap:14px;background:var(--ink);color:var(--ground);
 padding:13px 16px;position:sticky;top:0;z-index:20}
-.topbar .brand{font-size:24px;font-weight:800;line-height:1;color:var(--ground)}
+.topbar .brand{font-size:24px;font-weight:800;line-height:1;color:var(--ground);gap:0}
 .topbar button{display:inline-flex;align-items:center;gap:7px;background:var(--coral);color:#fff;
 border:2px solid var(--ground);border-radius:999px;padding:7px 16px;font:inherit;font-weight:800;
 cursor:pointer;box-shadow:3px 3px 0 rgba(0,0,0,.4)}
