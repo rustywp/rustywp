@@ -272,10 +272,18 @@ fn backup_cmd(args: &[&str], json: bool) -> Action {
                 c.query_row("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1",
                             [], |r| r.get::<_, i64>(0)).unwrap_or(0) };
             match crate::backup::restore(&state, &bytes, admin_id, None) {
-                Ok((posts, media)) => {
+                Ok(out) => {
                     if json { println!("{}", serde_json::json!({"ok": true,
-                        "posts": posts, "media": media})); }
-                    else { println!("🦀 Restored {posts} posts, {media} media files."); }
+                        "posts": out.posts, "media": out.media,
+                        "admin_username": out.admin_username,
+                        "created_password": out.created_password})); }
+                    else {
+                        println!("🦀 Restored {} posts, {} media files.", out.posts, out.media);
+                        match &out.created_password {
+                            Some(pw) => println!("   New admin '{}' created — one-time password: {pw} (change it after first login)", out.admin_username),
+                            None => println!("   Admin login preserved: {}", out.admin_username),
+                        }
+                    }
                     Action::Exit(0)
                 }
                 Err(e) => fail(json, &e),

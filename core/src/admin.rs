@@ -918,23 +918,158 @@ fn resolve_content(f: &PostForm, existing: Option<&Post>) -> (String, String) {
     (html, keep)
 }
 
-#[derive(Deserialize)]
 pub struct PostForm {
-    #[serde(default)] csrf: String, kind: String, title: String, slug: String, content: String,
+    csrf: String, kind: String, title: String, slug: String, content: String,
     status: String, categories: String, tags: String,
     /// None (field absent) preserves the stored value on update; Some("") clears.
-    #[serde(default)] publish_at: Option<String>,
-    #[serde(default)] meta: Option<String>,
-    #[serde(default)] seo_title: Option<String>,
-    #[serde(default)] seo_description: Option<String>,
-    #[serde(default)] editor_mode: Option<String>,
-    #[serde(default)] blocks_json: Option<String>,
-    #[serde(default)] editorjs_json: Option<String>,
-    #[serde(default)] lang: Option<String>,
-    #[serde(default)] translation_group: Option<String>,
-    #[serde(default)] featured_image: Option<String>,
-    #[serde(default)] comments_open: Option<String>,
-    #[serde(default)] category_checks: Vec<String>,
+    publish_at: Option<String>,
+    meta: Option<String>,
+    seo_title: Option<String>,
+    seo_description: Option<String>,
+    editor_mode: Option<String>,
+    blocks_json: Option<String>,
+    editorjs_json: Option<String>,
+    lang: Option<String>,
+    translation_group: Option<String>,
+    featured_image: Option<String>,
+    comments_open: Option<String>,
+    /// Checked category boxes, in submission order; absent = empty.
+    category_checks: Vec<String>,
+}
+
+/// Manual Deserialize: serde_urlencoded + derive cannot represent a
+/// checkbox group. One checked box (`category_checks=News`) is a plain
+/// string, so a `Vec<String>` field 422s ("invalid type: string,
+/// expected a sequence"); several checked boxes are repeated fields,
+/// which derive rejects as a duplicate field unless the target consumes
+/// a sequence. Collect every `category_checks` occurrence here; all
+/// other fields behave as the derive did (required fields must be
+/// present, duplicates are an error, unknown fields are ignored).
+impl<'de> Deserialize<'de> for PostForm {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: serde::Deserializer<'de> {
+        struct PostFormVisitor;
+        impl<'de> serde::de::Visitor<'de> for PostFormVisitor {
+            type Value = PostForm;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a post form")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self, mut map: A) -> Result<PostForm, A::Error> {
+                let mut csrf: Option<String> = None;
+                let mut kind: Option<String> = None;
+                let mut title: Option<String> = None;
+                let mut slug: Option<String> = None;
+                let mut content: Option<String> = None;
+                let mut status: Option<String> = None;
+                let mut categories: Option<String> = None;
+                let mut tags: Option<String> = None;
+                let mut publish_at: Option<String> = None;
+                let mut meta: Option<String> = None;
+                let mut seo_title: Option<String> = None;
+                let mut seo_description: Option<String> = None;
+                let mut editor_mode: Option<String> = None;
+                let mut blocks_json: Option<String> = None;
+                let mut editorjs_json: Option<String> = None;
+                let mut lang: Option<String> = None;
+                let mut translation_group: Option<String> = None;
+                let mut featured_image: Option<String> = None;
+                let mut comments_open: Option<String> = None;
+                let mut category_checks: Vec<String> = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    macro_rules! set {
+                        ($field:ident) => {{
+                            if $field.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    stringify!($field)));
+                            }
+                            $field = Some(map.next_value()?);
+                        }};
+                    }
+                    match key.as_str() {
+                        "csrf" => set!(csrf),
+                        "kind" => set!(kind),
+                        "title" => set!(title),
+                        "slug" => set!(slug),
+                        "content" => set!(content),
+                        "status" => set!(status),
+                        "categories" => set!(categories),
+                        "tags" => set!(tags),
+                        "publish_at" => set!(publish_at),
+                        "meta" => set!(meta),
+                        "seo_title" => set!(seo_title),
+                        "seo_description" => set!(seo_description),
+                        "editor_mode" => set!(editor_mode),
+                        "blocks_json" => set!(blocks_json),
+                        "editorjs_json" => set!(editorjs_json),
+                        "lang" => set!(lang),
+                        "translation_group" => set!(translation_group),
+                        "featured_image" => set!(featured_image),
+                        "comments_open" => set!(comments_open),
+                        "category_checks" => {
+                            // Cap the group; assign_terms caps terms at 50.
+                            for v in map.next_value::<StringOrVec>()?.0 {
+                                if category_checks.len() < 200 {
+                                    category_checks.push(v);
+                                }
+                            }
+                        }
+                        _ => { let _ = map.next_value::<serde::de::IgnoredAny>()?; }
+                    }
+                }
+                let req = |v: Option<String>, name: &'static str|
+                    v.ok_or_else(|| serde::de::Error::missing_field(name));
+                Ok(PostForm {
+                    csrf: csrf.unwrap_or_default(),
+                    kind: req(kind, "kind")?,
+                    title: req(title, "title")?,
+                    slug: req(slug, "slug")?,
+                    content: req(content, "content")?,
+                    status: req(status, "status")?,
+                    categories: req(categories, "categories")?,
+                    tags: req(tags, "tags")?,
+                    publish_at, meta, seo_title, seo_description, editor_mode,
+                    blocks_json, editorjs_json, lang, translation_group,
+                    featured_image, comments_open, category_checks,
+                })
+            }
+        }
+        const FIELDS: &[&str] = &["csrf", "kind", "title", "slug", "content",
+            "status", "categories", "tags", "publish_at", "meta", "seo_title",
+            "seo_description", "editor_mode", "blocks_json", "editorjs_json",
+            "lang", "translation_group", "featured_image", "comments_open",
+            "category_checks"];
+        deserializer.deserialize_struct("PostForm", FIELDS, PostFormVisitor)
+    }
+}
+
+/// One `category_checks` occurrence: a plain string, or a sequence if a
+/// client sends `category_checks[]=…` bracket syntax.
+struct StringOrVec(Vec<String>);
+impl<'de> Deserialize<'de> for StringOrVec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: serde::Deserializer<'de> {
+        struct OneOrMany;
+        impl<'de> serde::de::Visitor<'de> for OneOrMany {
+            type Value = StringOrVec;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string or a sequence of strings")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<StringOrVec, E> {
+                Ok(StringOrVec(vec![v.to_string()]))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<StringOrVec, E> {
+                Ok(StringOrVec(vec![v]))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self, mut seq: A) -> Result<StringOrVec, A::Error> {
+                let mut out = Vec::new();
+                while let Some(v) = seq.next_element::<String>()? { out.push(v); }
+                Ok(StringOrVec(out))
+            }
+        }
+        deserializer.deserialize_any(OneOrMany)
+    }
 }
 fn clean_lang_group(f: &PostForm, existing: Option<&Post>) -> Result<(String, String), Response> {
     let lang = f.lang.as_deref().map(|v| v.trim().to_string())

@@ -101,7 +101,12 @@ async fn home(State(state): State<AppState>) -> Html<String> {
         context! { page_title => title, posts => posts }))
 }
 
-fn seo_value(state: &AppState, p: &Post) -> minijinja::Value {
+/// SEO context for a single post. `excerpt_content` must be the clean,
+/// pre-form-token content: deriving the meta description from tokenized
+/// content would put a RUSTYWPFORM…END token in <head>, and the
+/// post-render swap would then inject raw form HTML into the meta tag
+/// while leaving the body token literal.
+fn seo_value(state: &AppState, p: &Post, excerpt_content: &str) -> minijinja::Value {
     let (base, custom) = {
         let c = state.db();
         (db::site_url(&c), theme::load_customizer(&c))
@@ -110,7 +115,7 @@ fn seo_value(state: &AppState, p: &Post) -> minijinja::Value {
         format!("{} · {}", p.title, custom.title)
     } else { p.seo_title.clone() };
     let description = if p.seo_description.trim().is_empty() {
-        theme::excerpt(&p.content)
+        theme::excerpt(excerpt_content)
     } else { p.seo_description.clone() };
     context! {
         title => title,
@@ -152,8 +157,12 @@ fn render_single(state: &AppState, p: &Post, notice: Option<&str>) -> Response {
     let extra = plugin::page_render_extra(state, serde_json::json!({
         "post": {"id": p.id, "slug": p.slug, "title": post.title, "kind": p.kind}}));
     let form_token = auth::random_token();
+    // Excerpt/meta derive from this clean content, never from the
+    // tokenized version below (see seo_value).
+    let clean_content = db::sanitize_html(&filtered_content);
+    let excerpt = theme::excerpt(&clean_content);
     let (content, form_swaps) = tools::expand_form_embeds(
-        state, &db::sanitize_html(&filtered_content), &form_token);
+        state, &clean_content, &form_token);
     post.content = content;
     if !extra.is_empty() { post.content.push_str(&extra); }
     let p = &post;
@@ -175,17 +184,21 @@ fn render_single(state: &AppState, p: &Post, notice: Option<&str>) -> Response {
     let token = auth::random_token();
     let mut html = theme::render(state, &theme::candidates_single(&p.kind), context! {
         page_title => p.title.clone(),
-        post => theme::post_value(p),
+        post => theme::post_value_excerpt(p, Some(excerpt)),
         comments => comments,
         comment_csrf => token.clone(),
         notice => notice.unwrap_or(""),
-        seo => seo_value(state, p),
+        seo => seo_value(state, p, &clean_content),
         page_lang => p.lang.clone(),
         translations => translations,
         breadcrumbs => breadcrumbs_value(state, p),
     });
+    // Swap every occurrence: a theme may print post.content more than
+    // once, and no literal token may survive into the served page.
+    // (Excerpt/meta are built from pre-token content, so the only
+    // occurrences are in the body content itself.)
     for (token, form_html) in &form_swaps {
-        html = html.replacen(token, form_html, 1);
+        html = html.replace(token, form_html);
     }
     let mut r = Html(html).into_response();
     r.headers_mut().insert(header::SET_COOKIE,

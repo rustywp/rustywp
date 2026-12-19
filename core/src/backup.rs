@@ -210,10 +210,24 @@ fn validate(b: &Backup) -> Result<(), String> {
     Ok(())
 }
 
-/// Restore a backup zip. `keep_user_id`/`keep_session_hash` preserve the
-/// restoring admin. Returns (posts, media) counts.
+pub struct RestoreOutcome {
+    pub posts: usize,
+    pub media: usize,
+    /// Username the operator can log in with after the restore.
+    pub admin_username: String,
+    /// Set only when no existing admin could be preserved and a new
+    /// admin was created: its one-time password (shown once).
+    pub created_password: Option<String>,
+}
+
+/// Restore a backup zip. `keep_user_id`/`keep_session` preserve the
+/// restoring admin — even when the backup (e.g. a WP2Rust converter
+/// bundle, whose user hashes are random placeholders) contains a
+/// different user under the same id or username. If there is no
+/// existing admin to preserve, one is created with a random one-time
+/// password, printed to the console and returned for the success page.
 pub fn restore(state: &AppState, bytes: &[u8], keep_user_id: i64,
-               keep_session: Option<(String, String, String)>) -> Result<(usize, usize), String> {
+               keep_session: Option<(String, String, String)>) -> Result<RestoreOutcome, String> {
     if bytes.len() > MAX_BACKUP_BYTES {
         return Err("Backup zip is over 50 MB.".into());
     }
@@ -286,11 +300,11 @@ pub fn restore(state: &AppState, bytes: &[u8], keep_user_id: i64,
         Err(e) => { std::fs::remove_dir_all(&staging).ok(); return Err(e); }
     };
     // Swap DB content in one FK-checked transaction.
-    let db_result = restore_db(state, &backup, keep_user_id, keep_session);
-    if let Err(e) = db_result {
-        std::fs::remove_dir_all(&staging).ok();
-        return Err(e);
-    }
+    let (admin_username, created_password) =
+        match restore_db(state, &backup, keep_user_id, keep_session) {
+            Ok(v) => v,
+            Err(e) => { std::fs::remove_dir_all(&staging).ok(); return Err(e); }
+        };
     // DB committed: swap media files (remove old uploads, move staged in).
     if let Ok(entries) = std::fs::read_dir(&state.uploads) {
         for e in entries.flatten() {
@@ -304,11 +318,19 @@ pub fn restore(state: &AppState, bytes: &[u8], keep_user_id: i64,
         std::fs::rename(staging.join(name), state.uploads.join(name)).ok();
     }
     std::fs::remove_dir_all(&staging).ok();
-    Ok((backup.posts.len(), staged.len()))
+    if let Some(pw) = &created_password {
+        println!("\n🦀 Restore created an admin account (no existing admin to preserve).");
+        println!("   Username: {admin_username}");
+        println!("   One-time password: {pw}");
+        println!("   Log in and change it now — it is shown only once.\n");
+    }
+    Ok(RestoreOutcome { posts: backup.posts.len(), media: staged.len(),
+                        admin_username, created_password })
 }
 
 fn restore_db(state: &AppState, b: &Backup, keep_user_id: i64,
-              keep_session: Option<(String, String, String)>) -> Result<(), String> {
+              keep_session: Option<(String, String, String)>)
+    -> Result<(String, Option<String>), String> {
     let c = state.db();
     // Snapshot the restoring admin so we can re-add them if the backup
     // does not contain their account.
@@ -319,7 +341,7 @@ fn restore_db(state: &AppState, b: &Backup, keep_user_id: i64,
                          password_hash: r.get(3)?, role: r.get(4)? })).ok();
     c.execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE")
         .map_err(|e| e.to_string())?;
-    let inner = (|| -> Result<(), String> {
+    let inner = (|| -> Result<(String, Option<String>), String> {
         for table in ["form_submissions", "forms", "redirects", "comments",
                       "menu_items", "menus", "media", "post_meta", "post_tags",
                       "post_categories", "tags", "categories", "import_map",
@@ -334,27 +356,58 @@ fn restore_db(state: &AppState, b: &Backup, keep_user_id: i64,
         for (k, v) in &b.settings {
             ins("INSERT INTO settings(key,value) VALUES(?1,?2)", &[k, v])?;
         }
-        let mut keeper_restored = false;
         for u in &b.users {
             ins("INSERT INTO users(id,username,email,password_hash,role) VALUES(?1,?2,?3,?4,?5)",
                 &[&u.id, &u.username, &u.email, &u.password_hash, &u.role])?;
-            if u.id == keep_user_id { keeper_restored = true; }
         }
-        if !keeper_restored {
-            if let Some(k) = &keeper {
-                // Username may collide with a backup user under another id;
-                // then suffix it rather than locking the operator out.
-                let mut username = k.username.clone();
-                if b.users.iter().any(|u| u.username == username) {
-                    username = format!("{username}-restored");
-                }
-                ins("INSERT INTO users(id,username,email,password_hash,role) VALUES(?1,?2,?3,?4,'admin')",
-                    &[&k.id, &username, &k.email, &k.password_hash])?;
+        // Guarantee a login the operator actually knows. A converter
+        // bundle carries random placeholder hashes, and its first user
+        // often shares id 1 with the fresh-install admin — matching on
+        // id alone would silently replace the operator's password.
+        let taken: std::collections::HashSet<&str> =
+            b.users.iter().map(|u| u.username.as_str()).collect();
+        let unique_name = |base: &str| -> String {
+            if !taken.contains(base) { return base.to_string(); }
+            for n in 1.. {
+                let cand = if n == 1 { format!("{base}-restored") }
+                           else { format!("{base}-restored{n}") };
+                if !taken.contains(cand.as_str()) { return cand; }
             }
-        }
+            unreachable!()
+        };
+        let next_id = b.users.iter().map(|u| u.id).max().unwrap_or(0) + 1;
+        let (session_user_id, admin_username, created_password) = match &keeper {
+            Some(k) if b.users.iter().any(|u| u.id == k.id && u.username == k.username) => {
+                // Same account in the backup: keep the operator's own
+                // credentials/role, not the backup's hash.
+                ins("UPDATE users SET email=?1,password_hash=?2,role='admin' WHERE id=?3",
+                    &[&k.email, &k.password_hash, &k.id])?;
+                (k.id, k.username.clone(), None)
+            }
+            Some(k) => {
+                // Backup user(s) collide on id and/or username: keep
+                // them (content authorship stays intact) and re-add the
+                // operator alongside, suffixing the username if needed.
+                let id = if b.users.iter().any(|u| u.id == k.id) { next_id } else { k.id };
+                let username = unique_name(&k.username);
+                ins("INSERT INTO users(id,username,email,password_hash,role) VALUES(?1,?2,?3,?4,'admin')",
+                    &[&id, &username, &k.email, &k.password_hash])?;
+                (id, username, None)
+            }
+            None => {
+                // Nobody to preserve (e.g. CLI restore into a DB with no
+                // admin): create one with a random one-time password.
+                let username = unique_name("admin");
+                let password = crate::auth::generate_password();
+                let hash = crate::auth::hash_password(&password)?;
+                ins("INSERT INTO users(id,username,email,password_hash,role) VALUES(?1,?2,'',?3,'admin')",
+                    &[&next_id, &username, &hash])?;
+                (next_id, username, Some(password))
+            }
+        };
         if let Some((token_hash, csrf, expires)) = &keep_session {
             ins("INSERT INTO sessions(token,user_id,csrf,expires_at) VALUES(?1,?2,?3,?4)",
-                &[token_hash, &keep_user_id, csrf, expires])?;
+                &[token_hash, &session_user_id, csrf, expires])?;
         }
         for t in &b.post_types {
             ins("INSERT INTO post_types(id,slug,label) VALUES(?1,?2,?3)",
@@ -429,11 +482,12 @@ fn restore_db(state: &AppState, b: &Backup, keep_user_id: i64,
         if violations > 0 {
             return Err("Backup failed integrity check (dangling references).".into());
         }
-        Ok(())
+        Ok((admin_username, created_password))
     })();
     match inner {
-        Ok(()) => {
-            c.execute_batch("COMMIT; PRAGMA foreign_keys=ON").map_err(|e| e.to_string())
+        Ok(v) => {
+            c.execute_batch("COMMIT; PRAGMA foreign_keys=ON").map_err(|e| e.to_string())?;
+            Ok(v)
         }
         Err(e) => {
             c.execute_batch("ROLLBACK; PRAGMA foreign_keys=ON").ok();
