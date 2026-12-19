@@ -37,7 +37,10 @@ rustywp backup restore site.zip --force
 ```
 
 All commands accept `--json`. Restore refuses without `--force`.
-Backup zips contain password hashes — keep them secret.
+Backup zips contain password hashes — keep them secret. Restore always
+preserves the existing admin login (converter bundles carry placeholder
+hashes, never your password); if no admin exists yet, restore creates one
+and prints a one-time password.
 
 ## Content commands (chunk 9)
 

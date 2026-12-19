@@ -3350,8 +3350,10 @@ async fn backup_export_restore_roundtrip() {
         db::set_setting(&c, "site_title", "Changed");
     }
     std::fs::remove_file(a.uploads.join("pic.png")).unwrap();
-    let (posts, media) = backup::restore(&a.state, &zip, ADMIN, None).unwrap();
-    assert_eq!((posts, media), (6, 1));
+    let out = backup::restore(&a.state, &zip, ADMIN, None).unwrap();
+    assert_eq!((out.posts, out.media), (6, 1));
+    assert_eq!(out.admin_username, "admin");
+    assert!(out.created_password.is_none());
     assert_eq!(get(&a, "/hello", None).await.0, StatusCode::OK);
     assert_eq!(get(&a, "/junk", None).await.0, StatusCode::NOT_FOUND);
     assert!(a.uploads.join("pic.png").exists(), "media file restored");
@@ -3411,6 +3413,56 @@ async fn backup_restore_rejects_attacks_and_preserves_admin() {
     assert_eq!(st, StatusCode::OK);
     assert!(h[header::CONTENT_DISPOSITION].to_str().unwrap().contains("rustywp-backup-"));
 }
+
+#[tokio::test]
+async fn backup_restore_converter_bundle_never_locks_out_admin() {
+    // WP2Rust bundle shape: WP user id 1 with a random placeholder hash.
+    // Fresh-install admin is also id 1 — restore must preserve the
+    // operator's login, not adopt the placeholder hash.
+    let a = app();
+    let (cookie, _csrf) = session(&a, ADMIN);
+    let keep = { let c = a.state.db();
+        let mut h = HeaderMap::new();
+        h.insert(header::COOKIE, cookie.parse().unwrap());
+        auth::session_row(&c, &h) };
+    let bundle = make_zip(&[("backup.json",
+        br#"{"version":1,"settings":[["site_title","Converted"]],
+             "users":[{"id":1,"username":"wpadmin","email":"wp@example.com",
+                       "password_hash":"$argon2id$placeholder-unknown","role":"admin"}],
+             "posts":[{"id":10,"slug":"converted","title":"Converted","content":"<p>x</p>",
+                        "kind":"post","status":"publish","author_id":1,"publish_at":null}]}"#)]);
+    let out = backup::restore(&a.state, &bundle, ADMIN, keep).unwrap();
+    assert_eq!(out.admin_username, "admin");
+    assert!(out.created_password.is_none());
+    assert_eq!(get(&a, "/admin", Some(&cookie)).await.0, StatusCode::OK,
+               "session survives converter restore");
+    // The real test: log in again with the pre-restore password.
+    { let c = a.state.db();
+      assert!(auth::login(&c, "admin", "password123").is_some(),
+              "operator password still works"); }
+    assert_eq!(db_count(&a, "SELECT COUNT(*) FROM users WHERE username='wpadmin'"), 1,
+               "converted author kept for authorship");
+}
+
+#[tokio::test]
+async fn backup_restore_without_existing_admin_creates_one() {
+    // No operator to preserve (keep id 0): a new admin with a random
+    // one-time password is created and returned for the success page.
+    let a = app();
+    let bundle = make_zip(&[("backup.json",
+        br#"{"version":1,
+             "users":[{"id":1,"username":"admin","email":"wp@example.com",
+                       "password_hash":"$argon2id$placeholder-unknown","role":"admin"}],
+             "posts":[{"id":10,"slug":"converted","title":"Converted","content":"<p>x</p>",
+                        "kind":"post","status":"publish","author_id":1,"publish_at":null}]}"#)]);
+    let out = backup::restore(&a.state, &bundle, 0, None).unwrap();
+    let pw = out.created_password.expect("one-time password returned");
+    assert_eq!(out.admin_username, "admin-restored", "username collision suffixed");
+    { let c = a.state.db();
+      assert!(auth::login(&c, &out.admin_username, &pw).is_some(),
+              "created admin can log in"); }
+}
+
 
 fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     use std::io::Write;
@@ -5325,4 +5377,113 @@ fn third_party_licences_present() {
         let path = format!("{}/vendor/editorjs/{f}", env!("CARGO_MANIFEST_DIR"));
         assert!(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1000, "{f}");
     }
+}
+
+// ---------------- P0 regressions: category checkboxes + form embed meta ----------------
+#[tokio::test]
+async fn category_checkbox_single_and_repeated_save_create_and_edit() {
+    let a = app();
+    let (cookie, csrf) = session(&a, ADMIN);
+    // One checked box: browsers send a single category_checks field, which
+    // serde_urlencoded presents as a string, not a sequence (was 422).
+    let body = form(&[("csrf", &csrf), ("kind", "post"), ("title", "One Cat"),
+        ("slug", "one-cat"), ("content", "<p>x</p>"), ("status", "publish"),
+        ("categories", ""), ("tags", ""), ("category_checks", "News")]);
+    let (st, _, resp) = post_form(&a, "/admin/posts/new", Some(&cookie), body).await;
+    assert_eq!(st, StatusCode::SEE_OTHER, "single category checkbox save: {resp}");
+    let one = db::list_posts(&a.state.db(), false).into_iter()
+        .find(|p| p.slug == "one-cat").expect("one-cat created");
+    assert_eq!(one.categories, vec!["News".to_string()]);
+    // Two checked boxes: repeated fields.
+    let body = form(&[("csrf", &csrf), ("kind", "post"), ("title", "Two Cats"),
+        ("slug", "two-cats"), ("content", "<p>x</p>"), ("status", "publish"),
+        ("categories", ""), ("tags", ""),
+        ("category_checks", "News"), ("category_checks", "Guides")]);
+    let (st, _, resp) = post_form(&a, "/admin/posts/new", Some(&cookie), body).await;
+    assert_eq!(st, StatusCode::SEE_OTHER, "two category checkboxes save: {resp}");
+    let two = db::list_posts(&a.state.db(), false).into_iter()
+        .find(|p| p.slug == "two-cats").expect("two-cats created");
+    assert_eq!(two.categories, vec!["Guides".to_string(), "News".to_string()]);
+    // Edit: shrink two categories back to a single checked box.
+    let body = form(&[("csrf", &csrf), ("kind", "post"), ("title", "Two Cats"),
+        ("slug", "two-cats"), ("content", "<p>y</p>"), ("status", "publish"),
+        ("categories", ""), ("tags", ""), ("category_checks", "Guides")]);
+    let (st, _, resp) = post_form(&a, &format!("/admin/posts/{}/edit", two.id),
+        Some(&cookie), body).await;
+    assert_eq!(st, StatusCode::SEE_OTHER, "edit to single category: {resp}");
+    assert_eq!(db::get_post(&a.state.db(), two.id).unwrap().categories,
+               vec!["Guides".to_string()]);
+    // Edit: grow back to two repeated fields, plus a typed extra category.
+    let body = form(&[("csrf", &csrf), ("kind", "post"), ("title", "Two Cats"),
+        ("slug", "two-cats"), ("content", "<p>y</p>"), ("status", "publish"),
+        ("categories", "Design"), ("tags", ""),
+        ("category_checks", "News"), ("category_checks", "Guides")]);
+    let (st, _, resp) = post_form(&a, &format!("/admin/posts/{}/edit", two.id),
+        Some(&cookie), body).await;
+    assert_eq!(st, StatusCode::SEE_OTHER, "edit to two categories: {resp}");
+    assert_eq!(db::get_post(&a.state.db(), two.id).unwrap().categories,
+               vec!["Design".to_string(), "Guides".to_string(), "News".to_string()]);
+}
+
+#[tokio::test]
+async fn form_embed_renders_in_body_not_meta_description() {
+    let a = app();
+    let (cookie, csrf) = make_contact_form(&a).await;
+    let body = form(&[("csrf", &csrf), ("kind", "post"), ("title", "Embed Post"),
+        ("slug", "embed-post"),
+        ("content", "<p>Write us today for help.</p>[form contact]<p>After the form.</p>"),
+        ("status", "publish"), ("categories", ""), ("tags", "")]);
+    assert_eq!(post_form(&a, "/admin/posts/new", Some(&cookie), body).await.0,
+               StatusCode::SEE_OTHER);
+    let (st, _, page) = get(&a, "/embed-post", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!page.contains("RUSTYWPFORM"), "no literal form token anywhere: {page}");
+    assert!(!page.contains("[form contact]"), "embed expanded");
+    let (head, body_html) = page.split_once("</head>").expect("head/body split");
+    // Meta description is the plain-text excerpt: no form HTML, no token.
+    assert!(head.contains(r#"<meta name="description" content="Write us today for help. After the form.">"#),
+            "clean meta description in head: {head}");
+    assert!(!head.contains("<form") && !head.contains("/forms/contact/submit"),
+            "form HTML must not leak into <head>: {head}");
+    // The real form renders once, in the body.
+    assert_eq!(page.matches(r#"action="/forms/contact/submit""#).count(), 1,
+               "exactly one rendered form");
+    assert!(body_html.contains(r#"action="/forms/contact/submit""#)
+            && body_html.contains("Your name"),
+            "form renders in body");
+    // List-card excerpt (home) is likewise free of token/embed markup.
+    let (_, _, home) = get(&a, "/", None).await;
+    assert!(!home.contains("RUSTYWPFORM") && !home.contains("[form contact]"),
+            "home excerpt clean");
+    // Explicit SEO description with quotes/HTML stays escaped in meta.
+    let body = form(&[("csrf", &csrf), ("kind", "page"), ("title", "Seo Page"),
+        ("slug", "seo-page"), ("content", "<p>Body</p>[form contact]"),
+        ("status", "publish"), ("categories", ""), ("tags", ""),
+        ("seo_description", "Say \"hi\" <b>now</b> & go")]);
+    assert_eq!(post_form(&a, "/admin/posts/new", Some(&cookie), body).await.0,
+               StatusCode::SEE_OTHER);
+    let (_, _, page) = get(&a, "/seo-page", None).await;
+    assert!(!page.contains("RUSTYWPFORM"), "no literal token (seo page)");
+    let (head, _) = page.split_once("</head>").expect("head/body split");
+    assert!(!head.contains("<b>now</b>") && !head.contains("<form"),
+            "seo description escaped in head: {head}");
+    assert!(head.contains("&lt;b&gt;now"), "escaped seo text: {head}");
+}
+
+#[test]
+fn excerpt_strips_form_embeds_tokens_and_form_html() {
+    use crate::theme::excerpt;
+    assert_eq!(excerpt("<p>Hi</p>[form contact]<p>there</p>"), "Hi there");
+    assert_eq!(excerpt("<p>Hi</p>RUSTYWPFORM0123456789abcdefEND<p>there</p>"),
+               "Hi there");
+    assert_eq!(excerpt("<p>Hi</p><form action=\"/forms/contact/submit\">\
+                        <label>Your name</label><button>Send</button></form>\
+                        <p>there</p>"),
+               "Hi there");
+    assert_eq!(excerpt("<p>Hi</p><FORM><label>X</label></FORM><p>there</p>"),
+               "Hi there");
+    assert_eq!(excerpt("<p>Hi</p><form><label>unclosed"), "Hi");
+    // Not a token / not a form tag: ordinary text survives.
+    assert_eq!(excerpt("<p>RUSTYWPFORM rocks</p>"), "RUSTYWPFORM rocks");
+    assert_eq!(excerpt("<p>a</p><formal>b</formal>"), "a b");
 }

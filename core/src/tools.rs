@@ -1124,13 +1124,20 @@ pub async fn backup_restore(State(state): State<AppState>, headers: HeaderMap,
     };
     let keep_session = { let c = state.db(); auth::session_row(&c, &headers) };
     match backup::restore(&state, &data, s.user.id, keep_session) {
-        Ok((posts, media)) => layout("Restore complete", Some(&s.user), &s.csrf, &format!(
-            r#"<h1>Restore complete 🦀</h1><div class="card">
-               <p>{posts} posts/pages/entries and {media} media files restored.
-               Your login was preserved.</p>
-               <p><a class="btn" href="/admin">Dashboard</a>
-                  <a class="btn ghost" href="/" target="_blank">View site ↗</a></p></div>"#))
-            .into_response(),
+        Ok(out) => {
+            let login_note = match &out.created_password {
+                Some(pw) => format!(
+                    "<p><strong>New admin created.</strong> Log in as <b>{}</b>                      with this one-time password, then change it — shown only once:</p>                     <p><code>{pw}</code></p>", out.admin_username),
+                None => format!("<p>Your login was preserved — sign in as <b>{}</b>                                  with your existing password.</p>", out.admin_username),
+            };
+            layout("Restore complete", Some(&s.user), &s.csrf, &format!(
+                r#"<h1>Restore complete 🦀</h1><div class="card">
+                   <p>{} posts/pages/entries and {} media files restored.</p>
+                   {login_note}
+                   <p><a class="btn" href="/admin">Dashboard</a>
+                      <a class="btn ghost" href="/" target="_blank">View site ↗</a></p></div>"#,
+                out.posts, out.media)).into_response()
+        }
         Err(msg) => forbidden(&format!("Restore rejected, nothing changed: {msg}")),
     }
 }

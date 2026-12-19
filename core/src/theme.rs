@@ -411,23 +411,82 @@ pub fn load_customizer(c: &rusqlite::Connection) -> Customizer {
 }
 
 // ---------- template context values ----------
-/// Plain-text snippet of post HTML (tags stripped), escaped by autoescape.
-pub fn excerpt(content: &str) -> String {
-    // Form embeds are interactive, not excerpt text.
-    let mut cleaned = String::with_capacity(content.len());
+/// Remove form embeds from text destined for excerpts/meta descriptions:
+/// `[form slug]` shortcodes, the inert `RUSTYWPFORM<hex>END` render tokens
+/// (defence in depth — tokenized content must never reach an excerpt, or
+/// the post-render token swap would inject form HTML into <head>), and
+/// any literal `<form>…</form>` markup with its labels.
+fn strip_form_embeds(content: &str) -> String {
+    // [form slug] shortcodes.
+    let mut out = String::with_capacity(content.len());
     let mut rest = content;
     loop {
         match rest.find("[form ") {
             Some(start) => {
-                cleaned.push_str(&rest[..start]);
+                out.push_str(&rest[..start]);
                 match rest[start..].find(']') {
                     Some(end) => rest = &rest[start + end + 1..],
-                    None => { cleaned.push_str(&rest[start..]); break; }
+                    None => { out.push_str(&rest[start..]); break; }
+                }
+            }
+            None => { out.push_str(rest); break; }
+        }
+    }
+    // RUSTYWPFORM<16 hex>END render tokens.
+    let mut cleaned = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    loop {
+        match rest.find("RUSTYWPFORM") {
+            Some(start) => {
+                let tail = &rest[start + "RUSTYWPFORM".len()..];
+                let bytes = tail.as_bytes();
+                let is_token = bytes.len() >= 19
+                    && bytes[..16].iter().all(|b| b.is_ascii_hexdigit())
+                    && &bytes[16..19] == b"END";
+                cleaned.push_str(&rest[..start]);
+                if is_token {
+                    rest = &tail[19..];
+                } else {
+                    cleaned.push_str("RUSTYWPFORM");
+                    rest = tail;
                 }
             }
             None => { cleaned.push_str(rest); break; }
         }
     }
+    // Literal <form>…</form> blocks (labels/buttons are not excerpt text).
+    let lower = cleaned.to_ascii_lowercase();
+    let mut out = String::with_capacity(cleaned.len());
+    let mut rest = cleaned.as_str();
+    let mut rest_lower = lower.as_str();
+    loop {
+        match rest_lower.find("<form") {
+            Some(start)
+                if rest_lower[start + 5..].chars().next()
+                    .is_some_and(|c| matches!(c, '>' | '/' | ' ' | '\t' | '\n' | '\r')) =>
+            {
+                out.push_str(&rest[..start]);
+                match rest_lower[start..].find("</form") {
+                    Some(end) => {
+                        let after = start + end;
+                        let skip = rest_lower[after..].find('>')
+                            .map(|g| after + g + 1).unwrap_or(rest.len());
+                        rest = &rest[skip..];
+                        rest_lower = &rest_lower[skip..];
+                    }
+                    None => break, // unclosed form: drop the rest
+                }
+            }
+            _ => { out.push_str(rest); break; }
+        }
+    }
+    out
+}
+
+/// Plain-text snippet of post HTML (tags stripped), escaped by autoescape.
+/// Form embeds are interactive, not excerpt text, and are stripped first.
+pub fn excerpt(content: &str) -> String {
+    let cleaned = strip_form_embeds(content);
     let content = &cleaned;
     let mut out = String::new();
     let mut in_tag = false;
