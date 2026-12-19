@@ -6,6 +6,18 @@ All notable changes to RustyWP. Format loosely follows
 
 Install or update: `curl -fsSL https://rustywp.com/install.sh | sh`
 
+## Unreleased
+
+- Admin sidebar logo reads as one word, **RustyWP** (flex gap no longer
+  splits it).
+- Built-in theme marquee strip runs full width, edge to edge, like
+  rustywp.com.
+
+## v0.18.0 — 2026-12-19
+
+- Restore fix: restoring a backup no longer locks the admin out.
+  Verified end to end on the downloaded release (227 tests).
+
 ## v0.17.0 — 2026-12-19
 
 - Fresh install now seeds 6 sample posts with covers, an About page,
