@@ -187,19 +187,20 @@ pub struct AssetPair {
 /// Release asset name for an OS/arch pair, matching `install.sh` and
 /// `.github/workflows/release.yml`. `std::env::consts::{OS, ARCH}`
 /// spellings plus the `uname` aliases are accepted; anything else
-/// (Windows, 32-bit, …) has no prebuilt binary and returns `None`.
+/// (32-bit, Windows ARM, …) has no prebuilt binary and returns
+/// `None`. Windows ships x86_64 only, with the `.exe` suffix.
 pub fn platform_asset_name(os: &str, arch: &str) -> Option<String> {
-    let os = match os {
-        "linux" => "linux",
-        "macos" | "darwin" => "macos",
-        _ => return None,
-    };
     let arch = match arch {
         "x86_64" | "amd64" => "x86_64",
         "aarch64" | "arm64" => "aarch64",
         _ => return None,
     };
-    Some(format!("rustywp-{os}-{arch}"))
+    match os {
+        "linux" => Some(format!("rustywp-linux-{arch}")),
+        "macos" | "darwin" => Some(format!("rustywp-macos-{arch}")),
+        "windows" if arch == "x86_64" => Some("rustywp-windows-x86_64.exe".to_string()),
+        _ => None,
+    }
 }
 
 /// Asset name for the platform this binary was built for.
@@ -395,6 +396,7 @@ pub fn looks_like_executable(bytes: &[u8], os: &str) -> bool {
                     | b"\xcf\xfa\xed\xfe" | b"\xca\xfe\xba\xbe" | b"\xbe\xba\xfe\xca"
             )
         ),
+        "windows" => bytes.starts_with(b"MZ"),
         _ => false,
     }
 }
@@ -580,24 +582,44 @@ pub fn install_binary(
     }
     // Keep the old binary for rollback before touching anything.
     let backup = backup_path(&exe, current_version);
-    if std::fs::hard_link(&exe, &backup).is_err() {
-        if let Err(e) = std::fs::copy(&exe, &backup) {
+    #[cfg(windows)]
+    {
+        // Windows locks a running .exe against overwrite, but allows
+        // renaming it. Move the old binary to the backup path first,
+        // then move the new one into place; roll back on failure.
+        if let Err(e) = std::fs::rename(&exe, &backup) {
+            cleanup(&tmp_path);
+            return Err(install_failed(e, NOT_WRITABLE));
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &exe) {
+            let _ = std::fs::rename(&backup, &exe);
+            cleanup(&tmp_path);
+            return Err(install_failed(e, NOT_WRITABLE));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if std::fs::hard_link(&exe, &backup).is_err() {
+            if let Err(e) = std::fs::copy(&exe, &backup) {
+                cleanup(&tmp_path);
+                cleanup(&backup);
+                return Err(install_failed(e, NOT_WRITABLE));
+            }
+        }
+        // The atomic swap. On failure the old binary is still in place.
+        if let Err(e) = std::fs::rename(&tmp_path, &exe) {
             cleanup(&tmp_path);
             cleanup(&backup);
             return Err(install_failed(e, NOT_WRITABLE));
         }
-    }
-    // The atomic swap. On failure the old binary is still in place.
-    if let Err(e) = std::fs::rename(&tmp_path, &exe) {
-        cleanup(&tmp_path);
-        cleanup(&backup);
-        return Err(install_failed(e, NOT_WRITABLE));
     }
     // Verify what actually landed; roll back from the backup if not.
     let landed_ok = std::fs::read(&exe)
         .map(|bytes| verify_checksum(&bytes, expected_sha256))
         .unwrap_or(false);
     if !landed_ok {
+        #[cfg(windows)]
+        let _ = std::fs::remove_file(&exe);
         let rolled_back = std::fs::rename(&backup, &exe).is_ok();
         return Err(install_failed(
             format!("installed binary failed verification; rollback ok={rolled_back}"),
@@ -1277,8 +1299,9 @@ mod tests {
         // uname aliases from install.sh.
         assert_eq!(platform_asset_name("darwin", "arm64").unwrap(), "rustywp-macos-aarch64");
         assert_eq!(platform_asset_name("linux", "amd64").unwrap(), "rustywp-linux-x86_64");
+        assert_eq!(platform_asset_name("windows", "x86_64").unwrap(), "rustywp-windows-x86_64.exe");
         for (os, arch) in [
-            ("windows", "x86_64"),
+            ("windows", "aarch64"),
             ("linux", "arm"),
             ("linux", "x86"),
             ("freebsd", "x86_64"),

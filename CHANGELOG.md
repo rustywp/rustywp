@@ -6,6 +6,11 @@ All notable changes to RustyWP. Format loosely follows
 
 Install or update: `curl -fsSL https://rustywp.com/install.sh | sh`
 
+## v0.20.0 — 2026-12-20
+
+- Windows support: prebuilt `rustywp-windows-x86_64.exe` in releases,
+  one-click self-update on Windows, Windows install docs.
+
 ## v0.19.0 — 2026-12-20
 
 - One-click self-update in Admin → Updates: current vs latest GitHub

@@ -26,6 +26,25 @@ rustywp            # serves http://127.0.0.1:8080
 The server runs in that terminal window; closing it (or Ctrl+C) stops
 the site.
 
+## Windows
+
+Download `rustywp-windows-x86_64.exe` from the
+[latest release](https://github.com/rustywp/rustywp/releases/latest),
+put it in a folder of its own, and run it from PowerShell or Command
+Prompt in that folder:
+
+```powershell
+.\rustywp-windows-x86_64.exe   # serves http://127.0.0.1:8080
+```
+
+Then open http://127.0.0.1:8080/admin (first login: `admin` + the
+one-time password printed in the terminal). Windows SmartScreen may
+warn about an unsigned binary — choose "More info" → "Run anyway" if
+you downloaded it from the official release page. The database and
+uploads are created next to where you run it, so keep it in its own
+folder. Ctrl+C stops the server. One-click update in Admin → Updates
+works on Windows too (restart the .exe after updating).
+
 ## Option 2 — build from source (works today)
 
 Needs a Rust toolchain ([rustup.rs](https://rustup.rs)):
