@@ -244,7 +244,7 @@ pub fn slugify(s: &str) -> String {
 
 /// Make `base` unique in posts.slug by appending -2, -3, ... (excluding `exclude_id`).
 /// Slugs that would shadow real routes (/{slug} is the catch-all).
-const RESERVED_SLUGS: &[&str] = &["admin","up","uploads","wp-json","admin.js","favicon.ico",
+const RESERVED_SLUGS: &[&str] = &["admin","up","uploads","wp-json","admin.js","favicon.ico","favicon.png",
     "search","type","menus","comments","types","login","logout","api","feed",
     "category","tag","categories","tags","media","users","settings","posts","pages","robots.txt","sitemap.xml",
     "themes","customizer","theme-assets","plugins","forms","redirects","import","backup","sitemap","robots","mcp","api-keys","registry","updates","profile","forgot-password","reset-password"];

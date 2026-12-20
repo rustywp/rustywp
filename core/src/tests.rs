@@ -4102,6 +4102,57 @@ async fn mcp_update_and_publish_own_draft_rules() {
     assert_eq!(v["result"]["isError"], true);
 }
 
+#[tokio::test]
+async fn favicon_served_at_root_and_linked_everywhere() {
+    let a = app();
+    // Raw bytes (the `call` helper lossy-decodes): /favicon.ico is a
+    // real multi-size ICO, /favicon.png a real PNG, both embedded.
+    for (uri, mime, magic, embedded) in [
+        ("/favicon.ico", "image/x-icon", &b"\x00\x00\x01\x00"[..], crate::theme::FAVICON_ICO),
+        ("/favicon.png", "image/png", &b"\x89PNG\r\n\x1a\n"[..], crate::theme::FAVICON_PNG),
+    ] {
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let res = a.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{uri}");
+        let h = res.headers().clone();
+        assert_eq!(h[header::CONTENT_TYPE].to_str().unwrap(), mime, "{uri}");
+        let cc = h[header::CACHE_CONTROL].to_str().unwrap();
+        assert!(cc.contains("public") && cc.contains("max-age=3600"), "{uri} cc: {cc}");
+        let etag = h[header::ETAG].to_str().unwrap().to_string();
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        assert!(bytes.starts_with(magic), "{uri} magic bytes");
+        assert_eq!(&bytes[..], embedded, "{uri} serves the embedded bytes");
+        // Conditional request -> 304 via the http_cache middleware.
+        let req = Request::builder().uri(uri)
+            .header(header::IF_NONE_MATCH, &etag).body(Body::empty()).unwrap();
+        assert_eq!(a.router.clone().oneshot(req).await.unwrap().status(),
+                   StatusCode::NOT_MODIFIED, "{uri} etag 304");
+    }
+    // Same embedded files via the built-in theme asset route.
+    for (uri, mime) in [("/theme-assets/assets/favicon.ico", "image/x-icon"),
+                        ("/theme-assets/assets/favicon.png", "image/png")] {
+        let (st, h, _) = get(&a, uri, None).await;
+        assert_eq!(st, StatusCode::OK, "{uri}");
+        assert_eq!(h[header::CONTENT_TYPE].to_str().unwrap(), mime, "{uri}");
+    }
+    // <link rel="icon"> in the built-in theme head, admin and login.
+    let links = ["<link rel=\"icon\" href=\"/favicon.ico\"",
+                 "<link rel=\"icon\" type=\"image/png\" sizes=\"180x180\" href=\"/favicon.png\">",
+                 "<link rel=\"apple-touch-icon\" href=\"/favicon.png\">"];
+    let home = get(&a, "/", None).await.2;
+    for link in links { assert!(home.contains(link), "home head missing {link}"); }
+    let (st, _, login) = get(&a, "/admin/login", None).await;
+    assert_eq!(st, StatusCode::OK);
+    for link in links { assert!(login.contains(link), "login head missing {link}"); }
+    let (cookie, _) = session(&a, ADMIN);
+    let (st, _, admin) = get(&a, "/admin", Some(&cookie)).await;
+    assert_eq!(st, StatusCode::OK);
+    for link in links { assert!(admin.contains(link), "admin head missing {link}"); }
+    // A post can never shadow the favicon routes.
+    assert!(db::is_reserved_slug("favicon.ico"));
+    assert!(db::is_reserved_slug("favicon.png"));
+}
+
 // ---------------- chunk 8: pool, caching, compression ----------------
 #[tokio::test]
 async fn http_cache_etag_304_and_no_admin_caching() {
@@ -5033,8 +5084,9 @@ async fn mail_queue_and_form_notification() {
     // Updates helpers.
     assert!(crate::updates::is_newer("v0.12.0", "0.11.0"));
     assert!(!crate::updates::is_newer("0.11.0", "0.11.0"));
-    assert!(crate::updates::parse_github_release(
-        r#"{"tag_name":"v9.9.9","html_url":"https://github.com/x"}"#).is_some());
+    assert!(crate::updates::parse_release_info(
+        r#"{"tag_name":"v9.9.9","html_url":"https://github.com/rustywp/rustywp/releases/tag/v9.9.9"}"#,
+        "linux", "x86_64").is_some());
 }
 
 // ---------------- chunk 12: P0 QA fixes ----------------
@@ -5486,4 +5538,36 @@ fn excerpt_strips_form_embeds_tokens_and_form_html() {
     // Not a token / not a form tag: ordinary text survives.
     assert_eq!(excerpt("<p>RUSTYWPFORM rocks</p>"), "RUSTYWPFORM rocks");
     assert_eq!(excerpt("<p>a</p><formal>b</formal>"), "a b");
+}
+
+#[tokio::test]
+async fn self_update_apply_requires_admin_and_csrf() {
+    let a = app();
+    // Unauthenticated: bounced to login, nothing runs.
+    let (st, _, _) = post_form(&a, "/admin/updates/apply", None,
+                               form(&[("csrf", "x")])).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    // Author with a valid CSRF token: still forbidden (admin only).
+    let (cookie, csrf) = session(&a, AUTHOR);
+    let (st, _, _) = post_form(&a, "/admin/updates/apply", Some(&cookie),
+                               form(&[("csrf", &csrf)])).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    // Editor likewise.
+    let (cookie, csrf) = session(&a, EDITOR);
+    let (st, _, _) = post_form(&a, "/admin/updates/apply", Some(&cookie),
+                               form(&[("csrf", &csrf)])).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    // Admin with a bad CSRF token: forbidden.
+    let (cookie, csrf) = session(&a, ADMIN);
+    let (st, _, _) = post_form(&a, "/admin/updates/apply", Some(&cookie),
+                               form(&[("csrf", "wrong")])).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    // Admin + valid CSRF reaches the updater. Under `cargo test` the
+    // binary lives in target/debug/deps, so the dev-build guard must
+    // refuse before any network or filesystem change.
+    let (st, _, body) = post_form(&a, "/admin/updates/apply", Some(&cookie),
+                                  form(&[("csrf", &csrf)])).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("development build"), "{body}");
+    assert!(body.contains("Update did not happen"), "{body}");
 }

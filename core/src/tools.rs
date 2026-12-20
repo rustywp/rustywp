@@ -708,7 +708,8 @@ pub async fn submit_form(State(state): State<AppState>, headers: HeaderMap,
     }
     let thanks = || Html(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <title>Thanks 🦀</title></head><body><h1>Thanks! 🦀</h1>\
+         <title>Thanks 🦀</title><link rel=\"icon\" href=\"/favicon.ico\">\
+         </head><body><h1>Thanks! 🦀</h1>\
          <p>Your message was carried home.</p><p><a href=\"/\">← Back to the site</a></p>\
          </body></html>".to_string()).into_response();
     // Honeypot filled = bot. Pretend success, store nothing.

@@ -15,6 +15,12 @@ Install by zipping the folder (or its contents) and uploading at
 (`RUSTYWP_THEMES`, default `themes/`). Admin activates; invalid themes are
 listed with their error, never silently used.
 
+Every install ships a favicon out of the box: the Rusty mascot is embedded
+in the binary and served at `/favicon.ico` and `/favicon.png` (also the
+admin/login icon). The built-in theme's header links to it; a custom theme
+that forgets the `<link rel="icon">` still gets it, because browsers fetch
+`/favicon.ico` by default.
+
 ## Manifest (`theme.toml`)
 
 ```toml

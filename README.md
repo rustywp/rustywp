@@ -45,7 +45,7 @@ backups. WooCommerce? Not yet — Rusty is brave, not stupid.
 Known honest limits: TOTP secrets and SMTP passwords are not yet
 encrypted at rest; plugin `http_fetch` is GET-only with an exact-host
 allowlist (https not yet); registry packages are checksum-verified but
-not signed; no auto self-update yet. Full list:
+not signed; self-update is one-click in Admin → Updates but never automatic, and you restart the process yourself. Full list:
 [docs/security-model.md](docs/security-model.md).
 
 ## Install

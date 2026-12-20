@@ -1,20 +1,30 @@
-//! Update checks: is a newer RustyWP core (GitHub releases) or a newer
-//! registry plugin/theme available? Checking only — nothing here
-//! downloads, installs or replaces anything (see
-//! [`self_update_instructions`] for the honest manual path).
+//! Core updates: check GitHub releases for a newer RustyWP, and — only
+//! when an admin explicitly clicks "Update to latest" — download that
+//! release's binary for this OS/arch, verify its published SHA-256
+//! (mandatory; a missing or mismatching checksum aborts), and swap it
+//! in atomically, keeping the old binary as `rustywp.bak-<version>`.
+//! Checking alone still downloads and replaces nothing. The running
+//! process is never restarted automatically (see
+//! [`perform_self_update`]); the admin restarts it, which is also the
+//! rollback point. [`self_update_instructions`] is the manual path.
 //!
-//! The core check talks to one fixed host (`api.github.com`) and one
-//! fixed path, with no caller-supplied URL at all, so there is no SSRF
-//! surface to configure. It still applies the registry fetcher's
-//! guards (HTTPS/443, DNS answers must all be public IPs, connect to a
-//! checked IP with TLS SNI/certificates for the hostname, capped
-//! response, no redirects followed) because `registry::fetch_bytes`
-//! is private and registry URLs are operator-configurable while this
-//! one must never be. Blocking I/O: call from the CLI or
-//! `spawn_blocking`, never on an async worker.
+//! No caller-supplied URL exists anywhere here, so there is no SSRF
+//! surface to configure: the release check talks to one fixed host
+//! (`api.github.com`) and path; asset downloads must be exactly
+//! `https://github.com/rustywp/rustywp/releases/download/<tag>/<asset>`
+//! for this platform's asset name, and the only redirects followed are
+//! GitHub's own to its release-asset CDN hosts. Every connection
+//! applies the registry fetcher's guards (HTTPS/443, DNS answers must
+//! all be public IPs, connect to a checked IP with TLS
+//! SNI/certificates for the hostname, capped response) because
+//! `registry::fetch_bytes` is private and registry URLs are
+//! operator-configurable while these must never be. Blocking I/O:
+//! call from the CLI or `spawn_blocking`, never on an async worker.
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 /// Plain-language error for the admin/CLI, with the technical detail
@@ -38,6 +48,17 @@ pub const RELEASES_URL: &str = "https://github.com/rustywp/rustywp/releases";
 const GITHUB_HOST: &str = "api.github.com";
 const GITHUB_PATH: &str = "/repos/rustywp/rustywp/releases/latest";
 const MAX_RELEASE_BYTES: usize = 512 * 1024;
+/// Release binaries are ~26 MB today; 192 MB leaves years of headroom
+/// while still bounding memory on a small VPS.
+const MAX_BINARY_BYTES: usize = 192 * 1024 * 1024;
+const MAX_CHECKSUM_BYTES: usize = 4 * 1024;
+/// The only hosts a `github.com/.../releases/download/...` URL may
+/// redirect to (GitHub's signed release-asset CDN). Anything else —
+/// including other `*.githubusercontent.com` hosts — is refused.
+const ASSET_CDN_HOSTS: [&str; 2] = [
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
 
 // ---------- version comparison ----------
 
@@ -124,17 +145,6 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 
 // ---------- core update check (GitHub releases) ----------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoreUpdate {
-    /// Latest release version, `v` prefix stripped (e.g. `0.12.0`).
-    pub latest: String,
-    /// Release page to send the human to. This is the GitHub release
-    /// page, not a direct binary download: no asset is promised here.
-    pub url: String,
-    /// Release-notes page (the same GitHub release page as `url`).
-    pub notes_url: String,
-}
-
 fn valid_version_tag(v: &str) -> bool {
     let core = v.split(['-', '+']).next().unwrap_or("");
     !v.is_empty()
@@ -149,49 +159,139 @@ fn valid_version_tag(v: &str) -> bool {
         && core.split('.').all(is_numeric)
 }
 
-/// Parse a GitHub "latest release" API response (`tag_name` +
-/// `html_url`). Drafts, missing/malformed tags and non-HTTPS URLs
-/// return `None` rather than a half-trusted update prompt.
-pub fn parse_github_release(json: &str) -> Option<CoreUpdate> {
+/// The latest published release, with this platform's downloadable
+/// assets when the release carries them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    /// Latest release version, `v` prefix stripped (e.g. `0.19.0`).
+    pub latest: String,
+    /// Exact git tag (e.g. `v0.19.0`); asset URLs must carry it.
+    pub tag: String,
+    /// Release-notes page on github.com.
+    pub notes_url: String,
+    /// This OS/arch binary + its `.sha256`, when both are published
+    /// with exactly the expected names and official download URLs.
+    /// `None` = one-click update is not offered (manual path only);
+    /// a binary without a checksum is never treated as installable.
+    pub asset: Option<AssetPair>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetPair {
+    /// e.g. `rustywp-linux-x86_64`
+    pub name: String,
+    pub binary_url: String,
+    pub checksum_url: String,
+}
+
+/// Release asset name for an OS/arch pair, matching `install.sh` and
+/// `.github/workflows/release.yml`. `std::env::consts::{OS, ARCH}`
+/// spellings plus the `uname` aliases are accepted; anything else
+/// (Windows, 32-bit, …) has no prebuilt binary and returns `None`.
+pub fn platform_asset_name(os: &str, arch: &str) -> Option<String> {
+    let os = match os {
+        "linux" => "linux",
+        "macos" | "darwin" => "macos",
+        _ => return None,
+    };
+    let arch = match arch {
+        "x86_64" | "amd64" => "x86_64",
+        "aarch64" | "arm64" => "aarch64",
+        _ => return None,
+    };
+    Some(format!("rustywp-{os}-{arch}"))
+}
+
+/// Asset name for the platform this binary was built for.
+pub fn current_asset_name() -> Option<String> {
+    platform_asset_name(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Is `url` exactly the official download URL for `asset` in release
+/// `tag`? Scheme, host, repo, path shape and asset name must all
+/// match; no port, userinfo, query, fragment or percent-encoding.
+/// This is the gate that keeps a tampered/odd API response from
+/// pointing the updater at an arbitrary binary.
+pub fn valid_download_url(url: &str, tag: &str, asset: &str) -> bool {
+    // Tag/asset come from the release JSON too, so pin their shape:
+    // no separators or traversal can hide inside a "matching" URL.
+    let plain_segment = |v: &str| {
+        !v.is_empty()
+            && v.len() <= 128
+            && !v.contains("..")
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    };
+    plain_segment(tag)
+        && plain_segment(asset)
+        && url == format!("https://github.com/rustywp/rustywp/releases/download/{tag}/{asset}")
+}
+
+/// Parse a GitHub "latest release" response including assets, keeping
+/// only this platform's binary + checksum pair and only when both
+/// download URLs pass [`valid_download_url`]. Drafts and malformed
+/// tags return `None`.
+pub fn parse_release_info(json: &str, os: &str, arch: &str) -> Option<ReleaseInfo> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     if v.get("draft").and_then(|d| d.as_bool()) == Some(true) {
         return None;
     }
-    let latest = strip_v(v.get("tag_name")?.as_str()?);
+    let tag = v.get("tag_name")?.as_str()?.trim().to_string();
+    let latest = strip_v(&tag);
     if !valid_version_tag(latest) {
         return None;
     }
-    let url = v.get("html_url")?.as_str()?.trim();
-    if url.len() > 2000
-        || !url.starts_with("https://")
-        || url
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>'))
-    {
-        return None;
+    let notes_url = format!("https://github.com/rustywp/rustywp/releases/tag/{tag}");
+    // The API's own html_url, when present, must agree with the tag;
+    // a mismatch means the response is not what it claims to be.
+    if let Some(html) = v.get("html_url").and_then(|u| u.as_str()) {
+        if html.trim() != notes_url {
+            return None;
+        }
     }
-    Some(CoreUpdate {
+    let asset = platform_asset_name(os, arch).and_then(|name| {
+        let checksum_name = format!("{name}.sha256");
+        let find = |want: &str| {
+            v.get("assets")?.as_array()?.iter().find_map(|a| {
+                let url = a.get("browser_download_url")?.as_str()?;
+                (a.get("name")?.as_str()? == want && valid_download_url(url, &tag, want))
+                    .then(|| url.to_string())
+            })
+        };
+        Some(AssetPair {
+            binary_url: find(&name)?,
+            checksum_url: find(&checksum_name)?,
+            name,
+        })
+    });
+    Some(ReleaseInfo {
         latest: latest.to_string(),
-        url: url.to_string(),
-        notes_url: url.to_string(),
+        tag,
+        notes_url,
+        asset,
     })
 }
 
-/// Ask GitHub for the latest RustyWP release. `Ok(Some(_))` only when
-/// it is newer than [`CURRENT`]; `Ok(None)` when this build is current
-/// (or ahead). Network/HTTP/parse failures are `Err` with a human
-/// message — a failed check must never read as "up to date".
-pub fn check_core() -> Result<Option<CoreUpdate>, String> {
+/// Ask GitHub for the latest RustyWP release (version + assets),
+/// whether or not it is newer than this build.
+pub fn latest_release() -> Result<ReleaseInfo, String> {
     let (status, body) = fetch_latest_release()?;
     match status {
         200 => {
-            let text = String::from_utf8(body).map_err(|e| plain(
-                format!("GitHub release response was not valid UTF-8: {e}"),
-                COULD_NOT_CHECK))?;
-            let update = parse_github_release(&text).ok_or_else(|| plain(
-                "GitHub release response was not recognised",
-                COULD_NOT_CHECK))?;
-            Ok(is_newer(&update.latest, CURRENT).then_some(update))
+            let text = String::from_utf8(body).map_err(|e| {
+                plain(
+                    format!("GitHub release response was not valid UTF-8: {e}"),
+                    COULD_NOT_CHECK,
+                )
+            })?;
+            parse_release_info(&text, std::env::consts::OS, std::env::consts::ARCH).ok_or_else(
+                || {
+                    plain(
+                        "GitHub release response was not recognised",
+                        COULD_NOT_CHECK,
+                    )
+                },
+            )
         }
         _ => Err(core_status_error(status)),
     }
@@ -217,25 +317,504 @@ fn core_status_error(status: u16) -> String {
         })
 }
 
-/// Honest manual-update path. RustyWP has no in-place self-update:
-/// checking never downloads or replaces the running binary.
+/// Honest manual-update path (fallback when one-click is unavailable:
+/// unsupported platform, dev build, read-only install folder, or a
+/// release without a checksum-verified binary for this platform).
 pub fn self_update_instructions() -> String {
     format!(
-        "RustyWP {CURRENT} does not update itself in place yet — there is no \
-         one-click self-update, and checking for updates downloads and \
-         replaces nothing.\n\n\
-         To update manually:\n\
+        "One-click update lives on Admin → Updates when a newer release \
+         publishes a checksum-verified binary for this platform. To update \
+         manually instead:\n\n\
          1. Back up first: rustywp backup export <file> \
          (the zip contains secrets, so keep it private), and note your \
          current version ({CURRENT}) so you can roll back.\n\
-         2. Read the release notes and get the new version from {RELEASES_URL}.\n\
+         2. Read the release notes and get the new version from {RELEASES_URL}.\
+         Verify its .sha256 file before running it.\n\
          3. Stop the running RustyWP process, replace the old binary with \
-         the new one (keep the old binary aside), and start it again with \
-         the same database, files and settings.\n\
+         the new one (keep the old binary aside, e.g. rustywp.bak-{CURRENT}), \
+         and start it again with the same database, files and settings.\n\
          4. Open the site and Admin and check everything works. If it does \
          not, stop it and put the old binary back; restore the backup only \
          if the data itself changed."
     )
+}
+
+
+// ---------- one-click self-update ----------
+
+/// SHA-256 of `bytes` as lowercase hex.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Expected hash from a published `.sha256` file
+/// (`<64 hex>  <asset name>`, as `sha256sum`/`shasum` write it).
+/// The filename, when present, must name exactly `asset` (a leading
+/// `*` binary marker is allowed); anything else returns `None` so a
+/// checksum for a different file can never bless this download.
+pub fn parse_checksum_file(text: &str, asset: &str) -> Option<String> {
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None; // one asset, one line — no ambiguity
+    }
+    let mut parts = line.split_whitespace();
+    let hash = parts.next()?;
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if let Some(name) = parts.next() {
+        if name.strip_prefix('*').unwrap_or(name) != asset || parts.next().is_some() {
+            return None;
+        }
+    }
+    Some(hash.to_ascii_lowercase())
+}
+
+/// Does `bytes` match the expected SHA-256 hex (case-insensitive)?
+pub fn verify_checksum(bytes: &[u8], expected_hex: &str) -> bool {
+    expected_hex.len() == 64
+        && expected_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && sha256_hex(bytes) == expected_hex.to_ascii_lowercase()
+}
+
+/// Cheap sanity gate before swapping binaries: the download must at
+/// least *look* like an executable for this OS (ELF on Linux, Mach-O
+/// incl. fat binaries on macOS), never an HTML error page that
+/// somehow carried a matching checksum.
+pub fn looks_like_executable(bytes: &[u8], os: &str) -> bool {
+    match os {
+        "linux" => bytes.starts_with(b"\x7fELF"),
+        "macos" | "darwin" => matches!(
+            bytes.get(..4),
+            Some(
+                b"\xfe\xed\xfa\xce" | b"\xce\xfa\xed\xfe" | b"\xfe\xed\xfa\xcf"
+                    | b"\xcf\xfa\xed\xfe" | b"\xca\xfe\xba\xbe" | b"\xbe\xba\xfe\xca"
+            )
+        ),
+        _ => false,
+    }
+}
+
+/// Why one-click update must not touch the binary at `exe`, if so.
+/// A `cargo run`/`cargo build` binary under `target/{debug,release}`
+/// (or a test binary under `target/debug/deps`) is a dev build:
+/// replacing it would be overwritten by the next build and proves
+/// nothing about the installed copy, so it is refused with the
+/// manual path instead.
+pub fn exe_blocker(exe: &Path) -> Option<String> {
+    let parts: Vec<String> = exe
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(v) => Some(v.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let dev = parts.windows(2).any(|w| {
+        w[0] == "target" && matches!(w[1].as_str(), "debug" | "release")
+    });
+    dev.then(|| {
+        "This RustyWP is running from a development build (a cargo \
+         target folder), so one-click update is off: it would replace \
+         the build output, not an installed copy. Build or install the \
+         new version the way you built this one."
+            .to_string()
+    })
+}
+
+/// [`exe_blocker`] for the running binary (admin page display).
+pub fn current_exe_blocker() -> Option<String> {
+    std::env::current_exe().ok().and_then(|exe| exe_blocker(&exe))
+}
+
+/// Non-blocking heads-up for the Updates page (update still allowed).
+pub fn environment_warning() -> Option<&'static str> {
+    // Docker: swapping the binary inside a container works until the
+    // container is recreated from the old image, silently reverting.
+    Path::new("/.dockerenv").exists().then_some(
+        "This looks like a Docker container: a one-click update swaps \
+         the binary inside this container only and is lost when the \
+         container is recreated. Updating the image is the durable path.",
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    /// Already on (or ahead of) the latest release; nothing touched.
+    AlreadyLatest { latest: String },
+    /// New binary installed next to a kept backup. The running
+    /// process still serves the old version until restarted.
+    Updated {
+        from: String,
+        to: String,
+        backup: PathBuf,
+    },
+}
+
+/// Where the previous binary is kept: `rustywp.bak-<version>` beside
+/// the executable, with `-1`, `-2`, … appended rather than ever
+/// overwriting an earlier rollback copy.
+fn backup_path(exe: &Path, version: &str) -> PathBuf {
+    let base = format!(
+        "{}.bak-{version}",
+        exe.file_name().unwrap_or_default().to_string_lossy()
+    );
+    let dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    let first = dir.join(&base);
+    if !first.exists() {
+        return first;
+    }
+    (1..)
+        .map(|n| dir.join(format!("{base}-{n}")))
+        .find(|p| !p.exists())
+        .unwrap_or(first)
+}
+
+fn install_failed(detail: impl std::fmt::Display, user: &str) -> String {
+    plain(format!("self-update install failed: {detail}"), user.to_string())
+}
+
+const NOT_WRITABLE: &str = "RustyWP could not write next to its own \
+    binary, so nothing was changed. The install folder may be \
+    read-only or owned by another user; update manually instead, or \
+    fix the folder permissions and try again.";
+
+/// Atomically replace the executable at `exe` with `new_bytes`
+/// (already checksum-verified by the caller; re-verified here against
+/// `expected_sha256` before and after the swap).
+///
+/// Steps, all inside the executable's own folder so renames stay on
+/// one filesystem: write the new binary to a fresh temp file, make it
+/// executable, keep the current binary as `rustywp.bak-<version>`
+/// (hard link when possible, copy otherwise), then rename the temp
+/// file over `exe` — atomic on Unix, so a failure at any point leaves
+/// either the whole old binary or the whole new one, never a partial
+/// file. If the installed bytes somehow fail verification after the
+/// rename, the backup is renamed back (rollback). A symlinked `exe`
+/// is resolved first so the real target is replaced and the link
+/// keeps pointing at it.
+pub fn install_binary(
+    exe: &Path,
+    new_bytes: &[u8],
+    expected_sha256: &str,
+    current_version: &str,
+) -> Result<PathBuf, String> {
+    if !verify_checksum(new_bytes, expected_sha256) {
+        return Err(install_failed(
+            "checksum mismatch before install",
+            "The downloaded update did not match its published \
+             checksum, so RustyWP refused to install it. Nothing was \
+             changed; try again later.",
+        ));
+    }
+    let exe = if exe
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        exe.canonicalize()
+            .map_err(|e| install_failed(e, NOT_WRITABLE))?
+    } else {
+        exe.to_path_buf()
+    };
+    let dir = exe
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    // Fresh temp file in the same folder (create_new: never clobber).
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp = None;
+    for n in 0..100 {
+        let candidate = dir.join(format!(
+            ".rustywp-update-{}-{stamp}-{n}",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                tmp = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(install_failed(e, NOT_WRITABLE)),
+        }
+    }
+    let (tmp_path, mut tmp_file) =
+        tmp.ok_or_else(|| install_failed("no free temp name", NOT_WRITABLE))?;
+    let cleanup = |p: &Path| {
+        let _ = std::fs::remove_file(p);
+    };
+    if let Err(e) = tmp_file
+        .write_all(new_bytes)
+        .and_then(|()| tmp_file.sync_all())
+    {
+        cleanup(&tmp_path);
+        return Err(install_failed(e, NOT_WRITABLE));
+    }
+    drop(tmp_file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Keep the old binary's mode when readable (else rwxr-xr-x),
+        // always ensuring the owner can execute the replacement.
+        let mode = std::fs::metadata(&exe)
+            .map(|m| (m.permissions().mode() & 0o777) | 0o700)
+            .unwrap_or(0o755);
+        if let Err(e) = std::fs::set_permissions(
+            &tmp_path,
+            std::fs::Permissions::from_mode(mode),
+        ) {
+            cleanup(&tmp_path);
+            return Err(install_failed(e, NOT_WRITABLE));
+        }
+    }
+    // Keep the old binary for rollback before touching anything.
+    let backup = backup_path(&exe, current_version);
+    if std::fs::hard_link(&exe, &backup).is_err() {
+        if let Err(e) = std::fs::copy(&exe, &backup) {
+            cleanup(&tmp_path);
+            cleanup(&backup);
+            return Err(install_failed(e, NOT_WRITABLE));
+        }
+    }
+    // The atomic swap. On failure the old binary is still in place.
+    if let Err(e) = std::fs::rename(&tmp_path, &exe) {
+        cleanup(&tmp_path);
+        cleanup(&backup);
+        return Err(install_failed(e, NOT_WRITABLE));
+    }
+    // Verify what actually landed; roll back from the backup if not.
+    let landed_ok = std::fs::read(&exe)
+        .map(|bytes| verify_checksum(&bytes, expected_sha256))
+        .unwrap_or(false);
+    if !landed_ok {
+        let rolled_back = std::fs::rename(&backup, &exe).is_ok();
+        return Err(install_failed(
+            format!("installed binary failed verification; rollback ok={rolled_back}"),
+            if rolled_back {
+                "The update did not verify after installing, so RustyWP \
+                 put the previous version back. Nothing changed; try \
+                 again later."
+            } else {
+                "The update did not verify after installing and the \
+                 automatic rollback also failed. Restore the kept \
+                 backup binary (rustywp.bak-*) manually before \
+                 restarting."
+            },
+        ));
+    }
+    #[cfg(unix)]
+    if let Ok(dir_file) = std::fs::File::open(&dir) {
+        let _ = dir_file.sync_all(); // durability of the rename, best effort
+    }
+    Ok(backup)
+}
+
+/// Validate a redirect target from github.com: HTTPS only, host must
+/// be one of GitHub's release-asset CDN hosts, no userinfo/port/
+/// fragment/control characters. Returns `(host, path?query)`.
+pub fn valid_redirect_target(url: &str) -> Option<(String, String)> {
+    if url.len() > 4096
+        || url
+            .chars()
+            .any(|c| c.is_control() || c == ' ' || c == '\\' || c == '#')
+    {
+        return None;
+    }
+    let rest = url.strip_prefix("https://")?;
+    let (authority, path) = rest.split_once('/')?;
+    if authority.contains('@') || authority.contains(':') {
+        return None;
+    }
+    let host = authority.to_ascii_lowercase();
+    if !ASSET_CDN_HOSTS.contains(&host.as_str()) {
+        return None;
+    }
+    Some((host, format!("/{path}")))
+}
+
+/// Download one release asset: `url` must already pass
+/// [`valid_download_url`]; up to 3 redirects are followed, each only
+/// to a validated GitHub CDN host. Body is capped at `max` bytes.
+fn download_asset(url: &str, tag: &str, asset: &str, max: usize) -> Result<Vec<u8>, String> {
+    if !valid_download_url(url, tag, asset) {
+        return Err(plain(
+            format!("refused non-official download URL: {url}"),
+            "RustyWP refused that download address because it is not \
+             the official RustyWP release location. Nothing was changed.",
+        ));
+    }
+    let path = url
+        .strip_prefix("https://github.com")
+        .unwrap_or_default()
+        .to_string();
+    let (mut host, mut path) = ("github.com".to_string(), path);
+    for _ in 0..=3 {
+        let (status, headers, body) =
+            https_get(&host, &path, "application/octet-stream", max, 30)?;
+        if [301, 302, 303, 307, 308].contains(&status) {
+            let location = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                .map(|(_, v)| v.trim().to_string());
+            match location.as_deref().and_then(valid_redirect_target) {
+                Some((h, p)) => {
+                    host = h;
+                    path = p;
+                    continue;
+                }
+                None => {
+                    return Err(plain(
+                        format!("refused redirect from {host} to {location:?}"),
+                        "GitHub sent the download somewhere RustyWP does \
+                         not trust, so the update was stopped. Nothing \
+                         was changed.",
+                    ))
+                }
+            }
+        }
+        if status != 200 {
+            return Err(plain(
+                format!("asset download answered HTTP {status} from {host}"),
+                "The update download did not finish, so nothing was \
+                 changed. Check the internet connection and try again.",
+            ));
+        }
+        return Ok(body);
+    }
+    Err(plain(
+        "asset download redirected too many times",
+        "The update download kept being sent to a new address, so it \
+         was stopped. Nothing was changed; try again later.",
+    ))
+}
+
+/// One-click self-update, end to end. Blocking; admin + CSRF are the
+/// caller's job. Concurrent runs are refused. On success the new
+/// binary is on disk and the old one kept as backup, but this process
+/// keeps serving the old version: it deliberately does **not**
+/// re-exec or spawn a replacement — under systemd/Docker/a supervisor
+/// that fights the supervisor, risks a double-bind or a dead site if
+/// the new binary fails to boot, and drops in-flight requests either
+/// way. The admin restarts the process (the result page says so),
+/// which is also the moment rollback stays one rename away.
+pub fn perform_self_update() -> Result<UpdateOutcome, String> {
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, AtomicOrdering::SeqCst) {
+        return Err("An update is already running. Wait for it to \
+                    finish before trying again."
+            .to_string());
+    }
+    let result = perform_self_update_inner();
+    RUNNING.store(false, AtomicOrdering::SeqCst);
+    result
+}
+
+fn perform_self_update_inner() -> Result<UpdateOutcome, String> {
+    let exe = std::env::current_exe().map_err(|e| {
+        plain(
+            format!("could not locate own executable: {e}"),
+            "RustyWP could not find its own binary file, so it cannot \
+             update itself. Update manually instead.",
+        )
+    })?;
+    if let Some(blocker) = exe_blocker(&exe) {
+        return Err(blocker);
+    }
+    let Some(asset_name) = current_asset_name() else {
+        return Err(format!(
+            "There is no prebuilt RustyWP binary for this platform \
+             ({} {}), so one-click update is not available. Update \
+             manually instead.",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+    };
+    let release = latest_release()?;
+    if !is_newer(&release.latest, CURRENT) {
+        return Ok(UpdateOutcome::AlreadyLatest {
+            latest: release.latest,
+        });
+    }
+    let Some(asset) = release.asset.filter(|a| a.name == asset_name) else {
+        return Err(format!(
+            "RustyWP {} is available, but that release has no \
+             checksum-verified {asset_name} binary, so one-click \
+             update will not install it. Update manually from the \
+             release page instead.",
+            release.latest
+        ));
+    };
+    // Checksum first (tiny), then the binary; verify before any
+    // filesystem change. A missing/unreadable checksum aborts.
+    let checksum_name = format!("{}.sha256", asset.name);
+    let checksum_bytes = download_asset(
+        &asset.checksum_url,
+        &release.tag,
+        &checksum_name,
+        MAX_CHECKSUM_BYTES,
+    )?;
+    let expected = std::str::from_utf8(&checksum_bytes)
+        .ok()
+        .and_then(|text| parse_checksum_file(text, &asset.name))
+        .ok_or_else(|| {
+            plain(
+                "published checksum file was not recognised",
+                "The release's checksum file could not be read, so \
+                 RustyWP refused to install the update. Nothing was \
+                 changed.",
+            )
+        })?;
+    let binary = download_asset(
+        &asset.binary_url,
+        &release.tag,
+        &asset.name,
+        MAX_BINARY_BYTES,
+    )?;
+    if !verify_checksum(&binary, &expected) {
+        return Err(plain(
+            format!(
+                "checksum mismatch for {} {}: expected {expected}, got {}",
+                asset.name,
+                release.latest,
+                sha256_hex(&binary)
+            ),
+            "The downloaded update did not match its published \
+             checksum, so RustyWP refused to install it. Nothing was \
+             changed; try again later.",
+        ));
+    }
+    if !looks_like_executable(&binary, std::env::consts::OS) {
+        return Err(plain(
+            "downloaded asset is not an executable for this OS",
+            "The downloaded file does not look like a RustyWP program \
+             for this system, so it was not installed. Nothing was \
+             changed.",
+        ));
+    }
+    let backup = install_binary(&exe, &binary, &expected, CURRENT)?;
+    eprintln!(
+        "[rustywp] updates: self-updated {CURRENT} -> {} (backup: {}); \
+         restart required",
+        release.latest,
+        backup.display()
+    );
+    Ok(UpdateOutcome::Updated {
+        from: CURRENT.to_string(),
+        to: release.latest,
+        backup,
+    })
 }
 
 // ---------- registry update comparison ----------
@@ -265,7 +844,7 @@ pub fn registry_updates(
     out
 }
 
-// ---------- fixed-host HTTPS GET (api.github.com only) ----------
+// ---------- validated-host HTTPS GET (GitHub only) ----------
 
 fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
@@ -295,39 +874,69 @@ fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn resolve_checked() -> Result<SocketAddr, String> {
-    let addrs: Vec<SocketAddr> = (GITHUB_HOST, 443)
+fn resolve_checked(host: &str) -> Result<SocketAddr, String> {
+    let addrs: Vec<SocketAddr> = (host, 443)
         .to_socket_addrs()
-        .map_err(|e| plain(format!("DNS lookup failed for {GITHUB_HOST}: {e}"),
-                           COULD_NOT_CHECK))?
+        .map_err(|e| {
+            plain(
+                format!("DNS lookup failed for {host}: {e}"),
+                COULD_NOT_CHECK,
+            )
+        })?
         .collect();
     if addrs.is_empty() {
         return Err(plain(
-            format!("DNS lookup returned nothing for {GITHUB_HOST}"),
-            COULD_NOT_CHECK));
+            format!("DNS lookup returned nothing for {host}"),
+            COULD_NOT_CHECK,
+        ));
     }
     // Every answer must be public: a mixed answer is a rebinding trick.
     if addrs.iter().any(|a| !is_public_ip(a.ip())) {
         return Err(plain(
-            format!("{GITHUB_HOST} resolves to a private/loopback address; refused"),
-            COULD_NOT_CHECK));
+            format!("{host} resolves to a private/loopback address; refused"),
+            COULD_NOT_CHECK,
+        ));
     }
     Ok(addrs[0])
 }
 
-#[allow(deprecated)] // ring provider, same as the registry fetcher
 fn fetch_latest_release() -> Result<(u16, Vec<u8>), String> {
-    let addr = resolve_checked()?;
+    let (status, _headers, body) = https_get(
+        GITHUB_HOST,
+        GITHUB_PATH,
+        "application/vnd.github+json",
+        MAX_RELEASE_BYTES,
+        15,
+    )?;
+    Ok((status, body))
+}
+
+/// `(status, headers, body)` from [`https_get`].
+type HttpResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
+/// One HTTPS GET to an already-validated host/path (fixed API host,
+/// official github.com asset path, or validated CDN redirect target —
+/// never caller input). Redirects are *returned*, not followed here,
+/// so the caller can validate each hop. Body capped at `max`.
+#[allow(deprecated)] // ring provider, same as the registry fetcher
+fn https_get(
+    host: &str,
+    path: &str,
+    accept: &str,
+    max: usize,
+    read_timeout_secs: u64,
+) -> Result<HttpResponse, String> {
+    let addr = resolve_checked(host)?;
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
-        .map_err(|e| plain(format!("could not connect to {GITHUB_HOST}: {e}"),
-                           COULD_NOT_CHECK))?;
-    tcp.set_read_timeout(Some(Duration::from_secs(15))).ok();
+        .map_err(|e| plain(format!("could not connect to {host}: {e}"), COULD_NOT_CHECK))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(read_timeout_secs)))
+        .ok();
     tcp.set_write_timeout(Some(Duration::from_secs(10))).ok();
     // GitHub's API requires a User-Agent; no token is sent (public data).
     let request = format!(
-        "GET {GITHUB_PATH} HTTP/1.1\r\nHost: {GITHUB_HOST}\r\n\
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\n\
          User-Agent: RustyWP/{CURRENT}\r\n\
-         Accept: application/vnd.github+json\r\n\
+         Accept: {accept}\r\n\
          X-GitHub-Api-Version: 2022-11-28\r\nConnection: close\r\n\r\n"
     );
     let mut roots = rustls::RootCertStore::empty();
@@ -339,50 +948,57 @@ fn fetch_latest_release() -> Result<(u16, Vec<u8>), String> {
     .map_err(|e| plain(format!("TLS setup failed: {e}"), COULD_NOT_CHECK))?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    let server_name = rustls::pki_types::ServerName::try_from(GITHUB_HOST.to_string())
-        .map_err(|e| plain(format!("invalid TLS server name: {e}"),
-                           COULD_NOT_CHECK))?;
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|e| plain(format!("invalid TLS server name: {e}"), COULD_NOT_CHECK))?;
     let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
         .map_err(|e| plain(format!("TLS setup failed: {e}"), COULD_NOT_CHECK))?;
     let mut stream = rustls::StreamOwned::new(conn, tcp);
     stream
         .write_all(request.as_bytes())
-        .map_err(|e| plain(format!("update check request failed: {e}"),
-                           COULD_NOT_CHECK))?;
-    let raw = read_capped(&mut stream)?;
-    parse_response(&raw)
+        .map_err(|e| plain(format!("update request failed: {e}"), COULD_NOT_CHECK))?;
+    let raw = read_capped(&mut stream, max)?;
+    parse_response_capped(&raw, max)
 }
 
 /// Read until EOF (Connection: close), never buffering unboundedly.
-fn read_capped(stream: &mut impl Read) -> Result<Vec<u8>, String> {
-    let limit = MAX_RELEASE_BYTES + 64 * 1024 + MAX_RELEASE_BYTES / 8;
+fn read_capped(stream: &mut impl Read, max: usize) -> Result<Vec<u8>, String> {
+    let limit = max + 64 * 1024 + max / 8;
     let mut raw = Vec::new();
     stream
         .by_ref()
         .take(limit as u64 + 1)
         .read_to_end(&mut raw)
-        .map_err(|e| plain(format!("update check download failed: {e}"),
-                           COULD_NOT_CHECK))?;
+        .map_err(|e| plain(format!("update download failed: {e}"), COULD_NOT_CHECK))?;
     if raw.len() > limit {
-        return Err(plain("GitHub release response is unexpectedly large", COULD_NOT_CHECK));
+        return Err(plain(
+            "update response is unexpectedly large",
+            COULD_NOT_CHECK,
+        ));
     }
     Ok(raw)
 }
 
+#[cfg(test)]
 fn parse_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let (status, _headers, body) = parse_response_capped(raw, MAX_RELEASE_BYTES)?;
+    Ok((status, body))
+}
+
+fn parse_response_capped(
+    raw: &[u8],
+    max: usize,
+) -> Result<HttpResponse, String> {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| plain("GitHub sent an invalid response",
-                                  COULD_NOT_CHECK))?;
+        .ok_or_else(|| plain("GitHub sent an invalid response", COULD_NOT_CHECK))?;
     let head = String::from_utf8_lossy(&raw[..split]).to_string();
     let mut lines = head.lines();
     let status: u16 = lines
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| plain("GitHub sent an invalid response",
-                                  COULD_NOT_CHECK))?;
+        .ok_or_else(|| plain("GitHub sent an invalid response", COULD_NOT_CHECK))?;
     let headers: Vec<(String, String)> = lines
         .filter_map(|l| {
             l.split_once(':')
@@ -393,32 +1009,42 @@ fn parse_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
     if headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
     }) {
-        body = decode_chunked(&body)?;
+        body = decode_chunked_capped(&body, max)?;
     } else if let Some(len) = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.parse::<usize>().ok())
     {
-        if len > MAX_RELEASE_BYTES {
-            return Err(plain("GitHub release response is unexpectedly large", COULD_NOT_CHECK));
+        if len > max {
+            return Err(plain(
+                "update response is unexpectedly large",
+                COULD_NOT_CHECK,
+            ));
         }
         body.truncate(len);
     }
-    if body.len() > MAX_RELEASE_BYTES {
-        return Err(plain("GitHub release response is unexpectedly large", COULD_NOT_CHECK));
+    if body.len() > max {
+        return Err(plain(
+            "update response is unexpectedly large",
+            COULD_NOT_CHECK,
+        ));
     }
-    Ok((status, body))
+    Ok((status, headers, body))
 }
 
+#[cfg(test)]
 fn decode_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
+    decode_chunked_capped(data, MAX_RELEASE_BYTES)
+}
+
+fn decode_chunked_capped(data: &[u8], max: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut rest = data;
     loop {
         let line_end = rest
             .windows(2)
             .position(|w| w == b"\r\n")
-            .ok_or_else(|| plain("invalid chunked response",
-                                  COULD_NOT_CHECK))?;
+            .ok_or_else(|| plain("invalid chunked response", COULD_NOT_CHECK))?;
         let size_text = String::from_utf8_lossy(&rest[..line_end]).to_string();
         let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
             .map_err(|_| plain("invalid chunk size", COULD_NOT_CHECK))?;
@@ -430,8 +1056,11 @@ fn decode_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
             return Err(plain("truncated chunked response", COULD_NOT_CHECK));
         }
         out.extend_from_slice(&rest[..size]);
-        if out.len() > MAX_RELEASE_BYTES {
-            return Err(plain("GitHub release response is unexpectedly large", COULD_NOT_CHECK));
+        if out.len() > max {
+            return Err(plain(
+                "update response is unexpectedly large",
+                COULD_NOT_CHECK,
+            ));
         }
         rest = &rest[size + 2..]; // chunk + CRLF
     }
@@ -498,21 +1127,122 @@ mod tests {
         assert!(is_newer("0.11.0", "0.11.0-rc.1"));
     }
 
+    fn release_json(tag: &str, assets: &[(&str, &str)]) -> String {
+        let assets: Vec<String> = assets
+            .iter()
+            .map(|(name, url)| {
+                format!(r#"{{"name":"{name}","browser_download_url":"{url}"}}"#)
+            })
+            .collect();
+        format!(
+            r#"{{"tag_name":"{tag}","html_url":"https://github.com/rustywp/rustywp/releases/tag/{tag}","draft":false,"assets":[{}]}}"#,
+            assets.join(",")
+        )
+    }
+
+    fn official(tag: &str, asset: &str) -> String {
+        format!("https://github.com/rustywp/rustywp/releases/download/{tag}/{asset}")
+    }
+
     #[test]
     fn parse_release_ok() {
-        let json = r#"{"tag_name":"v0.12.0","name":"RustyWP 0.12.0",
-            "html_url":"https://github.com/rustywp/rustywp/releases/tag/v0.12.0",
-            "draft":false,"prerelease":false,"body":"notes"}"#;
-        let update = parse_github_release(json).unwrap();
-        assert_eq!(update.latest, "0.12.0");
-        assert_eq!(
-            update.url,
-            "https://github.com/rustywp/rustywp/releases/tag/v0.12.0"
+        let json = release_json(
+            "v0.19.0",
+            &[
+                ("rustywp-linux-x86_64", &official("v0.19.0", "rustywp-linux-x86_64")),
+                (
+                    "rustywp-linux-x86_64.sha256",
+                    &official("v0.19.0", "rustywp-linux-x86_64.sha256"),
+                ),
+                ("rustywp-macos-aarch64", &official("v0.19.0", "rustywp-macos-aarch64")),
+                (
+                    "rustywp-macos-aarch64.sha256",
+                    &official("v0.19.0", "rustywp-macos-aarch64.sha256"),
+                ),
+            ],
         );
-        assert_eq!(update.notes_url, update.url);
-        // Bare version tags work too.
-        let bare = r#"{"tag_name":"1.0.0-rc.1","html_url":"https://github.com/x/y"}"#;
-        assert_eq!(parse_github_release(bare).unwrap().latest, "1.0.0-rc.1");
+        let rel = parse_release_info(&json, "linux", "x86_64").unwrap();
+        assert_eq!(rel.latest, "0.19.0");
+        assert_eq!(rel.tag, "v0.19.0");
+        assert_eq!(
+            rel.notes_url,
+            "https://github.com/rustywp/rustywp/releases/tag/v0.19.0"
+        );
+        let asset = rel.asset.unwrap();
+        assert_eq!(asset.name, "rustywp-linux-x86_64");
+        assert_eq!(asset.binary_url, official("v0.19.0", "rustywp-linux-x86_64"));
+        assert_eq!(
+            asset.checksum_url,
+            official("v0.19.0", "rustywp-linux-x86_64.sha256")
+        );
+        // Other platform picks its own asset; unknown platform: none.
+        assert_eq!(
+            parse_release_info(&json, "macos", "aarch64")
+                .unwrap()
+                .asset
+                .unwrap()
+                .name,
+            "rustywp-macos-aarch64"
+        );
+        assert!(parse_release_info(&json, "windows", "x86_64")
+            .unwrap()
+            .asset
+            .is_none());
+        // Bare version tags work too (no assets = no one-click offer).
+        let bare = r#"{"tag_name":"1.0.0-rc.1"}"#;
+        let rel = parse_release_info(bare, "linux", "x86_64").unwrap();
+        assert_eq!(rel.latest, "1.0.0-rc.1");
+        assert!(rel.asset.is_none());
+    }
+
+    #[test]
+    fn parse_release_asset_requires_checksum_and_official_urls() {
+        // Binary without .sha256: never installable.
+        let json = release_json(
+            "v0.19.0",
+            &[("rustywp-linux-x86_64", &official("v0.19.0", "rustywp-linux-x86_64"))],
+        );
+        assert!(parse_release_info(&json, "linux", "x86_64")
+            .unwrap()
+            .asset
+            .is_none());
+        // Checksum without binary: same.
+        let json = release_json(
+            "v0.19.0",
+            &[(
+                "rustywp-linux-x86_64.sha256",
+                &official("v0.19.0", "rustywp-linux-x86_64.sha256"),
+            )],
+        );
+        assert!(parse_release_info(&json, "linux", "x86_64")
+            .unwrap()
+            .asset
+            .is_none());
+        // Right names, wrong host/repo/tag: refused.
+        for bad in [
+            "https://evil.example/rustywp-linux-x86_64",
+            "https://github.com/evil/rustywp/releases/download/v0.19.0/rustywp-linux-x86_64",
+            "https://github.com/rustywp/rustywp/releases/download/v9.9.9/rustywp-linux-x86_64",
+            "http://github.com/rustywp/rustywp/releases/download/v0.19.0/rustywp-linux-x86_64",
+        ] {
+            let json = release_json(
+                "v0.19.0",
+                &[
+                    ("rustywp-linux-x86_64", bad),
+                    (
+                        "rustywp-linux-x86_64.sha256",
+                        &official("v0.19.0", "rustywp-linux-x86_64.sha256"),
+                    ),
+                ],
+            );
+            assert!(
+                parse_release_info(&json, "linux", "x86_64")
+                    .unwrap()
+                    .asset
+                    .is_none(),
+                "refused: {bad}"
+            );
+        }
     }
 
     #[test]
@@ -520,19 +1250,238 @@ mod tests {
         for json in [
             "not json",
             "{}",
-            r#"{"tag_name":"v1.0.0"}"#,                 // no url
-            r#"{"html_url":"https://github.com/x/y"}"#, // no tag
-            r#"{"tag_name":"","html_url":"https://github.com/x/y"}"#, // empty tag
-            r#"{"tag_name":"nightly","html_url":"https://github.com/x/y"}"#,
-            r#"{"tag_name":"v1..2","html_url":"https://github.com/x/y"}"#,
+            r#"{"html_url":"https://github.com/rustywp/rustywp/releases/tag/v1.0.0"}"#, // no tag
+            r#"{"tag_name":""}"#,       // empty tag
+            r#"{"tag_name":"nightly"}"#,
+            r#"{"tag_name":"v1..2"}"#,
+            // html_url must agree with the tag on the official repo.
             r#"{"tag_name":"v1.0.0","html_url":"javascript:alert(1)"}"#,
-            r#"{"tag_name":"v1.0.0","html_url":"http://github.com/x/y"}"#,
-            r#"{"tag_name":"v1.0.0","html_url":"https://github.com/x y"}"#,
-            r#"{"tag_name":"v1.0.0","html_url":"https://github.com/x/y","draft":true}"#,
-            r#"{"tag_name":123,"html_url":"https://github.com/x/y"}"#,
+            r#"{"tag_name":"v1.0.0","html_url":"https://github.com/x/y"}"#,
+            r#"{"tag_name":"v1.0.0","html_url":"https://github.com/rustywp/rustywp/releases/tag/v2.0.0"}"#,
+            r#"{"tag_name":"v1.0.0","draft":true}"#,
+            r#"{"tag_name":123}"#,
         ] {
-            assert!(parse_github_release(json).is_none(), "rejected: {json}");
+            assert!(
+                parse_release_info(json, "linux", "x86_64").is_none(),
+                "rejected: {json}"
+            );
         }
+    }
+
+    #[test]
+    fn platform_asset_selection() {
+        assert_eq!(platform_asset_name("linux", "x86_64").unwrap(), "rustywp-linux-x86_64");
+        assert_eq!(platform_asset_name("linux", "aarch64").unwrap(), "rustywp-linux-aarch64");
+        assert_eq!(platform_asset_name("macos", "x86_64").unwrap(), "rustywp-macos-x86_64");
+        assert_eq!(platform_asset_name("macos", "aarch64").unwrap(), "rustywp-macos-aarch64");
+        // uname aliases from install.sh.
+        assert_eq!(platform_asset_name("darwin", "arm64").unwrap(), "rustywp-macos-aarch64");
+        assert_eq!(platform_asset_name("linux", "amd64").unwrap(), "rustywp-linux-x86_64");
+        for (os, arch) in [
+            ("windows", "x86_64"),
+            ("linux", "arm"),
+            ("linux", "x86"),
+            ("freebsd", "x86_64"),
+            ("", ""),
+        ] {
+            assert!(platform_asset_name(os, arch).is_none(), "{os}/{arch}");
+        }
+    }
+
+    #[test]
+    fn download_url_validation_is_exact() {
+        let good = official("v0.19.0", "rustywp-linux-x86_64");
+        assert!(valid_download_url(&good, "v0.19.0", "rustywp-linux-x86_64"));
+        for bad in [
+            "https://github.com/rustywp/rustywp/releases/download/v0.19.0/rustywp-linux-x86_64?x=1",
+            "https://github.com/rustywp/rustywp/releases/download/v0.19.0/rustywp-linux-x86_64#frag",
+            "https://github.com:443/rustywp/rustywp/releases/download/v0.19.0/rustywp-linux-x86_64",
+            "https://user@github.com/rustywp/rustywp/releases/download/v0.19.0/rustywp-linux-x86_64",
+            "https://github.com.evil.example/rustywp/rustywp/releases/download/v0.19.0/rustywp-linux-x86_64",
+            "https://github.com/rustywp/rustywp/releases/download/v0.19.0/../rustywp-linux-x86_64",
+            "https://github.com/rustywp/rustywp/releases/download/v0.19.0/rustywp-macos-aarch64",
+            "https://github.com/rustywp/rustywp/releases/download/v0.19.0/rustywp-linux-x86_64.sha256",
+            "https://github.com/rustywp/rustywp/releases/download/v0.19.0%2Frustywp-linux-x86_64",
+            "https://GITHUB.COM/rustywp/rustywp/releases/download/v0.19.0/rustywp-linux-x86_64",
+        ] {
+            assert!(
+                !valid_download_url(bad, "v0.19.0", "rustywp-linux-x86_64"),
+                "refused: {bad}"
+            );
+        }
+        // Traversal hiding in tag/asset segments.
+        assert!(!valid_download_url(&good, "../v0.19.0", "rustywp-linux-x86_64"));
+        assert!(!valid_download_url(&good, "v0.19.0", "../rustywp-linux-x86_64"));
+    }
+
+    #[test]
+    fn redirect_targets_only_github_cdn() {
+        for good in [
+            "https://objects.githubusercontent.com/github-production-release-asset/1/abc?sig=x",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/abc?sig=x",
+        ] {
+            let (host, path) = valid_redirect_target(good).unwrap();
+            assert!(ASSET_CDN_HOSTS.contains(&host.as_str()));
+            assert!(path.starts_with("/github-production-release-asset/"));
+        }
+        for bad in [
+            "http://objects.githubusercontent.com/x",
+            "https://evil.example/x",
+            "https://objects.githubusercontent.com.evil.example/x",
+            "https://raw.githubusercontent.com/x",
+            "https://objects.githubusercontent.com:443/x",
+            "https://user@objects.githubusercontent.com/x",
+            "https://objects.githubusercontent.com/x#frag",
+            "https://objects.githubusercontent.com/x y",
+            "https://objects.githubusercontent.com",
+            "//objects.githubusercontent.com/x",
+        ] {
+            assert!(valid_redirect_target(bad).is_none(), "refused: {bad}");
+        }
+    }
+
+    #[test]
+    fn checksum_parse_and_verify() {
+        let bytes = b"new binary bytes";
+        let hash = sha256_hex(bytes);
+        assert!(verify_checksum(bytes, &hash));
+        assert!(verify_checksum(bytes, &hash.to_ascii_uppercase()));
+        assert!(!verify_checksum(b"tampered", &hash));
+        assert!(!verify_checksum(bytes, "abc"));
+        assert!(!verify_checksum(bytes, &"z".repeat(64)));
+        // sha256sum / shasum formats.
+        assert_eq!(
+            parse_checksum_file(&format!("{hash}  rustywp-linux-x86_64\n"), "rustywp-linux-x86_64"),
+            Some(hash.clone())
+        );
+        assert_eq!(
+            parse_checksum_file(&format!("{hash} *rustywp-linux-x86_64"), "rustywp-linux-x86_64"),
+            Some(hash.clone())
+        );
+        assert_eq!(parse_checksum_file(&hash, "rustywp-linux-x86_64"), Some(hash.clone()));
+        // Wrong filename, extra lines, junk: refused.
+        assert!(parse_checksum_file(
+            &format!("{hash}  rustywp-macos-aarch64"), "rustywp-linux-x86_64").is_none());
+        assert!(parse_checksum_file(
+            &format!("{hash}  rustywp-linux-x86_64\n{hash}  other"), "rustywp-linux-x86_64").is_none());
+        assert!(parse_checksum_file("not a checksum", "rustywp-linux-x86_64").is_none());
+        assert!(parse_checksum_file("", "rustywp-linux-x86_64").is_none());
+    }
+
+    #[test]
+    fn executable_magic_gate() {
+        assert!(looks_like_executable(b"\x7fELF....", "linux"));
+        assert!(!looks_like_executable(b"<html>404</html>", "linux"));
+        assert!(looks_like_executable(b"\xcf\xfa\xed\xfe....", "macos"));
+        assert!(looks_like_executable(b"\xca\xfe\xba\xbe....", "macos"));
+        assert!(!looks_like_executable(b"\x7fELF....", "macos"));
+        assert!(!looks_like_executable(b"", "linux"));
+        assert!(!looks_like_executable(b"\x7fELF....", "windows"));
+    }
+
+    #[test]
+    fn dev_build_paths_are_blocked() {
+        for dev in [
+            "/home/u/rustywp/core/target/debug/rustywp",
+            "/home/u/rustywp/core/target/release/rustywp",
+            "/home/u/rustywp/core/target/debug/deps/rustywp-abc123",
+        ] {
+            assert!(exe_blocker(Path::new(dev)).is_some(), "{dev}");
+        }
+        for installed in [
+            "/home/u/.local/bin/rustywp",
+            "/usr/local/bin/rustywp",
+            "/opt/rustywp/rustywp",
+            "/home/u/targets/rustywp",
+        ] {
+            assert!(exe_blocker(Path::new(installed)).is_none(), "{installed}");
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rustywp-update-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn install_binary_swaps_and_keeps_backup() {
+        let dir = temp_dir("swap");
+        let exe = dir.join("rustywp");
+        std::fs::write(&exe, b"old binary").unwrap();
+        let new = b"\x7fELF new binary";
+        let backup = install_binary(&exe, new, &sha256_hex(new), "0.18.1").unwrap();
+        assert_eq!(backup, dir.join("rustywp.bak-0.18.1"));
+        assert_eq!(std::fs::read(&exe).unwrap(), new);
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(
+                std::fs::metadata(&exe).unwrap().permissions().mode() & 0o111,
+                0,
+                "installed binary must be executable"
+            );
+        }
+        // Second update never overwrites the first rollback copy.
+        let newer = b"\x7fELF newer binary";
+        let backup2 = install_binary(&exe, newer, &sha256_hex(newer), "0.18.1").unwrap();
+        assert_eq!(backup2, dir.join("rustywp.bak-0.18.1-1"));
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old binary");
+        assert_eq!(std::fs::read(&backup2).unwrap(), new);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn install_binary_checksum_mismatch_changes_nothing() {
+        let dir = temp_dir("mismatch");
+        let exe = dir.join("rustywp");
+        std::fs::write(&exe, b"old binary").unwrap();
+        let err = install_binary(&exe, b"evil bytes", &sha256_hex(b"other"), "0.18.1")
+            .unwrap_err();
+        assert!(err.contains("checksum"), "{err}");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old binary");
+        assert!(!dir.join("rustywp.bak-0.18.1").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn install_binary_unwritable_location_changes_nothing() {
+        // Parent path is a file: temp creation must fail cleanly and
+        // the "binary" stays untouched (same error path as a
+        // read-only install folder).
+        let dir = temp_dir("unwritable");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let exe = blocker.join("rustywp");
+        let new = b"\x7fELF new";
+        let err = install_binary(&exe, new, &sha256_hex(new), "0.18.1").unwrap_err();
+        assert!(err.contains("read-only"), "{err}");
+        assert_eq!(std::fs::read(&blocker).unwrap(), b"not a directory");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_binary_follows_symlink_to_real_target() {
+        let dir = temp_dir("symlink");
+        let real = dir.join("rustywp-real");
+        std::fs::write(&real, b"old binary").unwrap();
+        let link = dir.join("rustywp");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let new = b"\x7fELF new binary";
+        let backup = install_binary(&link, new, &sha256_hex(new), "0.18.1").unwrap();
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&real).unwrap(), new);
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old binary");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn entry(kind: &str, slug: &str, version: &str) -> crate::registry::Entry {
@@ -577,7 +1526,7 @@ mod tests {
     fn self_update_instructions_are_honest() {
         let text = self_update_instructions();
         assert!(text.contains(CURRENT));
-        assert!(text.contains("does not update itself"));
+        assert!(text.contains("One-click update"));
         assert!(text.contains("backup"));
         assert!(text.contains(RELEASES_URL));
     }

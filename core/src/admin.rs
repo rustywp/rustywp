@@ -357,6 +357,9 @@ pub(crate) fn layout_active(title: &str, user: Option<&User>, csrf: &str, body: 
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">
         <title>{} · RustyWP Admin</title>
+        <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+        <link rel="icon" type="image/png" sizes="180x180" href="/favicon.png">
+        <link rel="apple-touch-icon" href="/favicon.png">
         <link rel="preconnect" href="https://fonts.googleapis.com">
         <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
         <link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@700;800&family=Nunito:wght@400;600;700;800;900&display=swap" rel="stylesheet">
@@ -3275,47 +3278,184 @@ pub async fn drain_mail(State(state): State<AppState>, headers: HeaderMap,
 }
 
 pub async fn updates_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let s = match require_admin(&state, &headers) { Ok(s) => s, Err(r) => return r };
+    let s = match require_admin(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     // Network checks off the async runtime; failures shown honestly.
     let state2 = state.clone();
     let (core, registry_rows) = tokio::task::spawn_blocking(move || {
-        let core = updates::check_core();
+        let core = updates::latest_release();
         let source = registry::registry_source(&state2);
-        let rows = match registry::fetch_index(&source, registry::Policy::from_env()) {
-            Ok(index) => {
-                let mut installed: Vec<(String, String, String)> = plugin::discover(&state2)
-                    .into_iter().filter_map(|p| p.manifest.map(|m|
-                        ("plugin".to_string(), p.slug, m.version))).collect();
-                installed.extend(theme::discover(&state2.themes).into_iter()
-                    .filter_map(|t| t.manifest.map(|m|
-                        ("theme".to_string(), t.slug, m.version))));
-                updates::registry_updates(&index.entries, &installed)
-            }
-            Err(_) => vec![],
-        };
+        let rows =
+            match registry::fetch_index(&source, registry::Policy::from_env()) {
+                Ok(index) => {
+                    let mut installed: Vec<(String, String, String)> = plugin::discover(&state2)
+                        .into_iter()
+                        .filter_map(|p| {
+                            p.manifest
+                                .map(|m| ("plugin".to_string(), p.slug, m.version))
+                        })
+                        .collect();
+                    installed.extend(theme::discover(&state2.themes).into_iter().filter_map(|t| {
+                        t.manifest.map(|m| ("theme".to_string(), t.slug, m.version))
+                    }));
+                    updates::registry_updates(&index.entries, &installed)
+                }
+                Err(_) => vec![],
+            };
         (core, rows)
-    }).await.unwrap_or_else(|_| (Err("update check failed".into()), vec![]));
+    })
+    .await
+    .unwrap_or_else(|_| (Err("update check failed".into()), vec![]));
     let core_html = match &core {
-        Ok(Some(u)) => format!(r#"<p><span class="badge pending">Update available</span>
-            RustyWP {} → <strong>{}</strong></p>
-            <p><a href="{}" target="_blank" rel="noopener">Release notes ↗</a></p>
-            <pre>{}</pre>"#, updates::CURRENT, esc(&u.latest), esc(&u.url),
-            esc(&updates::self_update_instructions())),
-        Ok(None) => format!(r#"<p><span class="badge approved">Up to date</span>
-            RustyWP {} is the latest release.</p>"#, updates::CURRENT),
-        Err(e) => format!(r#"<p class="muted">Could not check for core updates ({}).
+        Ok(rel) if updates::is_newer(&rel.latest, updates::CURRENT) => {
+            let action = if let Some(blocker) = updates::current_exe_blocker() {
+                format!(
+                    r#"<p class="err">{}</p><pre>{}</pre>"#,
+                    esc(&blocker),
+                    esc(&updates::self_update_instructions())
+                )
+            } else if rel.asset.is_some() {
+                let docker = updates::environment_warning()
+                    .map(|w| format!(r#"<p class="muted">{}</p>"#, esc(w)))
+                    .unwrap_or_default();
+                format!(
+                    r#"<form method="post" action="/admin/updates/apply"
+                    data-confirm="Download RustyWP {} and replace this binary? The current version is kept as a backup, and you restart RustyWP afterwards to finish.">
+                    <input type="hidden" name="csrf" value="{}">
+                    <button class="btn" type="submit">Update to latest</button></form>
+                    <p class="muted">Downloads the official binary for this system from
+                    GitHub, verifies its checksum before installing, and keeps the current
+                    binary as <code>rustywp.bak-{}</code> for rollback. This process keeps
+                    serving {} until you restart it.</p>{docker}"#,
+                    esc(&rel.latest),
+                    s.csrf,
+                    updates::CURRENT,
+                    updates::CURRENT
+                )
+            } else {
+                format!(
+                    r#"<p class="muted">That release has no checksum-verified binary
+                    for this system, so one-click update is not offered.</p><pre>{}</pre>"#,
+                    esc(&updates::self_update_instructions())
+                )
+            };
+            format!(
+                r#"<p><span class="badge pending">Update available</span>
+                RustyWP {} → <strong>{}</strong></p>
+                <p><a href="{}" target="_blank" rel="noopener">Release notes ↗</a></p>
+                {action}"#,
+                updates::CURRENT,
+                esc(&rel.latest),
+                esc(&rel.notes_url)
+            )
+        }
+        Ok(rel) => format!(
+            r#"<p><span class="badge approved">Up to date</span>
+            You run RustyWP {}; the latest release is {}.</p>"#,
+            updates::CURRENT,
+            esc(&rel.latest)
+        ),
+        Err(e) => format!(
+            r#"<p class="muted">Could not check for core updates ({}).
             You run RustyWP {}. <a href="{}" target="_blank" rel="noopener">Releases ↗</a></p>"#,
-            esc(e), updates::CURRENT, updates::RELEASES_URL),
+            esc(e),
+            updates::CURRENT,
+            updates::RELEASES_URL
+        ),
     };
     let reg_html = if registry_rows.is_empty() {
         "<p class=\"muted\">No plugin/theme updates found in the registry.</p>".to_string()
     } else {
-        let rows: String = registry_rows.iter().map(|(slug, cur, new)| format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>", esc(slug), esc(cur), esc(new))).collect();
-        format!(r#"<table><tr><th>Package</th><th>Installed</th><th>Available</th></tr>{rows}</table>
-            <p class="muted">Install the new version from Admin → Registry (checksum-verified).</p>"#)
+        let rows: String = registry_rows
+            .iter()
+            .map(|(slug, cur, new)| {
+                format!(
+                    "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    esc(slug),
+                    esc(cur),
+                    esc(new)
+                )
+            })
+            .collect();
+        format!(
+            r#"<table><tr><th>Package</th><th>Installed</th><th>Available</th></tr>{rows}</table>
+            <p class="muted">Install the new version from Admin → Registry (checksum-verified).</p>"#
+        )
     };
-    layout("Updates", Some(&s.user), &s.csrf, &format!(
-        r#"<h1>Updates</h1><div class="card"><h2>Core</h2>{core_html}</div>
-           <div class="card"><h2>Plugins &amp; themes</h2>{reg_html}</div>"#)).into_response()
+    layout(
+        "Updates",
+        Some(&s.user),
+        &s.csrf,
+        &format!(
+            r#"<h1>Updates</h1><div class="card"><h2>Core</h2>{core_html}</div>
+           <div class="card"><h2>Plugins &amp; themes</h2>{reg_html}</div>"#
+        ),
+    )
+    .into_response()
+}
+
+/// One-click self-update: admin role + CSRF only. The download,
+/// checksum verification and atomic binary swap live in
+/// `updates::perform_self_update`; this handler only gates, runs it
+/// off the async runtime, and reports honestly — including that a
+/// restart is still required (the old process keeps serving).
+pub async fn updates_apply(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<CsrfForm>,
+) -> Response {
+    let s = match require_admin(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if let Err(r) = check_csrf(&s, &f.csrf) {
+        return r;
+    }
+    let username = s.user.username.clone();
+    let result = tokio::task::spawn_blocking(updates::perform_self_update).await
+        .unwrap_or_else(|_| Err("The update stopped unexpectedly. Nothing was                                  changed; try again.".to_string()));
+    let body = match &result {
+        Ok(updates::UpdateOutcome::Updated { from, to, backup }) => {
+            eprintln!("[rustywp] updates: admin {username} self-updated {from} -> {to}");
+            format!(
+                r#"<h1>Update installed 🦀</h1><div class="card">
+                <p><span class="badge pending">Restart needed</span>
+                RustyWP <strong>{}</strong> is installed; this process is still
+                serving {} until you restart it.</p>
+                <p>Restart RustyWP the way you normally start it (service, container,
+                or terminal), then reload this page — it should show {}.</p>
+                <p class="muted">The previous binary is kept at <code>{}</code>.
+                If the new version misbehaves after restart, stop RustyWP, put that
+                file back in place of the current binary, and start again.</p>
+                <p><a class="btn" href="/admin/updates">← Updates</a></p></div>"#,
+                esc(to),
+                esc(from),
+                esc(to),
+                esc(&backup.display().to_string())
+            )
+        }
+        Ok(updates::UpdateOutcome::AlreadyLatest { latest }) => format!(
+            r#"<h1>Already up to date 🦀</h1><div class="card">
+               <p>You run RustyWP {}; the latest release is {}. Nothing was changed.</p>
+               <p><a class="btn" href="/admin/updates">← Updates</a></p></div>"#,
+            updates::CURRENT,
+            esc(latest)
+        ),
+        Err(e) => {
+            eprintln!("[rustywp] updates: admin {username} self-update failed: {e}");
+            format!(
+                r#"<h1>Update did not happen</h1><div class="card">
+                <p class="err">{}</p>
+                <p class="muted">You still run RustyWP {}.</p>
+                <details><summary>Update manually instead</summary><pre>{}</pre></details>
+                <p><a class="btn" href="/admin/updates">← Updates</a></p></div>"#,
+                esc(e),
+                updates::CURRENT,
+                esc(&updates::self_update_instructions())
+            )
+        }
+    };
+    layout("Updates", Some(&s.user), &s.csrf, &body).into_response()
 }

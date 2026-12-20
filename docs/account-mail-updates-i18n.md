@@ -50,11 +50,20 @@ UI yet.
 
 ## Updates
 
-Admin → Updates checks GitHub releases for a newer RustyWP and the
-registry for newer plugin/theme versions, with release-notes links.
-Self-update is **not** automatic: download the new binary, keep the old
-one as rollback, swap, restart (instructions on the page). Plugin/theme
-updates install through Admin → Registry (checksum-verified).
+Admin → Updates shows your version vs the latest GitHub release and
+checks the registry for newer plugin/theme versions. When a newer
+release publishes a binary for your platform, **Update to latest**
+(admin only) downloads it from the official `rustywp/rustywp` GitHub
+release, verifies its published SHA-256 checksum (mandatory — a
+missing or mismatching checksum installs nothing), swaps it in
+atomically, and keeps the old binary as `rustywp.bak-<version>` for
+rollback. RustyWP does **not** restart itself: the old process keeps
+serving until you restart it, which is also your rollback point.
+One-click is refused for dev (`cargo run`) builds and read-only
+install folders, with manual instructions instead; in Docker it warns
+that the swap lasts only until the container is recreated. Nothing
+updates automatically or in the background. Plugin/theme updates
+install through Admin → Registry (checksum-verified).
 
 ## Languages (i18n)
 

@@ -35,11 +35,22 @@ const MAX_CHAIN_DEPTH: usize = 4;
 
 const BUILTIN_MANIFEST: &str = include_str!("../themes/rusty/theme.toml");
 const BUILTIN_CSS: &str = include_str!("../themes/rusty/style.css");
+/// Rusty mascot favicon, embedded in the binary and served at the
+/// site root (/favicon.ico + /favicon.png, see main.rs) so every
+/// install has one out of the box — including admin/login pages and
+/// custom themes whose header forgets the <link rel="icon"> (browsers
+/// fetch /favicon.ico by default). Also in BUILTIN_ASSETS below, so a
+/// disk theme can override the /theme-assets/assets/favicon.* copy.
+pub const FAVICON_ICO: &[u8] = include_bytes!("../themes/rusty/assets/favicon.ico");
+pub const FAVICON_PNG: &[u8] = include_bytes!("../themes/rusty/assets/favicon.png");
+
 /// Built-in theme assets, served at /theme-assets/assets/<name> when no
 /// theme in the chain ships its own file of that name. Fixed allowlist:
-/// the motion script, the self-hosted font subsets (SIL OFL 1.1), and
-/// the geometric sample-post covers seeded on fresh installs.
+/// the motion script, the self-hosted font subsets (SIL OFL 1.1), the
+/// favicon, and the geometric sample-post covers seeded on fresh installs.
 const BUILTIN_ASSETS: &[(&str, &[u8])] = &[
+    ("favicon.ico", FAVICON_ICO),
+    ("favicon.png", FAVICON_PNG),
     ("theme.js", include_bytes!("../themes/rusty/assets/theme.js")),
     ("baloo2-latin.woff2", include_bytes!("../themes/rusty/assets/baloo2-latin.woff2")),
     ("baloo2-latin-ext.woff2", include_bytes!("../themes/rusty/assets/baloo2-latin-ext.woff2")),
@@ -648,7 +659,8 @@ pub fn render(state: &AppState, candidates: &[String], ctx: Value) -> String {
     }
     let title = db::esc(&load_customizer(&state.db()).title);
     format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-             <title>{title}</title></head><body><h1>{title}</h1>\
+             <title>{title}</title><link rel=\"icon\" href=\"/favicon.ico\">\
+             </head><body><h1>{title}</h1>\
              <p>Rusty dropped a page. Please try again in a moment. 🦀</p></body></html>")
 }
 

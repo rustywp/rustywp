@@ -87,6 +87,20 @@ async fn theme_assets(State(state): State<AppState>, Path(rel): Path<String>) ->
     }
 }
 
+/// Site-root favicon: the Rusty mascot, embedded in the binary
+/// (theme::FAVICON_*). Served at the root — not only under
+/// /theme-assets/ — because browsers fetch /favicon.ico by default
+/// even when a custom theme's header has no <link rel="icon">, and
+/// the admin/login pages link here too. ETag + Cache-Control come
+/// from the http_cache middleware (long-cache branch, like assets).
+fn favicon(mime: &'static str, bytes: &'static [u8]) -> Response {
+    ([(header::CONTENT_TYPE, mime),
+      (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+      (header::CONTENT_SECURITY_POLICY, "sandbox")], bytes).into_response()
+}
+async fn favicon_ico() -> Response { favicon("image/x-icon", theme::FAVICON_ICO) }
+async fn favicon_png() -> Response { favicon("image/png", theme::FAVICON_PNG) }
+
 async fn home(State(state): State<AppState>) -> Html<String> {
     let raw: Vec<Post> = {
         let c = state.db();
@@ -636,7 +650,7 @@ async fn http_cache(State(state): State<AppState>, req: axum::extract::Request, 
     };
     let etag = format!("\"{}\"", hex::encode_short(&Sha256::digest(&bytes)));
     let cc = if path.starts_with("/uploads/") || path.starts_with("/theme-assets/")
-        || path == "/admin.js" {
+        || path == "/admin.js" || path == "/favicon.ico" || path == "/favicon.png" {
         "public, max-age=3600"
     } else {
         "public, max-age=60, s-maxage=300, stale-while-revalidate=600"
@@ -687,6 +701,8 @@ fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(home))
         .route("/up", get(health))
+        .route("/favicon.ico", get(favicon_ico))
+        .route("/favicon.png", get(favicon_png))
         .route("/admin.js", get(admin_js))
         .route("/admin-editor.js", get(admin_editor_js))
         .route("/admin-assets/editorjs.js", get(editorjs_js))
@@ -722,6 +738,7 @@ fn router(state: AppState) -> Router {
         .route("/admin/profile/totp/confirm", post(admin::totp_confirm))
         .route("/admin/profile/totp/disable", post(admin::totp_disable))
         .route("/admin/updates", get(admin::updates_page))
+        .route("/admin/updates/apply", post(admin::updates_apply))
         .route("/admin/settings/drain-mail", post(admin::drain_mail))
         .route("/admin/settings/smtp", post(admin::save_smtp))
         .route("/admin/settings/smtp/test", post(admin::test_smtp))

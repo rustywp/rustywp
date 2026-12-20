@@ -6,12 +6,23 @@ All notable changes to RustyWP. Format loosely follows
 
 Install or update: `curl -fsSL https://rustywp.com/install.sh | sh`
 
-## Unreleased
+## v0.19.0 — 2026-12-20
 
-- Admin sidebar logo reads as one word, **RustyWP** (flex gap no longer
-  splits it).
-- Built-in theme marquee strip runs full width, edge to edge, like
-  rustywp.com.
+- One-click self-update in Admin → Updates: current vs latest GitHub
+  release, "Update to latest" (admin + CSRF) downloads the official
+  platform binary, verifies its published SHA-256 (mandatory), swaps
+  atomically, keeps `rustywp.bak-<version>` for rollback, and asks you
+  to restart — it never restarts itself. Dev builds, read-only install
+  folders and releases without a checksum get manual instructions.
+
+- Favicon: every install now shows the Rusty mascot in the browser tab.
+  Embedded in the binary, served at `/favicon.ico` + `/favicon.png`, and
+  linked from the built-in theme, admin and login pages.
+
+## v0.18.1 — 2026-12-19
+
+- Admin sidebar logo reads as one word, **RustyWP**.
+- Built-in theme marquee strip runs full width, edge to edge.
 
 ## v0.18.0 — 2026-12-19
 

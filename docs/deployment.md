@@ -39,9 +39,15 @@ yet. Restore is in the same admin page and preserves your admin session.
 
 ## Upgrades
 
-Replace the binary and restart. Schema migrations run on boot and upgrade
-older databases in place. Take a backup first; keep the old binary for
-rollback. There is no built-in auto-updater yet.
+Admin → Updates offers one-click update when a newer release publishes
+a checksum-verified binary for your platform: it downloads only from
+the official GitHub release, verifies the SHA-256, swaps the binary
+atomically, and keeps `rustywp.bak-<version>` for rollback. You restart
+the process yourself to finish (under systemd/Docker, restart the
+service/container; in Docker, updating the image is the durable path,
+since an in-container swap is lost on recreate). Manual path: replace
+the binary and restart. Schema migrations run on boot and upgrade
+older databases in place. Take a backup first either way.
 
 ## Docker
 
