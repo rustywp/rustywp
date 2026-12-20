@@ -1,14 +1,9 @@
 name: Release
 # Tag a release (git tag v0.9.0 && git push --tags) to publish prebuilt
-# binaries named rustywp-{linux|macos}-{x86_64|aarch64} + .sha256 —
+# binaries named rustywp-{linux|macos}-{x86_64|aarch64} and
+# rustywp-windows-x86_64.exe, each + .sha256 —
 # exactly what rustywp.com/install.sh downloads and verifies.
 on:
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Existing release tag to build and publish assets for"
-        required: true
-        type: string
   push:
     tags: ["v*"]
 permissions:
@@ -28,14 +23,15 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             asset: rustywp-macos-aarch64
-          - os: macos-latest
+          - os: macos-13
             target: x86_64-apple-darwin
             asset: rustywp-macos-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: rustywp-windows-x86_64.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -52,8 +48,13 @@ jobs:
         working-directory: core
         run: cargo build --release --target ${{ matrix.target }}
       - name: Package + checksum
+        shell: bash
         run: |
-          cp core/target/${{ matrix.target }}/release/rustywp ${{ matrix.asset }}
+          if [ -f "core/target/${{ matrix.target }}/release/rustywp.exe" ]; then
+            cp "core/target/${{ matrix.target }}/release/rustywp.exe" "${{ matrix.asset }}"
+          else
+            cp "core/target/${{ matrix.target }}/release/rustywp" "${{ matrix.asset }}"
+          fi
           if command -v sha256sum >/dev/null; then
             sha256sum ${{ matrix.asset }} > ${{ matrix.asset }}.sha256
           else
@@ -75,6 +76,5 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
           files: dist/*
           generate_release_notes: true
