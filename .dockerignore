@@ -13,7 +13,6 @@ core/uploads
 .env
 .env.*
 docs
-scanner
 registry
 skills
 *.md

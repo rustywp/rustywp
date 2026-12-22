@@ -21,8 +21,11 @@ order below can change based on that feedback.
 3. **WooCommerce basics** — products, cart, checkout. Without this,
    shop sites cannot move. Until then WooCommerce is labelled manual.
 4. **Multisite** — one install, many sites. Agencies need this.
-5. **Auto self-update with rollback** — today updating means swapping
-   the binary yourself. One click, with a way back if it breaks.
+5. **Automatic self-update** — today updating is one click in
+   Admin → Updates (checksum-verified, previous binary kept as
+   `rustywp.bak-<version>` for rollback), but it is never automatic and
+   you restart the process yourself. Scheduled/background updates, if
+   ever, need an opt-in and a safe restart story first.
 6. **Registry signatures and ratings** — signed plugin/theme packages,
    verified before install, plus community ratings for trust.
 7. **Secrets encryption** — 2FA secrets and SMTP passwords are stored

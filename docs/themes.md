@@ -47,6 +47,7 @@ every template, so a deleted/broken active theme never takes the site down.
 | Page | `page.html`, `single.html`, `index.html` |
 | Custom type entry | `single-<kind>.html`, `single.html`, `index.html` |
 | Custom type archive | `archive-<kind>.html`, `archive.html`, `index.html` |
+| Category / tag archive | `archive-category.html` / `archive-tag.html`, `archive.html`, `index.html` |
 | Search | `search.html`, `index.html` |
 | Not found | `404.html`, `index.html` |
 
@@ -58,18 +59,33 @@ if you restyle singles.
 
 ## Template context
 
-Always: `site` (`title`, `tagline`, `accent`, `logo`, `footer`, `url`),
-`menu` (list of `{label, url}`), `page_title`.
+Always: `site` (`title`, `tagline`, `accent`, `logo`, `footer` — there
+is no `site.url`), `menu` (list of `{label, url}`), `page_title`, plus
+`seo` and `breadcrumbs`. On list pages `seo` describes the site
+(title/tagline, canonical = Site URL + `/`, or `/` when Site URL is
+blank, type `website`, image = logo) and `breadcrumbs` is empty except
+on archives.
 Lists (home/archive/search): `posts`, plus `query` (search) or
-`archive_label` (archive).
+`archive_label` (archive, with `breadcrumbs` Home → archive label).
 Single: `post`, `comments`, `comment_csrf`, `notice`, `seo`
-(`title`, `description`, `canonical`, `type`, `image`), `breadcrumbs`.
+(`title`, `description`, `canonical`, `type`, `image`), `breadcrumbs`
+(list of `{label, url}`; the last item is the entry title with an empty
+url), `page_lang`, and `translations` (list of
+`{lang, url, path, current}` for the other language versions of this
+entry; empty when it has no translation group).
 
-`post` fields: `id`, `slug`, `title`, `url`, `kind`, `status`, `categories`,
-`tags`, `excerpt`, `content` (sanitized HTML), `fields` (list of
-`{key, value}`), `meta` (map), `seo_title`, `seo_description`.
+`post` fields: `id`, `slug`, `title`, `url` (`/<slug>`), `kind`, `status`,
+`categories`, `tags`, `excerpt`, `content` (sanitized HTML), `fields`
+(list of `{key, value}`), `meta` (map), `featured_image`,
+`comments_open`, `date` (`YYYY-MM-DD`), `author` (username),
+`category_links` and `tag_links` (lists of `{name, url}`), `seo_title`,
+`seo_description`. In `fields`, underscores in the key are shown as
+spaces, so a field saved as `reading_time` appears with key
+`reading time`; `meta` keeps the real key, so use
+`post.meta.reading_time` when you need the value by name.
 Private `_`-prefixed custom fields never reach templates. Comment author
-email never reaches templates.
+email never reaches templates; a comment gives `author_name`,
+`created_at`, `body` and `body_html`.
 
 ## Safety rules for theme authors
 

@@ -6,7 +6,7 @@ One binary + SQLite + three folders. No PHP, no Node, no database server.
 
 ```sh
 cd core
-cargo build --release        # target/release/rustywp (~26 MB, wasmtime)
+cargo build --release        # target/release/rustywp (~33 MB, wasmtime)
 RUSTYWP_ADMIN_USER=you RUSTYWP_ADMIN_PASS='a-long-password' \
   PORT=8080 ./target/release/rustywp
 ```
@@ -27,15 +27,29 @@ Cloudflare) in front for TLS and public traffic; set
 | `RUSTYWP_THEMES` | `themes/` | Installed themes (folder drop-ins) |
 | `RUSTYWP_PLUGINS` | `plugins/` | Installed WASM plugins |
 | `RUSTYWP_ADMIN_USER` / `RUSTYWP_ADMIN_PASS` | `admin` / *(generated)* | First-run admin seed only (no users yet). Without `RUSTYWP_ADMIN_PASS`, a random one-time password is printed to the console once; there is no default password |
-| `RUSTYWP_SECURE_COOKIE` | unset | `1` adds `Secure` to the session cookie |
+| `RUSTYWP_SECURE_COOKIE` | unset | Only the exact value `1` adds `Secure` to the session cookie. Any other value (`true`, `yes`, `0`) does not, even though `rustywp doctor` reports the check as on whenever the variable is set at all — trust the `1`, not doctor, here |
+| `RUSTYWP_SMTP_HOST` | unset | SMTP server. Overrides the matching Admin → Settings field; see [account, mail, updates, languages](account-mail-updates-i18n.md) |
+| `RUSTYWP_SMTP_PORT` | by TLS mode | 587 STARTTLS, 465 implicit TLS, 25 off |
+| `RUSTYWP_SMTP_USER` / `RUSTYWP_SMTP_PASS` | unset | Set both or neither. Prefer env for the password: a password saved in Settings is plain text in the DB and in backups |
+| `RUSTYWP_SMTP_FROM` | SMTP user, if it is an email | From address, bare or `Name <addr>` |
+| `RUSTYWP_SMTP_TLS` | by port | `starttls`, `implicit` or `off`. Blank: implicit on port 465, STARTTLS otherwise |
+| `RUSTYWP_REGISTRY_URL` | `https://rustywp.com/registry.json` | Plugin/theme registry index. HTTPS URL, or a local file path / `file://` for a self-hosted or air-gapped registry. The Admin → Registry source form and CLI `--registry` also set this |
+| `RUSTYWP_REGISTRY_ALLOW_INSECURE_LOCAL` | unset | Dev/test only: `1` also allows `http://` registry fetches to loopback. Never set it in production |
 
 ## State to back up
 
-The DB file + `uploads/` + `themes/` + `plugins/`. **Admin → Backup**
-exports content + media as one zip (contains password hashes — keep it
-secret); themes/plugins folders are not in that zip, copy them separately.
-Schedule exports from the host (cron/systemd timer); no built-in scheduler
-yet. Restore is in the same admin page and preserves your admin session.
+The DB file + `uploads/` + `themes/` + `plugins/`. Copying those four is
+the only complete backup. **Admin → Backup** exports content + media as
+one zip, and that zip is a secret: it holds every setting (including a
+plain-text SMTP password saved in Settings), password hashes, comment
+author emails and all form submissions. Themes/plugins folders are not
+in it, and restore is lossy — featured images, post
+language/translation group, menu nesting, media alt text and
+thumbnails, 2FA and revisions do not come back, and API keys are not in
+the zip. Full list in
+[security model](security-model.md). Schedule exports from the host
+(cron/systemd timer); no built-in scheduler yet. Restore is in the same
+admin page and preserves your admin session.
 
 ## Upgrades
 
@@ -64,8 +78,10 @@ a random one-time password to `docker compose logs`; set
 ## Releases
 
 Tagging `v*` builds prebuilt binaries
-(`rustywp-{linux|macos}-{x86_64|aarch64}` + `.sha256`) via
-`.github/workflows/release.yml` — what `install.sh` downloads.
+(`rustywp-{linux|macos}-{x86_64|aarch64}` and
+`rustywp-windows-x86_64.exe`, each + `.sha256`) via
+`.github/workflows/release.yml` — what `install.sh` downloads on
+Linux/macOS; Windows users download the `.exe` directly.
 
 ## Scaling
 

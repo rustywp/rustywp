@@ -1,6 +1,11 @@
 # Third-party licences
 
-RustyWP bundles the following third-party software in the binary.
+RustyWP bundles the following third-party assets in the binary.
+This file covers the vendored/embedded assets below (Editor.js, Lucide,
+fonts). It does **not** yet reproduce the licences/notices for the Rust
+crate dependencies compiled into the binary (listed in
+`core/Cargo.lock`) — that generated list is still owed before this file
+can be called complete.
 
 ## Editor.js and official tools — Apache-2.0
 

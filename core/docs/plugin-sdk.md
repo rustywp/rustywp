@@ -142,5 +142,13 @@ provides no WASI imports, by design.
 - `create_post` can only make drafts. `page_render` HTML is sanitized.
 - `http_fetch` is GET-only, exact-host allowlist, private/loopback IPs
   refused, no redirects. https is not supported yet.
-- `send_email` queues to an outbox table; delivery transport comes later.
-- Not yet: signed packages / registry (spec'd), per-plugin rate limits.
+- `send_email` queues to an outbox table. The built-in SMTP mailer
+  drains it (Admin → Settings, or `RUSTYWP_SMTP_*` env vars); with no
+  SMTP configured the mail stays queued. Plain text, one recipient, and
+  a failed message is not retried.
+- The registry is shipped (Admin → Registry / `rustywp registry
+  install`): zips install over HTTPS after a sha256 check, but packages
+  are **not signed yet**, so that checksum is the only gate. Updating an
+  installed plugin means removing its old folder first; the installer
+  will not overwrite it.
+- Not yet: signed packages, per-plugin rate limits.

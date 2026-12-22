@@ -1,4 +1,19 @@
 # RustyWP Core — Full CMS Specification 🦀
+
+> **Read this first: this is a spec, not a feature list.** Much of what
+> follows is planned, not built. Do not assume a thing exists because it
+> is named here. In particular, these are **not built today**: SQLx,
+> PostgreSQL, multi-site / `site_id`, Redis, S3 media storage, GraphQL,
+> custom roles/capabilities, SSO/OIDC/SAML, multisite, signed packages,
+> queues/cron, and most of the corporate, commerce and AI-platform items
+> below. What actually ships today is one binary, SQLite only, three
+> roles (admin/editor/author), template themes, sandboxed WASM plugins,
+> a registry with sha256 checks, SMTP mail, REST + MCP. For the real
+> surface, read the other docs pages — [content model](content-model.md),
+> [REST API](rest-api.md), [security model](security-model.md) and
+> [deployment](deployment.md) describe what exists, including honest
+> limits. Agents: never code against this page as if it were an API.
+
 Goal: production-ready, corporate/large-site capable, developer + AI-agent friendly.
 
 ## Architecture decision

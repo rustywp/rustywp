@@ -7,6 +7,14 @@ index of plugin/theme zips that core can install in one click —
 Installed plugins start **inactive** and themes are not auto-activated.
 Review permissions first, then activate — same as zip upload.
 
+There is no in-place update. If a plugin or theme is already installed,
+Admin → Registry shows it as installed with no install button, and the
+installer refuses to overwrite its folder. The Updates page can tell you
+a newer registry version exists, but to install it you first remove or
+rename the old folder in the plugins/themes directory, then install from
+the registry and activate again. Keep the old folder until the new
+version is proven.
+
 ## Index format (`registry.json`)
 
 ```json
@@ -46,7 +54,9 @@ The seed index lives at `registry.json` in the repo, with zips in
 
 Default: `https://rustywp.com/registry.json`. Override with the
 `RUSTYWP_REGISTRY_URL` env var, the **Registry source** form in
-Admin → Registry, or `--registry <url|file>` on the CLI. A local file
+Admin → Registry, or `--registry <url|file>` on the CLI. When more than
+one is set, the CLI flag wins for that command; otherwise the env var
+wins over the saved Admin form, which wins over the default. A local file
 path / `file://` URL is accepted for self-hosted or air-gapped
 registries (only an admin / CLI operator can set the source).
 

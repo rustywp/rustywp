@@ -30,6 +30,8 @@ themes/*
 
 # Backups contain password hashes — treat as secrets
 *.zip.bak
+rustywp.bak-*
+*.exe
 backup*.zip
 rustywp-backup*.zip
 
@@ -38,7 +40,7 @@ sample-report/
 rustywp-report/
 *-report/
 
-# Python (scanner)
+# Python (scripts/load_test.py; the scanner lives in the separate WP2Rust repo)
 __pycache__/
 *.py[cod]
 .venv/

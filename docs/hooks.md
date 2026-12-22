@@ -14,10 +14,18 @@ length (64 KB cap; `page_render` HTML is ammonia-sanitized).
 
 | Hook | When | Payload |
 |---|---|---|
-| `post_published` | an entry becomes visible (create/update to published-and-due, MCP publish; not drafts, scheduled, or edits while already live) | `post{id,slug,title,kind}` |
+| `post_published` | an entry becomes visible through the post form, REST, MCP publish, or `rustywp post create/publish`; not drafts, scheduled entries, or edits while already live. Bulk publish in Admin and restoring a revision do **not** fire it (see below) | `post{id,slug,title,kind}` |
 | `comment_submitted` | a comment is stored (pending moderation) | `comment{id,author_name,body,status}`, `post{id,slug,title}` — **no email** |
 | `page_render` | a single entry page is rendered | `post{id,slug,title,kind}` — return HTML to append |
 | `form_submitted` | a built-in form submission is stored | `form{slug,name}`, `fields{...}` — includes an email field's value if the form asks for one |
+
+Two ways an entry can go live without firing `post_published` today:
+**bulk publish** on the Admin posts list, and **restoring a revision**
+that was published. If a plugin must see every publish, do not use those
+two, or publish the entry again through the post form / CLI afterwards —
+`rustywp post publish <id|slug>` fires the hook even for an entry that
+is already live, so it can also fire it twice for the same entry. Plan
+for that: make the hook handler safe to run more than once.
 
 ## Filters
 

@@ -27,7 +27,7 @@ starter activates as-is. Each scaffold's README has the exact next steps.
 Install from the registry: `rustywp registry list|install <slug>`
 (see [registry](registry.md)).
 
-## status / doctor / backup (chunk 8)
+## status / doctor / backup
 
 ```sh
 rustywp status --json    # counts, theme, pool size, active plugins
@@ -37,12 +37,18 @@ rustywp backup restore site.zip --force
 ```
 
 All commands accept `--json`. Restore refuses without `--force`.
-Backup zips contain password hashes — keep them secret. Restore always
+A backup zip is a secret: it holds every setting (including a plain-text
+SMTP password saved in Settings), password hashes, comment author
+emails and all form submissions. Restore is also lossy — featured
+images, post language/translation group, menu nesting, media alt text
+and thumbnails, 2FA and revisions do not come back, and API keys are
+not in the zip. See
+[security model](security-model.md) for the full list. Restore always
 preserves the existing admin login (converter bundles carry placeholder
 hashes, never your password); if no admin exists yet, restore creates one
 and prints a one-time password.
 
-## Content commands (chunk 9)
+## Content commands
 
 WP-CLI-style daily jobs against the local DB/dirs (same env vars as the
 server: `RUSTYWP_DB`, `RUSTYWP_THEMES`, `RUSTYWP_PLUGINS`, …):
@@ -59,15 +65,22 @@ rustywp plugin activate <slug>        # compile-checked, like Admin
 rustywp plugin deactivate <slug>
 rustywp theme list [--json]
 rustywp theme activate <slug>         # invalid/missing themes refuse
-rustywp cache clear [--json]          # running server drops pages too
+rustywp cache clear [--json]          # see the note below: limited effect
 ```
 
 `post create` is **draft by default** (publish is explicit), content is
-sanitized, author defaults to the first admin. `cache clear` bumps a
-cache-epoch setting that changes the server's content fingerprint, so a
-running server invalidates cached pages on its next request.
+sanitized, author defaults to the first admin.
 
-## Registry (chunk 10)
+`cache clear` is weaker than it looks, so do not rely on it. It bumps a
+`cache_epoch` setting in the database, but a running server does not
+read that value when it decides whether a cached page is still good, so
+its in-memory page cache usually keeps serving the old page. Cached
+pages expire on their own within about 30 seconds, and any write made
+through the server (saving a post, a comment, a form submit) clears the
+cache at once. If you changed the database directly and need the change
+live now, restart the server.
+
+## Registry
 
 ```sh
 rustywp registry list [--type plugin|theme] [--search q] [--json]

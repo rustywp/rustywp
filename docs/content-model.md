@@ -60,9 +60,13 @@ with `_` are **private**: admin-only, stripped from REST, themes and MCP.
 `author` (own entries only, comments on own posts). Passwords are argon2id;
 sessions are DB-backed cookies (HttpOnly, SameSite=Lax, 7 days, token hashed
 at rest); every admin form is CSRF-protected; login is throttled.
-Password reset + TOTP 2FA shipped (chunk 11, docs/account-mail-updates-i18n.md). Not yet: social login, SSO.
+Password reset and TOTP 2FA are built in (see
+[account, mail, updates, languages](account-mail-updates-i18n.md)).
+Not yet: social login, SSO. One exception to "authors see only their
+own": the media library lists every upload to any logged-in user. Only
+deleting a file or editing its alt text is owner-only for authors.
 
-## Block editor (chunk 9, visual editor chunk 14)
+## Block editor
 
 The post form's **visual editor** is Editor.js (Apache-2.0, vendored in
 the binary, served same-origin at `/admin-assets/editorjs.js`): click

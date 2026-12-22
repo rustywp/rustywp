@@ -4,7 +4,7 @@
 > agents (scoped keys, confirm-to-publish). Not affiliated with WordPress or Automattic.
 
 ## Docs
-- [Install](docs/install.md): install script (prebuilt releases published, first v0.10.0), source build, Docker; run `rustywp` then open 127.0.0.1:8080/admin
+- [Install](docs/install.md): install script for Linux/macOS, Windows x86_64 .exe download, source build, Docker; run `rustywp` then open 127.0.0.1:8080/admin
 - [For WordPress developers](docs/wordpress-developers.md): WP concept -> RustyWP map (hooks/filters, themes, plugins, CPT, wp-json)
 - [Getting started](docs/getting-started.md): run core, first admin, first five minutes
 - [Content model](docs/content-model.md): entries, custom types, visibility rule, roles, forms/SEO
@@ -21,7 +21,7 @@
 - [Security model](docs/security-model.md): auth, sanitization, sandbox, agent keys, known limits
 - [Deployment](docs/deployment.md): single binary, env vars, backups, upgrades
 - [Architecture](docs/architecture.md): modules and safety principles
-- [Core spec](docs/core-spec.md): frozen full-CMS specification
+- [Core spec](docs/core-spec.md): frozen full-CMS specification — a spec, not a feature list; much of it (Postgres, multisite, GraphQL, custom roles) is not built. Read the other docs for what exists today
 
 ## For agents
 - [AGENTS.md](AGENTS.md): conventions and safety rules for building on RustyWP

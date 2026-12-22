@@ -11,7 +11,12 @@ behind a permission. Honest limits at the bottom.
   SHA-256-hashed at rest. Set `RUSTYWP_SECURE_COOKIE=1` behind HTTPS.
 - CSRF token on every admin form (constant-time compare); role checks on
   every route (admin/editor/author); authors see/touch only their own
-  entries and media; others' items return 404, not 403 (no existence leak).
+  entries, and other people's entries return 404, not 403 (no existence
+  leak). Media is the exception: every logged-in user can see the whole
+  media library, including other people's uploads. Only deleting a file
+  or editing its alt text is limited to its owner (editors/admins can
+  manage anyone's). Do not upload anything to media that other logged-in
+  users must not see.
 
 ## Content and uploads
 
@@ -20,9 +25,15 @@ behind a permission. Honest limits at the bottom.
 - Media: extension allowlist, 10 MB streaming cap, server-generated
   filenames, served with `Content-Security-Policy: sandbox` + `nosniff`,
   symlink/traversal refused. Client MIME is ignored.
-- Global headers: CSP (`script-src 'self'`), `X-Frame-Options: DENY`,
-  nosniff, referrer-policy. Public forms (comments, built-in forms):
-  CSRF cookie + honeypot + rate limits.
+- Global headers: `X-Frame-Options: SAMEORIGIN` (your own site may frame
+  its pages, other sites may not), nosniff, referrer-policy
+  `same-origin`, and a CSP of `default-src 'self'; script-src 'self'`
+  with two openings: styles/fonts may load from Google Fonts
+  (`fonts.googleapis.com` / `fonts.gstatic.com`, which the admin pages
+  use), and images may load from any `https:` address plus `data:`.
+  Uploaded files are stricter: `Content-Security-Policy: sandbox`.
+  Public forms (comments, built-in forms): CSRF cookie + honeypot +
+  rate limits.
 - One visibility rule for drafts/scheduled across every public surface,
   including REST, sitemap, menus and MCP.
 
@@ -42,23 +53,44 @@ behind a permission. Honest limits at the bottom.
 
 API keys: admin-created, shown once, SHA-256-hashed at rest, read/write
 scopes, revocable, 60 calls/min, full audit log. Read = published content
-only; write = create drafts only. No anonymous access.
+only; write = create/update own drafts, and publish with
+`confirm=true` — a flag the agent can set itself, so a write key is not
+draft-only. Give an agent a read key, or review what it does, if it must
+never publish. No anonymous access.
 See [mcp-and-ai-agents.md](mcp-and-ai-agents.md).
 
 ## Imports and backups
 
 - WXR: DOCTYPE/ENTITY rejected (XXE + entity expansion impossible),
   size/item caps, single transaction, idempotent.
-- Backup zip contains password hashes — treat it as a secret. Restore
-  validates everything before swapping; content is re-sanitized; the
-  restoring admin's session is preserved. API keys/audit are **not** in
-  backups (keys stay per-install).
+- A backup zip is a secret, not just a content export. It holds every
+  setting (including a plain-text SMTP password saved in Settings, and
+  plugin settings), user password hashes and emails, comment author
+  emails, and all form submissions. Anyone with the zip has all of that.
+  Store it like a password file.
+- Restore is lossy, so a restored site is not an exact copy. These do
+  not survive a backup/restore round trip: featured images, post
+  language and translation group, comments on/off per entry, menu
+  nesting and sort order (items come back flat, in position order),
+  media alt text, dimensions and thumbnails, 2FA secrets, revisions,
+  queued/failed mail, plugin logs, and sessions. API keys and the MCP
+  audit log are not in the zip either, so a restore onto a new install
+  needs new keys. Theme and plugin folders are not in the zip; copy
+  those separately.
+- Restore validates everything before swapping; content is
+  re-sanitized; the restoring admin's account and session are preserved,
+  so a restore cannot lock that admin out. API keys stay per-install:
+  after a restore to a new install, create new keys.
 
 ## Honest limits (today)
 
-- Password reset + TOTP 2FA shipped (chunk 11); TOTP secret is not encrypted at rest. No SSO yet. Login lockout is per-username, not
+- Password reset and TOTP 2FA are built in; the TOTP secret is not
+  encrypted at rest. No SSO yet. Login lockout is per-username, not
   per-IP. Single SQLite writer (fine for small/medium sites; PostgreSQL
-  path is spec'd, not built). No signed plugin/theme packages or registry
-  yet — install only from sources you trust. `send_email` queues to an
-  outbox; no delivery transport yet. Theme authors are trusted once an
+  is a roadmap item, not built). Registry packages are SHA-256-verified
+  but not signed — install only from sources you trust. `send_email`
+  queues to an outbox and the built-in SMTP mailer sends it once SMTP is
+  configured (without SMTP it stays queued); an SMTP password saved in
+  Settings is plain text in the database and in backups. Theme authors
+  are trusted once an
   admin installs (templates may link out; CSP still blocks inline script).

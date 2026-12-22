@@ -32,7 +32,7 @@ backups. WooCommerce? Not yet — Rusty is brave, not stupid.
 | CMS | ✅ Single binary, SQLite: posts/pages/custom types, categories/tags, menus, media, comments, revisions, scheduled publishing |
 | Editor | ✅ Visual block editor (Editor.js) with image/button/gallery/form/columns tools |
 | Themes | ✅ Template themes + child themes + customizer; built-in Rusty theme embedded in the binary |
-| Plugins | ✅ Sandboxed WASM plugins, declared permissions, WordPress-style hooks and filters — no PHP, no filesystem/network access |
+| Plugins | ✅ Sandboxed WASM plugins, declared permissions, WordPress-style hooks and filters — no PHP, no filesystem or direct network access (optional host-mediated `http_fetch`, see limits below) |
 | Built-ins | ✅ SEO (sitemap, canonical, Open Graph), redirects, forms, backups/restore, WXR import |
 | Accounts | ✅ Roles (admin/editor/author), password reset, TOTP 2FA, SMTP mail |
 | API + AI agents | ✅ WordPress-shaped REST API; MCP server with scoped API keys (read = published only, publish needs explicit confirm) |
@@ -50,10 +50,15 @@ not signed; self-update is one-click in Admin → Updates but never automatic, a
 
 ## Install
 
-Prebuilt binaries (Linux/macOS, x86_64/aarch64) are published on GitHub
-Releases. The installer downloads the matching binary and verifies its
-SHA-256 checksum. Read it before piping it into a shell — it is short
-on purpose.
+Prebuilt binaries are published on GitHub Releases: Linux/macOS
+(x86_64/aarch64) and Windows (x86_64, `rustywp-windows-x86_64.exe`).
+On Linux/macOS the installer downloads the matching binary and verifies
+its SHA-256 checksum. Read it before piping it into a shell — it is
+short on purpose. On Windows, download the `.exe` from the
+[latest release](https://github.com/rustywp/rustywp/releases/latest),
+put it in a folder of its own, and run it from PowerShell or Command
+Prompt (`docs/install.md` has the step-by-step, including the
+SmartScreen warning for unsigned binaries).
 
 ```sh
 curl -fsSL https://rustywp.com/install.sh | sh
@@ -121,8 +126,8 @@ Meet Rusty, the plush crab. Voice, colours and rules: `docs/BRAND.md`.
 ## Licence
 
 Core is **AGPL-3.0**; the plugin SDK, example plugins, skills, and
-converter scaffolds are **MIT**, so anyone can build and sell
-plugins/themes without copyleft obligations. See
+converter scaffolds are **MIT**, so anyone can build and sell plugins
+without copyleft obligations. See
 [LICENSING.md](LICENSING.md), [LICENSE](LICENSE) (AGPL-3.0 core) and
 [LICENSE-MIT](LICENSE-MIT) (plugin SDK/examples/skills).
 Third-party components: [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).

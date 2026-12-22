@@ -7,7 +7,8 @@ description: Deploy a RustyWP site — single binary, env vars, reverse proxy, b
 
 One binary + SQLite + folders (`themes/`, `plugins/`, `uploads/`).
 Read `docs/deployment.md` + `docs/install.md` first; prebuilt release
-binaries are not published yet — build from source or use Docker per docs.
+binaries are published for Linux/macOS (x86_64/aarch64) and Windows
+(x86_64 `.exe`) — or build from source / use Docker per docs.
 
 ## Steps
 
@@ -25,8 +26,10 @@ binaries are not published yet — build from source or use Docker per docs.
 5. Backups: Admin → Backup export (content + media zip; contains
    password hashes — treat as secret) on a host cron schedule, plus
    filesystem copies of `themes/` + `plugins/`. Test a restore.
-6. Upgrades: back up first, replace the binary, restart — migrations
-   run in place. Verify `/up`, home, admin login, one single page.
+6. Upgrades: back up first, then Admin → Updates one-click update
+   (checksum-verified, keeps `rustywp.bak-<version>`) or replace the
+   binary manually; restart the process yourself — migrations run in
+   place. Verify `/up`, home, admin login, one single page.
 
 ## QA
 

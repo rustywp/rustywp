@@ -23,18 +23,18 @@ smaller.
 | Options API (`get_option`) | Settings + per-plugin namespaced settings | Plugins cannot read each other's or core's settings |
 | Transients / object cache | Not yet | Single binary + SQLite is fast; cache layer is on the spec, not shipped |
 | `wp_remote_get()` | `http_fetch` host call | GET-only, exact-host allowlist in manifest, private IPs refused, https not yet |
-| `wp_mail()` | `send_email` host call | Queues to an outbox; SMTP transport drains it (env-configured) |
+| `wp_mail()` | `send_email` host call | Queues to an outbox; the built-in SMTP mailer drains it (Admin → Settings, or env vars). Plain text, one recipient, failed mail is not retried |
 | Roles & capabilities | admin / editor / author + ownership rules | Fewer roles, enforced on every route |
-| Media library | Media library, extension allowlist, safe filenames | No image resizing/WebP yet |
-| Menus, widgets | Menus yes; widgets no | Use theme templates + customizer instead |
+| Media library | Media library, extension allowlist, safe filenames | WebP uploads allowed; raster images get a max-400px JPEG thumbnail and recorded dimensions. No image editing/cropping UI, no other resized sizes |
+| Menus, widgets | Menus yes; widgets no | One level of nesting can be saved in Admin, but the public menu renders flat — children show as normal items, no dropdowns. Use theme templates + customizer instead of widgets |
 | Revisions, scheduling | Both built in | Scheduled posts invisible everywhere until due |
 | Comments + moderation | Built in, pending by default | Honeypot + rate limit; email never public |
 | SEO plugins (Yoast/RankMath) | SEO built in; Yoast/RankMath meta imported from WXR | Meta/OG/Twitter, sitemap, robots, redirects, breadcrumbs |
 | Form plugins (CF7 etc.) | Forms built in | Fields, inbox, CSV export, `form_submitted` hook |
-| Backup plugins | Backup export/restore built in | Content + media zip; themes/plugins folders not included yet |
+| Backup plugins | Backup export/restore built in | Content + media zip; themes/plugins folders not included. The zip holds secrets (settings incl. plain-text SMTP password, password hashes, form submissions) and restore is lossy — see [security model](security-model.md) |
 | `wp-config.php` | Environment variables | `RUSTYWP_ADMIN_USER/PASS`, `PORT`, `RUSTYWP_DB`… see [deployment.md](deployment.md) |
 | WP-CLI | `rustywp new …`, `post list/create/publish`, `user list`, `plugin/theme list/activate`, `cache clear` | Scaffolds + content commands + `--json` for agents. See [cli.md](cli.md) |
-| Gutenberg block editor | Block editor in the post form | Paragraph/heading/image/list/quote/code/button/columns/form blocks, stored as JSON, HTML cached; raw-HTML fallback; existing posts open as paragraphs |
+| Gutenberg block editor | Block editor in the post form | Paragraph/heading/image/list/quote/code/button/columns/form/gallery/table/delimiter blocks, stored as JSON, HTML cached; raw-HTML fallback; existing posts open as paragraphs |
 | Multisite | Not yet | One binary = one site; run several binaries. See docs/account-mail-updates-i18n.md |
 | WooCommerce / Elementor | Not supported | Honest no. Converter labels these manual today |
 
@@ -83,21 +83,27 @@ only with write scope + explicit `confirm=true` from you. See
 [mcp-and-ai-agents.md](mcp-and-ai-agents.md).
 
 
-Chunk 12 (QA P0): category/tag archives (`/category/{slug}`, `/tag/{slug}`), RSS `/feed`, featured images (cards, single, `og:image`), date/author/category links on cards, comments on/off per entry (pages off by default), homepage/feed filtered to the default language, grouped left-sidebar admin with Plugins link, dashboard widgets (recent, pending, quick draft, site health) and a dismissible onboarding checklist.
+## Also built in
 
-## Admin polish (0.14.0)
+Category/tag archives (`/category/{slug}`, `/tag/{slug}`), RSS at
+`/feed`, featured images (cards, single page, `og:image`),
+date/author/category links on cards, comments on/off per entry (pages
+off by default), homepage and feed filtered to the default language.
+The admin has a grouped sidebar, dashboard widgets (recent, pending,
+quick draft, site health) and a dismissible onboarding checklist.
 
 Rich-text toolbar in the block editor (bold/italic/link, sanitized
 inline HTML), block inserter between blocks, sticky save bar, category
 checkboxes + tag suggestions, featured image picked by thumbnail.
 Media grid with search, alt-text editing and copy-URL. Posts list with
-search, status tabs and bulk publish/draft/delete. SMTP can be set in
+search, status tabs and bulk publish/draft/delete — note bulk publish
+does not fire the `post_published` hook. SMTP can be set in
 Admin → Settings (env `RUSTYWP_SMTP_*` still overrides; password never
 shown back) with a test-send button. Menus: drag to reorder, one level
-of nesting, edit items, duplicate/broken-link warnings. Customizer has
-a live preview, color picker and logo preview. Users can be edited,
-deleted and password-reset by admins (last admin protected). Fresh
-installs seed six sample posts with embedded SVG covers, demo
-categories/tags, an About page and a primary menu (deleted samples
-never re-seed). Theme folders may ship `screenshot.png|jpg` shown in Admin →
-Themes.
+of nesting saved (rendered flat, no dropdowns), edit items,
+duplicate/broken-link warnings. Customizer has a live preview, color
+picker and logo preview. Users can be edited, deleted and
+password-reset by admins (last admin protected). Fresh installs seed
+six sample posts with embedded SVG covers, demo categories/tags, an
+About page and a primary menu (deleted samples never re-seed). Theme
+folders may ship `screenshot.png|jpg` shown in Admin → Themes.

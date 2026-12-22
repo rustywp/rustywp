@@ -2,6 +2,10 @@
 WordPress-familiar, Rust-native CMS — the target WP2Rust converts into.
 Axum + Tokio + rusqlite (SQLite), single binary.
 
+> The chunk sections below are a historical build log: versions and
+> test counts are as of each chunk. Current release: see
+> `../CHANGELOG.md` (v0.20.0); current roadmap: `../ROADMAP.md`.
+
 ## Run
 ```sh
 cargo run --release          # http://127.0.0.1:8080  ·  admin at /admin
@@ -72,15 +76,19 @@ console once — there is no default password).
   existing slugs rejected; staging-dir extraction, then rename into place
 
 ## Layout
-`src/main.rs` public site + REST + routing · `src/db.rs` schema/state ·
-`src/auth.rs` hashing/sessions · `src/admin.rs` admin UI ·
+`src/main.rs` public site + routing · `src/rest.rs` REST API ·
+`src/db.rs` schema/state · `src/auth.rs` hashing/sessions ·
+`src/account.rs` password reset/2FA · `src/mail.rs` SMTP/outbox ·
+`src/admin.rs` admin UI · `src/blocks.rs` block editor model ·
 `src/theme.rs` theme engine · `src/plugin.rs` WASM plugin runtime ·
 `src/wxr.rs` WXR importer · `src/tools.rs` import/redirects/forms/backup admin ·
 `src/backup.rs` backup export/restore · `src/mcp.rs` MCP server + API keys ·
+`src/cli.rs` CLI/scaffolds · `src/registry.rs` plugin/theme registry ·
+`src/updates.rs` one-click self-update · `src/icons.rs` embedded icons ·
 `themes/rusty/` built-in theme · `examples/hello-rusty/` example plugin ·
 `docs/plugin-sdk.md` plugin guide.
-## Next chunks
-Converter (WP2Rust) → validation → Elementor → paid launch.
+## Next
+Validation first, then the priorities in `../ROADMAP.md`.
 Full spec: `../docs/core-spec.md`.
 
 ## Tests & security
